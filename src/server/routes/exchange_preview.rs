@@ -99,6 +99,39 @@ impl ExchangePreviewService {
         });
         Ok((info, trading_symbols))
     }
+
+    pub(super) async fn load_symbol_rules(
+        &self,
+        symbol: &str,
+    ) -> Result<SymbolRules, (StatusCode, String)> {
+        let cached_info = self
+            .catalog_cache
+            .read()
+            .await
+            .as_ref()
+            .filter(|cached| cached.fetched_at.elapsed() < EXCHANGE_INFO_CACHE_TTL)
+            .map(|cached| Arc::clone(&cached.info));
+        if let Some(info) = cached_info {
+            if let Ok(rules) = SymbolRules::from_trading_exchange_info(&info, symbol) {
+                return Ok(rules);
+            }
+        }
+        let info = self
+            .client
+            .get_exchange_info(Some(symbol))
+            .await
+            .map_err(|error| {
+                warn!(%error, symbol, "获取交易对规则失败");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "获取交易对规则失败，请稍后重试".to_string(),
+                )
+            })?;
+        SymbolRules::from_trading_exchange_info(&info, symbol).map_err(|err| {
+            let (status, message) = err.preview_status_and_message();
+            (status, message.to_string())
+        })
+    }
 }
 
 #[derive(Deserialize)]

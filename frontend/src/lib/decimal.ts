@@ -116,6 +116,12 @@ export function formatDecimal(n: bigint, scale: number): string {
   const unsigned = fraction ? `${whole}.${fraction}` : whole;
   return negative ? `-${unsigned}` : unsigned;
 }
+export function percentToDecimalRate(value: unknown): string | null {
+  const parsed = parseSignedDecimal(value);
+  if (!parsed) return null;
+  if (parsed.n === 0n) return '0';
+  return formatDecimal(parsed.n, parsed.s + 2);
+}
 export function subSignedDecimals(a: unknown, b: unknown): string | null {
   const left = parseSignedDecimal(a), right = parseSignedDecimal(b);
   if (!left || !right) return null;

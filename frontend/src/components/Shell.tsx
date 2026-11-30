@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Outlet, useBlocker, useLocation } from 'react-router-dom';
 import { App, Button, Drawer } from 'antd';
-import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, LineChartOutlined, LogoutOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons';
+import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons';
 import { pairRoute } from '../lib/api';
 import { useAsyncLock } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
@@ -162,7 +162,13 @@ export default function Shell() {
   const symbol = routeSymbol(location.pathname);
   const [drawer, setDrawer] = useState(false), [palette, setPalette] = useState(false);
   useEffect(() => { setDrawer(false); }, [location.pathname]);
-  const page: SidebarProps['page'] = location.pathname.startsWith('/settings') ? 'settings' : location.pathname.startsWith('/pairs/') ? 'pair' : 'overview';
+  const page: SidebarProps['page'] = location.pathname.startsWith('/settings')
+    ? 'settings'
+    : location.pathname.startsWith('/backtest')
+      ? 'backtest'
+      : location.pathname.startsWith('/pairs/')
+        ? 'pair'
+        : 'overview';
   const closeDrawer = useCallback(() => setDrawer(false), []);
   const openPalette = useCallback(() => { if (saving) return; setDrawer(false); setPalette(true); }, [saving]);
   const handleLogout = useCallback(() => void logOut(), [logOut]);
@@ -183,6 +189,7 @@ export default function Shell() {
     <main className="content" id="main"><Outlet /></main>
     <nav className="bottombar" aria-label="底部导航">
       <Link to="/" className={`bottombar-item${page === 'overview' ? ' bottombar-item-active' : ''}`} aria-current={page === 'overview' ? 'page' : undefined}><AppstoreOutlined aria-hidden="true" /><span>总览</span></Link>
+      <Link to="/backtest" className={`bottombar-item${page === 'backtest' ? ' bottombar-item-active' : ''}`} aria-current={page === 'backtest' ? 'page' : undefined}><ExperimentOutlined aria-hidden="true" /><span>回测</span></Link>
       <button type="button" className={`bottombar-item${page === 'pair' ? ' bottombar-item-active' : ''}`} aria-label="切换或查看交易对" aria-expanded={drawer} onClick={() => setDrawer(open => !open)}><LineChartOutlined aria-hidden="true" /><span>交易对</span></button>
       <Link to="/settings" className={`bottombar-item${page === 'settings' ? ' bottombar-item-active' : ''}`} aria-current={page === 'settings' ? 'page' : undefined}><SettingOutlined aria-hidden="true" /><span>设置</span></Link>
     </nav>
@@ -190,7 +197,7 @@ export default function Shell() {
   </div></ControlProvider></AccountsContext.Provider></EditContext.Provider>;
 }
 
-interface SidebarProps { idPrefix: string; pairs: Pair[] | undefined; pending: boolean; symbol: string | undefined; page: 'overview' | 'pair' | 'settings'; pathname: string; mode: Mode | undefined; authEnabled: boolean; saving: boolean; onNavigate: () => void; onSearch: () => void; onLogout: () => void }
+interface SidebarProps { idPrefix: string; pairs: Pair[] | undefined; pending: boolean; symbol: string | undefined; page: 'overview' | 'backtest' | 'pair' | 'settings'; pathname: string; mode: Mode | undefined; authEnabled: boolean; saving: boolean; onNavigate: () => void; onSearch: () => void; onLogout: () => void }
 
 const SidebarBody = memo(function SidebarBody({ idPrefix, pairs, pending, symbol, page, pathname, mode, authEnabled, saving, onNavigate, onSearch, onLogout }: SidebarProps) {
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform);
@@ -208,6 +215,7 @@ const SidebarBody = memo(function SidebarBody({ idPrefix, pairs, pending, symbol
     <button type="button" className="sidebar-search" disabled={saving} onClick={onSearch} aria-label="打开命令面板"><SearchOutlined aria-hidden="true" /><span>搜索与跳转</span><kbd aria-hidden="true">{isMac ? '⌘K' : 'Ctrl K'}</kbd></button>
     <nav className="sidebar-nav" aria-label="主导航">
       <Link to="/" onClick={onNavigate} className={`sidebar-link${page === 'overview' ? ' sidebar-link-active' : ''}`} aria-current={page === 'overview' ? 'page' : undefined}><AppstoreOutlined aria-hidden="true" />策略总览</Link>
+      <Link to="/backtest" onClick={onNavigate} className={`sidebar-link${page === 'backtest' ? ' sidebar-link-active' : ''}`} aria-current={page === 'backtest' ? 'page' : undefined}><ExperimentOutlined aria-hidden="true" />策略回测</Link>
       <Link to="/settings" onClick={onNavigate} className={`sidebar-link${page === 'settings' ? ' sidebar-link-active' : ''}`} aria-current={page === 'settings' ? 'page' : undefined}><SettingOutlined aria-hidden="true" />全局设置</Link>
     </nav>
     <div className="sidebar-section"><span id={`${idPrefix}-pairs-label`}>交易对</span><Link to="/pairs/new" onClick={onNavigate} className="sidebar-add" aria-label="新增交易对" aria-current={pathname === '/pairs/new' ? 'page' : undefined} title="新增交易对"><PlusOutlined aria-hidden="true" /></Link></div>

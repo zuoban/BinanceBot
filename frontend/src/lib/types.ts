@@ -139,3 +139,72 @@ export interface GlobalConfig {
   ntfy_enabled: boolean; ntfy_server_url: string; ntfy_topic: string; has_ntfy_token: boolean;
 }
 export interface ServerConfig { version: string; saved: { host: string; port: number }; active: { host: string; port: number } }
+export interface BacktestRequest {
+  symbol: string;
+  direction: GridConfig['direction'];
+  grid_interval: Decimal;
+  order_amount_usdc: Decimal;
+  buy_window: number;
+  sell_window: number;
+  min_price: Decimal | null;
+  max_price: Decimal | null;
+  max_position_usdc: Decimal | null;
+  pause_on_max_position: boolean;
+  cancel_opening_on_max_position: boolean;
+  interval: string;
+  days: number;
+  maker_fee_rate: Decimal;
+  funding_rate_8h: Decimal;
+  capital: Decimal;
+}
+export interface BacktestReport {
+  candles: number;
+  fills: number;
+  buys: number;
+  sells: number;
+  realized_pnl: Decimal;
+  fees: Decimal;
+  funding: Decimal;
+  net_realized: Decimal;
+  unrealized_pnl: Decimal;
+  net_total: Decimal;
+  return_pct: Decimal;
+  max_drawdown: Decimal;
+  max_drawdown_pct: Decimal;
+  peak_position_notional: Decimal;
+  avg_position_notional: Decimal;
+  final_position: Decimal;
+  final_entry_price: Decimal;
+  final_price: Decimal;
+  paused_at_ms: number | null;
+  pause_reason: string | null;
+}
+export interface BacktestCurvePoint {
+  time_ms: number;
+  price: Decimal;
+  net_total: Decimal;
+  realized_net: Decimal;
+  unrealized_pnl: Decimal;
+  drawdown: Decimal;
+  drawdown_pct: Decimal;
+  position_notional: Decimal;
+}
+export interface BacktestResult {
+  symbol: string;
+  direction: GridConfig['direction'];
+  interval: string;
+  days: number;
+  capital: Decimal;
+  maker_fee_rate: Decimal;
+  funding_rate_8h: Decimal;
+  start_ms: number;
+  end_ms: number;
+  tick_size: Decimal;
+  step_size: Decimal;
+  min_qty: Decimal;
+  min_notional: Decimal;
+  report: BacktestReport;
+  curve: BacktestCurvePoint[];
+  cached_klines: boolean;
+  warnings: string[];
+}

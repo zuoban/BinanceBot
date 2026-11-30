@@ -73,11 +73,14 @@ impl<'a> Sim<'a> {
         }
     }
 
-    fn equity(&self) -> Decimal {
+    pub(super) fn net_realized(&self) -> Decimal {
         self.realized
             .saturating_sub(self.fees)
             .saturating_sub(self.funding)
-            .saturating_add(self.unrealized())
+    }
+
+    pub(super) fn equity(&self) -> Decimal {
+        self.net_realized().saturating_add(self.unrealized())
     }
 
     pub(super) fn record(&mut self) {

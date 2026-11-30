@@ -726,3 +726,131 @@ fn negative_funding_overflow_saturates_to_decimal_min_not_max() {
     assert_eq!(positive_overflow.net_realized, Decimal::MIN);
     assert_eq!(positive_overflow.net_total, Decimal::MIN);
 }
+
+#[test]
+fn run_with_curve_matches_report_and_tracks_curve_points() {
+    let p = params(|g| {
+        g.grid_interval = dec!(5);
+        g.buy_window = 2;
+        g.sell_window = 2;
+    });
+    let candles = vec![
+        Candle {
+            time_ms: 1_700_000_000_000,
+            open: dec!(100),
+            high: dec!(102),
+            low: dec!(94),
+            close: dec!(96),
+        },
+        Candle {
+            time_ms: 1_700_000_060_000,
+            open: dec!(96),
+            high: dec!(103),
+            low: dec!(95),
+            close: dec!(101),
+        },
+        Candle {
+            time_ms: 1_700_000_120_000,
+            open: dec!(101),
+            high: dec!(106),
+            low: dec!(100),
+            close: dec!(104),
+        },
+    ];
+    let report = run(&p, &candles).unwrap();
+    let output = run_with_curve(&p, &candles, DEFAULT_MAX_CURVE_POINTS).unwrap();
+    assert_eq!(output.start_ms, candles[0].time_ms);
+    assert_eq!(output.end_ms, candles[2].time_ms);
+    assert_eq!(output.report.fills, report.fills);
+    assert_eq!(output.report.net_total, report.net_total);
+    assert_eq!(output.report.max_drawdown, report.max_drawdown);
+    assert_eq!(output.curve.len(), 3);
+    assert_eq!(output.curve[0].time_ms, candles[0].time_ms);
+    let last = output.curve.last().unwrap();
+    assert_eq!(last.time_ms, candles[2].time_ms);
+    assert_eq!(last.price, candles[2].close);
+    assert_eq!(last.net_total, output.report.net_total);
+    assert_eq!(last.realized_net, output.report.net_realized);
+    assert_eq!(last.unrealized_pnl, output.report.unrealized_pnl);
+}
+
+#[test]
+fn downsample_curve_preserves_extremes_endpoints_and_pause_marker() {
+    let points: Vec<BacktestCurvePoint> = (0..50)
+        .map(|idx| {
+            let net_total = match idx {
+                12 => dec!(100),
+                27 => dec!(-15),
+                _ => Decimal::from(idx - 5),
+            };
+            let drawdown = if idx == 27 {
+                dec!(55)
+            } else if idx == 33 {
+                dec!(10)
+            } else {
+                dec!(2)
+            };
+            BacktestCurvePoint {
+                time_ms: idx * 60_000,
+                price: dec!(100) + Decimal::from(idx),
+                net_total,
+                realized_net: net_total,
+                unrealized_pnl: Decimal::ZERO,
+                drawdown,
+                drawdown_pct: drawdown / dec!(10),
+                position_notional: dec!(100),
+            }
+        })
+        .collect();
+    let sampled = downsample_curve(points, 10, Some(33 * 60_000));
+    assert_eq!(sampled.len(), 10);
+    assert_eq!(sampled.first().unwrap().time_ms, 0);
+    assert_eq!(sampled.last().unwrap().time_ms, 49 * 60_000);
+    assert!(sampled.iter().any(|p| p.time_ms == 12 * 60_000));
+    assert!(sampled.iter().any(|p| p.time_ms == 27 * 60_000));
+    assert!(sampled.iter().any(|p| p.time_ms == 33 * 60_000));
+    for pair in sampled.windows(2) {
+        assert!(pair[0].time_ms < pair[1].time_ms);
+    }
+}
+
+#[tokio::test]
+async fn estimate_kline_count_and_bounded_fetch_enforce_candle_limits() {
+    assert_eq!(estimate_kline_count("1m", 1), Some(1440));
+    assert_eq!(estimate_kline_count("5m", 7), Some(2016));
+    assert_eq!(estimate_kline_count("1h", 30), Some(720));
+    assert_eq!(estimate_kline_count("invalid", 7), None);
+
+    let app = axum::Router::new().route(
+        "/fapi/v1/klines",
+        axum::routing::get(|| async {
+            let page: Vec<_> = (0..5)
+                .map(|i| {
+                    serde_json::json!([
+                        1_700_000_000_000_i64 + i * 60_000,
+                        "100",
+                        "101",
+                        "99",
+                        "100"
+                    ])
+                })
+                .collect();
+            axum::Json(page)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/fapi/v1/klines", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let err = fetch_klines_from_url_bounded(
+        &url,
+        "BTCUSDC",
+        "1m",
+        1_700_000_000_000,
+        1_700_000_300_000,
+        4,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("K 线数量超过上限 (4)"));
+    server.abort();
+}

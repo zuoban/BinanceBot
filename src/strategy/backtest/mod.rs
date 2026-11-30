@@ -30,6 +30,10 @@ mod sim_window;
 mod tests;
 
 pub use cli::{run_cli, BacktestArgs, DirectionArg};
+pub(crate) use data::{
+    estimate_kline_count, fetch_klines_from_url_bounded, validate_kline_interval,
+    MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
+};
 
 #[cfg(test)]
 use cli::{apply_rule_overrides, format_funding_impact, load_rules};
@@ -41,6 +45,7 @@ use data::{
 use sim::BtOrder;
 use sim::Sim;
 const FUNDING_PERIOD_MS: i64 = 8 * 60 * 60 * 1000;
+pub(crate) const DEFAULT_MAX_CURVE_POINTS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Candle {
@@ -111,6 +116,26 @@ pub(crate) struct BacktestReport {
     pub(crate) pause_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct BacktestCurvePoint {
+    pub(crate) time_ms: i64,
+    pub(crate) price: Decimal,
+    pub(crate) net_total: Decimal,
+    pub(crate) realized_net: Decimal,
+    pub(crate) unrealized_pnl: Decimal,
+    pub(crate) drawdown: Decimal,
+    pub(crate) drawdown_pct: Decimal,
+    pub(crate) position_notional: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct BacktestRunOutput {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+    pub(crate) report: BacktestReport,
+    pub(crate) curve: Vec<BacktestCurvePoint>,
+}
+
 fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Result<()> {
     let grid = &params.grid;
     ensure!(!candles.is_empty(), "没有可回放的行情数据");
@@ -151,13 +176,110 @@ fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Resu
 }
 
 pub(crate) fn run(params: &BacktestParams, candles: &[Candle]) -> Result<BacktestReport> {
+    Ok(run_internal(params, candles, None)?.report)
+}
+
+pub(crate) fn run_with_curve(
+    params: &BacktestParams,
+    candles: &[Candle],
+    max_curve_points: usize,
+) -> Result<BacktestRunOutput> {
+    run_internal(params, candles, Some(max_curve_points))
+}
+
+fn build_curve_point(sim: &Sim<'_>, time_ms: i64, capital: Decimal) -> BacktestCurvePoint {
+    let realized_net = sim.net_realized();
+    let unrealized = sim.unrealized();
+    let equity = realized_net.saturating_add(unrealized);
+    let raw_drawdown = sim.peak_equity.saturating_sub(equity).max(Decimal::ZERO);
+    let drawdown_pct = raw_drawdown
+        .checked_div(capital)
+        .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
+        .unwrap_or(Decimal::MAX)
+        .round_dp(2);
+    let position_notional = sim
+        .size
+        .abs()
+        .checked_mul(sim.market)
+        .unwrap_or(Decimal::MAX)
+        .round_dp(2);
+    BacktestCurvePoint {
+        time_ms,
+        price: sim.market,
+        net_total: equity.round_dp(4),
+        realized_net: realized_net.round_dp(4),
+        unrealized_pnl: unrealized.round_dp(4),
+        drawdown: raw_drawdown.round_dp(4),
+        drawdown_pct,
+        position_notional,
+    }
+}
+
+pub(crate) fn downsample_curve(
+    points: Vec<BacktestCurvePoint>,
+    max_points: usize,
+    paused_at_ms: Option<i64>,
+) -> Vec<BacktestCurvePoint> {
+    let limit = max_points.max(2);
+    let len = points.len();
+    if len <= limit {
+        return points;
+    }
+    let mut indices = Vec::with_capacity(limit);
+    indices.push(0);
+    indices.push(len - 1);
+    if let Some((idx, _)) = points.iter().enumerate().max_by_key(|(_, p)| p.drawdown) {
+        indices.push(idx);
+    }
+    if let Some((idx, _)) = points.iter().enumerate().max_by_key(|(_, p)| p.net_total) {
+        indices.push(idx);
+    }
+    if let Some((idx, _)) = points.iter().enumerate().min_by_key(|(_, p)| p.net_total) {
+        indices.push(idx);
+    }
+    if let Some(paused_ms) = paused_at_ms {
+        if let Some(idx) = points.iter().position(|p| p.time_ms >= paused_ms) {
+            indices.push(idx);
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.len() < limit {
+        let mut selected = std::collections::BTreeSet::new();
+        for idx in indices {
+            selected.insert(idx);
+        }
+        let step = (len - 1) as f64 / (limit - 1) as f64;
+        for slot in 1..(limit - 1) {
+            if selected.len() >= limit {
+                break;
+            }
+            let candidate = ((slot as f64) * step).round() as usize;
+            selected.insert(candidate.min(len - 1));
+        }
+        indices = selected.into_iter().collect();
+    }
+    let mut indexed_pts: Vec<Option<BacktestCurvePoint>> = points.into_iter().map(Some).collect();
+    indices
+        .into_iter()
+        .filter_map(|idx| indexed_pts.get_mut(idx).and_then(Option::take))
+        .collect()
+}
+
+fn run_internal(
+    params: &BacktestParams,
+    candles: &[Candle],
+    max_curve_points: Option<usize>,
+) -> Result<BacktestRunOutput> {
     validate_backtest_inputs(params, candles)?;
     let first = candles[0];
+    let last = candles[candles.len() - 1];
     let mut sim = Sim::new(params, first.open, first.time_ms);
     sim.maintain();
     sim.record();
     let mut notional_sum = Decimal::ZERO;
     let mut previous_time: Option<i64> = None;
+    let mut raw_curve = max_curve_points.map(|_| Vec::with_capacity(candles.len()));
     for candle in candles {
         sim.now_ms = candle.time_ms;
         if let Some(previous) = previous_time {
@@ -179,17 +301,27 @@ pub(crate) fn run(params: &BacktestParams, candles: &[Candle]) -> Result<Backtes
             sim.move_to(price);
         }
         sim.record();
+        if let Some(curve) = raw_curve.as_mut() {
+            curve.push(build_curve_point(&sim, candle.time_ms, params.capital));
+        }
         if let Some(notional) = sim.size.abs().checked_mul(sim.market) {
             notional_sum = notional_sum.checked_add(notional).unwrap_or(Decimal::MAX);
         }
     }
 
-    Ok(build_backtest_report(
-        params,
-        candles.len(),
-        notional_sum,
-        sim,
-    ))
+    let report = build_backtest_report(params, candles.len(), notional_sum, sim);
+    let curve = match (raw_curve, max_curve_points) {
+        (Some(points), Some(max_points)) => {
+            downsample_curve(points, max_points, report.paused_at_ms)
+        }
+        _ => Vec::new(),
+    };
+    Ok(BacktestRunOutput {
+        start_ms: first.time_ms,
+        end_ms: last.time_ms,
+        report,
+        curve,
+    })
 }
 
 fn build_backtest_report(

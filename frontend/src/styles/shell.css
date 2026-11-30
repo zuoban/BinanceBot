@@ -144,7 +144,7 @@
   #main { scroll-margin-top: calc(72px + var(--safe-top)); }
   .sidebar-drawer .sidebar-search { min-height: 44px; }
   .bottombar {
-    position: fixed; bottom: 0; left: 0; right: 0; z-index: var(--z-nav); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: var(--z-nav); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     height: calc(56px + var(--safe-bottom)); padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
     background: var(--rail-bg); color: var(--rail-text); border-top: 1px solid var(--rail-line);
   }

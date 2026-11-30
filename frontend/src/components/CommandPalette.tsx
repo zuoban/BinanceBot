@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, type NavigateFunction } from 'react-router-dom';
 import { Input, Modal } from 'antd';
 import type { InputRef } from 'antd';
-import { AppstoreOutlined, BulbOutlined, EditOutlined, LineChartOutlined, LogoutOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, QuestionCircleOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, StopOutlined, SwapOutlined } from '@ant-design/icons';
+import { AppstoreOutlined, BulbOutlined, EditOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, QuestionCircleOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, StopOutlined, SwapOutlined } from '@ant-design/icons';
 import { pairRoute } from '../lib/api';
 import { directionLabel, statusLabel } from '../lib/format';
 import { useTheme, type ThemePreference } from '../lib/theme';
@@ -133,6 +133,7 @@ function useGlobalShortcuts({ symbols, current, pathname, currentUrl, saving, na
       if (lead.current && Date.now() - lead.current < 1200) {
         lead.current = 0;
         if (event.key === 'o') { go('/'); return; }
+        if (event.key === 'b') { go('/backtest'); return; }
         if (event.key === 's') { go('/settings'); return; }
         if (event.key === 'n') { go('/pairs/new'); return; }
       }
@@ -155,6 +156,7 @@ function ShortcutHelpModal({ open, onClose }: { open: boolean; onClose: () => vo
       <div><dt>打开命令面板</dt><dd><kbd>⌘K</kbd> / <kbd>Ctrl K</kbd></dd></div>
       <div><dt>查看快捷键说明</dt><dd><kbd>?</kbd></dd></div>
       <div><dt>前往策略总览</dt><dd><kbd>g</kbd> <kbd>o</kbd></dd></div>
+      <div><dt>前往策略回测</dt><dd><kbd>g</kbd> <kbd>b</kbd></dd></div>
       <div><dt>前往全局设置</dt><dd><kbd>g</kbd> <kbd>s</kbd></dd></div>
       <div><dt>前往新增交易对</dt><dd><kbd>g</kbd> <kbd>n</kbd></dd></div>
       <div><dt>切换上 / 下一个交易对</dt><dd><kbd>[</kbd> / <kbd>]</kbd></dd></div>
@@ -185,6 +187,7 @@ export const PaletteHost = memo(function PaletteHost({ open, setOpen, pairs, sta
     const go = (target: string) => { if (currentUrl !== target) navigate(target); };
     const all: Command[] = [
       { key: 'go-overview', group: '页面', label: '策略总览', hint: 'g o', keywords: 'overview home 总览 首页', icon: <AppstoreOutlined />, run: () => go('/') },
+      { key: 'go-backtest', group: '页面', label: '策略回测', hint: 'g b', keywords: 'backtest replay 回测 回放 历史', icon: <ExperimentOutlined />, run: () => go('/backtest') },
       { key: 'go-settings', group: '页面', label: '全局设置', hint: 'g s', keywords: 'settings 设置 api telegram ntfy', icon: <SettingOutlined />, run: () => go('/settings') },
       { key: 'go-new', group: '页面', label: '新增交易对', hint: 'g n', keywords: 'new add 新增 添加', icon: <PlusOutlined />, run: () => go('/pairs/new') },
       ...(pairs ?? []).flatMap(pair => {

@@ -4,6 +4,7 @@ use crate::db::Database;
 use crate::types::BotControlAction;
 
 mod accounts_stream_and_ws_security;
+mod backtest;
 mod http_auth_and_limits;
 mod http_dispatch_and_control;
 mod probes_preview_and_config;

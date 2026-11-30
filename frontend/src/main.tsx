@@ -15,6 +15,7 @@ import './style.css';
 const UiShell = lazy(() => import('./components/UiShell'));
 const Shell = lazy(() => import('./components/Shell'));
 const Overview = lazy(() => import('./pages/Overview'));
+const Backtest = lazy(() => import('./pages/Backtest'));
 const PairDetail = lazy(() => import('./pages/PairDetail'));
 const PairConfig = lazy(() => import('./pages/PairConfig'));
 const Settings = lazy(() => import('./pages/Settings'));
@@ -25,6 +26,7 @@ function RouteBoundary({ component, label = '页面', fallback = <PageLoading />
 const client = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true }, mutations: { retry: false } } });
 const router = createBrowserRouter([{ element: <RouteBoundary component={<Shell />} label="控制台" fallback={<LoadingScreen label="正在加载控制台" />} />, children: [
   { path: '/', element: <RouteBoundary component={<Overview />} label="策略总览" fallback={<OverviewPageLoading />} /> },
+  { path: '/backtest', element: <RouteBoundary component={<Backtest />} label="策略回测" /> },
   { path: '/pairs/new', element: <RouteBoundary component={<PairConfig />} label="新增交易对" /> },
   { path: '/pairs/:symbol', element: <RouteBoundary component={<PairDetail />} label="策略详情" fallback={<DetailPageLoading />} /> },
   { path: '/pairs/:symbol/config', element: <RouteBoundary component={<PairConfig />} label="策略参数" /> },

@@ -2,6 +2,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type
 import { flushSync } from 'react-dom';
 import { useLocation, useNavigate, useParams, type NavigateFunction } from 'react-router-dom';
 import { Alert, App, Button, Card, Form, Space, type FormInstance } from 'antd';
+import { ExperimentOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, pairPath, pairRoute, post } from '../lib/api';
 import { useConfirmDialog } from '../lib/confirmDialog';
@@ -15,6 +16,7 @@ import { useDeleteStrategy } from '../components/DeleteStrategy';
 import { GridPreview } from '../components/GridPreview';
 import { defaults, LiveConfigConfirmContent, PairBasicSection, PairGridParamsSection, PairRiskAndRangeSection, SaveBarStatus, useLiveSymbolMark, type FormValues } from '../components/PairConfigSections';
 import { defaultGridInterval, isPositiveDecimal, orderAmountError } from '../lib/gridPreview';
+import { buildBacktestPrefillFromGrid } from '../lib/backtest';
 import { positiveDecimalText } from '../lib/format';
 import { quoteAsset } from '../lib/portfolio';
 import { diffGridConfig } from '../lib/configDiff';
@@ -268,7 +270,27 @@ export default function PairConfig() {
   }, [tickSize, ready, form]);
   return <div className="config-page">
     <PageBreadcrumb disabled={editSaving} items={!symbol ? [{ label: '策略总览', to: '/' }, { label: '新增交易对' }] : [{ label: '策略总览', to: '/' }, { label: symbol, to: pairRoute(symbol) }, { label: '策略参数' }]} />
-    <PageTitle title={adding ? '新增交易对' : `${symbol} 策略参数`} description={adding ? '新策略创建后保持暂停，检查参数后手动恢复' : '参数保存后立即生效，请先核对策略设置'} />
+    <PageTitle
+      title={adding ? '新增交易对' : `${symbol} 策略参数`}
+      description={adding ? '新策略创建后保持暂停，检查参数后手动恢复' : '参数保存后立即生效，请先核对策略设置'}
+      extra={
+        <Button
+          icon={<ExperimentOutlined />}
+          disabled={editSaving || deletionBusy || (!adding && (!ready || !pair))}
+          onClick={() => {
+            const values = form.getFieldsValue(true);
+            const prefill = buildBacktestPrefillFromGrid({
+              ...values,
+              symbol: adding ? values.symbol : symbol,
+            });
+            const query = prefill.symbol ? `?symbol=${encodeURIComponent(prefill.symbol)}` : '';
+            navigate(`/backtest${query}`, { state: { prefill } });
+          }}
+        >
+          回测当前参数
+        </Button>
+      }
+    />
     <ErrorNotice error={pairs.error || config.error} retry={() => { if (pairs.error) void pairs.refetch(); if (!adding && pair) void config.refetch(); }} />
     <ErrorNotice error={mutation.error} />
     {!adding && isConfigConflict(mutation.error, '交易对设置已被其他请求修改', '无法确认配置版本') && <ConflictReloadButton form={form} label="策略配置" activeRef={page} resetKey={symbol} refetch={config.refetch} onReset={mutation.reset} onLoaded={data => { if (!symbol || data.symbol !== symbol) return false; submission.current = null; editedFields.current.clear(); baseline.current = { symbol, config: data }; form.setFieldsValue(data); }} />}

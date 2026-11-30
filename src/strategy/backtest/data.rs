@@ -10,14 +10,46 @@ const SUPPORTED_KLINE_INTERVALS: &[&str] = &[
 pub(super) const MAX_BACKTEST_DAYS: u32 = 3650;
 const MAX_KLINE_SPAN_MS: i64 = MAX_BACKTEST_DAYS as i64 * 24 * 60 * 60 * 1000;
 const MAX_BACKTEST_CANDLES: usize = 1_500_000;
+pub(crate) const MAX_WEB_BACKTEST_DAYS: u32 = 365;
+pub(crate) const MAX_WEB_BACKTEST_CANDLES: usize = 45_000;
 
-pub(super) fn validate_kline_interval(interval: &str) -> Result<()> {
+pub(crate) fn validate_kline_interval(interval: &str) -> Result<()> {
     ensure!(
         SUPPORTED_KLINE_INTERVALS.contains(&interval),
         "不支持的 K 线周期: {interval}（支持: {}）",
         SUPPORTED_KLINE_INTERVALS.join(", ")
     );
     Ok(())
+}
+
+pub(crate) fn interval_duration_ms(interval: &str) -> Option<i64> {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match interval {
+        "1m" => Some(MINUTE),
+        "3m" => Some(3 * MINUTE),
+        "5m" => Some(5 * MINUTE),
+        "15m" => Some(15 * MINUTE),
+        "30m" => Some(30 * MINUTE),
+        "1h" => Some(HOUR),
+        "2h" => Some(2 * HOUR),
+        "4h" => Some(4 * HOUR),
+        "6h" => Some(6 * HOUR),
+        "8h" => Some(8 * HOUR),
+        "12h" => Some(12 * HOUR),
+        "1d" => Some(DAY),
+        "3d" => Some(3 * DAY),
+        "1w" => Some(7 * DAY),
+        "1M" => Some(30 * DAY),
+        _ => None,
+    }
+}
+
+pub(crate) fn estimate_kline_count(interval: &str, days: u32) -> Option<u64> {
+    let duration_ms = interval_duration_ms(interval)?;
+    let span_ms = u64::from(days).checked_mul(86_400_000)?;
+    Some(span_ms / (duration_ms as u64))
 }
 
 /// `time_ms,price` rows are ticks; `time_ms,open,high,low,close[,...]` rows are candles
@@ -148,22 +180,53 @@ pub(crate) async fn fetch_klines(
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Vec<Candle>> {
-    fetch_klines_from_url(
+    fetch_klines_bounded(symbol, interval, start_ms, end_ms, MAX_BACKTEST_CANDLES).await
+}
+
+pub(crate) async fn fetch_klines_bounded(
+    symbol: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+    max_candles: usize,
+) -> Result<Vec<Candle>> {
+    fetch_klines_from_url_bounded(
         "https://fapi.binance.com/fapi/v1/klines",
         symbol,
         interval,
         start_ms,
         end_ms,
+        max_candles,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn fetch_klines_from_url(
     url: &str,
     symbol: &str,
     interval: &str,
     start_ms: i64,
     end_ms: i64,
+) -> Result<Vec<Candle>> {
+    fetch_klines_from_url_bounded(
+        url,
+        symbol,
+        interval,
+        start_ms,
+        end_ms,
+        MAX_BACKTEST_CANDLES,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_klines_from_url_bounded(
+    url: &str,
+    symbol: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+    max_candles: usize,
 ) -> Result<Vec<Candle>> {
     crate::config::validate_symbol(symbol)?;
     validate_kline_interval(interval)?;
@@ -200,8 +263,8 @@ pub(super) async fn fetch_klines_from_url(
         let received = rows.len();
         candles.extend(rows.into_iter().map(|row| row.0));
         ensure!(
-            candles.len() <= MAX_BACKTEST_CANDLES,
-            "K 线数量超过上限 ({MAX_BACKTEST_CANDLES})"
+            candles.len() <= max_candles,
+            "K 线数量超过上限 ({max_candles})"
         );
         let Some(next_start) = next_kline_page_start(start, received, candles.last(), end_ms)?
         else {

@@ -12,6 +12,7 @@ use tower::ServiceExt;
 
 mod accounts_ws;
 mod auth;
+mod backtest;
 mod config_probes;
 mod control;
 mod database;
@@ -36,6 +37,7 @@ use auth::{
     get_auth_status_handler, post_auth_login_handler, post_auth_logout_handler,
     require_auth_middleware, require_metrics_auth_middleware,
 };
+use backtest::{run_backtest_handler, BacktestService};
 use config_probes::{
     add_pair_handler, get_config_handler, get_global_config_handler, get_server_config_handler,
     post_config_handler, post_global_config_handler, post_managed_config_handler,
@@ -162,6 +164,7 @@ fn pair_resource_routes() -> Router<Arc<AppState>> {
 
 fn exchange_routes<S: Clone + Send + Sync + 'static>(limiter: Arc<RateLimiter>) -> Router<S> {
     let service = ExchangePreviewService::new(limiter);
+    let backtest = BacktestService::new(service.clone());
     Router::new()
         .route(
             "/api/exchange/symbols",
@@ -170,6 +173,10 @@ fn exchange_routes<S: Clone + Send + Sync + 'static>(limiter: Arc<RateLimiter>) 
         .route(
             "/api/exchange/symbol-preview",
             get(exchange_symbol_preview_handler).layer(Extension(service)),
+        )
+        .route(
+            "/api/backtest",
+            post(run_backtest_handler).layer(Extension(backtest)),
         )
 }
 

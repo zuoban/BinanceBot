@@ -72,6 +72,7 @@ function setup(initialPath = '/pairs/BTCUSDC/config', configError?: Error) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter([{ element: <Shell />, children: [
     { path: '/', element: <div>总览页面</div> },
+    { path: '/backtest', element: <div>回测页面</div> },
     { path: '/settings', element: <div>设置页面</div> },
     { path: '/pairs/new', element: <PairConfig /> },
     { path: '/pairs/:symbol', element: <PairDetail /> },
@@ -164,6 +165,7 @@ it('lists the pairs in the sidebar and keeps the config page when switching pair
   setup();
   const sidebar = within(screen.getByRole('complementary'));
   expect(sidebar.getByRole('link', { name: '策略总览' })).toHaveAttribute('href', '/');
+  expect(sidebar.getByRole('link', { name: '策略回测' })).toHaveAttribute('href', '/backtest');
   expect(sidebar.getByRole('link', { name: '全局设置' })).toHaveAttribute('href', '/settings');
   const pairs = sidebar.getByRole('navigation', { name: '交易对' });
   expect(within(pairs).getByRole('link', { name: /BTCUSDC/ })).toHaveAttribute('aria-current', 'page');
@@ -247,6 +249,8 @@ it('keeps CommandPalette resume actions enabled across 10s poll intervals until 
 it('jumps between pages and pairs with keyboard shortcuts but not while typing', async () => {
   const router = setup();
   const user = userEvent.setup();
+  await user.keyboard('gb');
+  await waitFor(() => expect(router.state.location.pathname).toBe('/backtest'));
   await user.keyboard('gs');
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings'));
   await act(async () => { await router.navigate('/pairs/BTCUSDC'); });
@@ -290,6 +294,7 @@ it('opens the mobile navigation drawer, navigates to settings, and opens shortcu
   expect(within(modal).getByText('打开命令面板')).toBeInTheDocument();
   await user.keyboard('{Escape}');
   const bottom = screen.getByRole('navigation', { name: '底部导航' });
+  expect(within(bottom).getByRole('link', { name: '回测' })).toHaveAttribute('href', '/backtest');
   await user.click(within(bottom).getByRole('link', { name: '设置' }));
   expect(await screen.findByText('设置页面')).toBeInTheDocument();
   expect(router.state.location.pathname).toBe('/settings');
