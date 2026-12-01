@@ -21,6 +21,8 @@ frontend/*.tsbuildinfo
 /.impeccable/config.local.json
 /frontend/.impeccable/
 /.impeccable/questions/
+/.impeccable/critique/
 /.claude/
+/.codex/
 .DS_Store
 ._*
