@@ -77,6 +77,16 @@ fn clear_testnet_credentials_and_collect_symbols(
             }
         }
     }
+    if let Some(strategies) = root
+        .get_mut("strategies")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for entry in strategies.iter_mut() {
+            if let Some(symbol) = entry.get("symbol").and_then(serde_json::Value::as_str) {
+                symbols.push(symbol.to_ascii_uppercase());
+            }
+        }
+    }
     if symbols.is_empty() {
         if let Some(symbol) = root
             .get("exchange")
@@ -491,6 +501,295 @@ fn finalize_legacy_retirements_and_rollups(conn: &mut Connection) -> Result<()> 
     Ok(())
 }
 
+fn has_column_on(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)");
+    Ok(conn.query_row(&sql, params![column], |row| row.get(0))?)
+}
+
+fn build_symbol_strategy_map(conn: &Connection) -> HashMap<String, (String, &'static str)> {
+    let mut map = HashMap::new();
+    if let Ok(Some(app)) = super::config_runtime::load_config_on(conn) {
+        if let Ok(resolved) = app.strategy_configs() {
+            for cfg in resolved {
+                let sym = cfg.exchange.symbol.to_ascii_uppercase();
+                let id = cfg.resolved_strategy_id();
+                let leg = cfg.grid.direction.leg_str();
+                map.entry(sym).or_insert((id, leg));
+            }
+            return map;
+        }
+    }
+    if let Ok(Some(raw)) = load_raw_config_value_on(conn) {
+        if let Some(strategies) = raw.get("strategies").and_then(serde_json::Value::as_array) {
+            for entry in strategies {
+                let Some(symbol) = entry.get("symbol").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let leg = match entry
+                    .get("strategy")
+                    .and_then(|s| s.get("direction"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("SHORT") => "SHORT",
+                    _ => "LONG",
+                };
+                map.entry(symbol.to_ascii_uppercase())
+                    .or_insert((id.to_owned(), leg));
+            }
+        }
+    }
+    map
+}
+
+fn resolve_strategy_leg(
+    map: &HashMap<String, (String, &'static str)>,
+    symbol: &str,
+) -> (String, &'static str) {
+    let upper = symbol.trim().to_ascii_uppercase();
+    if let Some((id, leg)) = map.get(&upper) {
+        return (id.clone(), *leg);
+    }
+    (
+        crate::config::legacy_grid_strategy_id(&upper, crate::types::GridDirection::Long),
+        "LONG",
+    )
+}
+
+fn backfill_symbol_strategy_column(
+    tx: &Connection,
+    table: &str,
+    symbol_col: &str,
+    map: &HashMap<String, (String, &'static str)>,
+    also_type_and_leg: bool,
+) -> Result<()> {
+    let symbols: Vec<String> = {
+        let sql = format!(
+            "SELECT DISTINCT {symbol_col} FROM {table} WHERE strategy_id IS NULL OR strategy_id = ''"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if symbols.is_empty() {
+        return Ok(());
+    }
+    if also_type_and_leg {
+        let sql = format!(
+            "UPDATE {table} SET strategy_id = ?1, strategy_type = COALESCE(NULLIF(strategy_type, ''), 'grid'), position_side = COALESCE(NULLIF(position_side, ''), ?2) WHERE {symbol_col} = ?3 AND (strategy_id IS NULL OR strategy_id = '')"
+        );
+        let mut update = tx.prepare(&sql)?;
+        for symbol in symbols {
+            let (id, leg) = resolve_strategy_leg(map, &symbol);
+            update.execute(params![id, leg, symbol])?;
+        }
+    } else {
+        let sql = format!(
+            "UPDATE {table} SET strategy_id = ?1 WHERE {symbol_col} = ?2 AND (strategy_id IS NULL OR strategy_id = '')"
+        );
+        let mut update = tx.prepare(&sql)?;
+        for symbol in symbols {
+            let (id, _) = resolve_strategy_leg(map, &symbol);
+            update.execute(params![id, symbol])?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_pk_table_with_strategy_id(
+    tx: &Connection,
+    table: &str,
+    create_new_sql: &str,
+    insert_new_sql: &str,
+    index_sql: &str,
+    map: &HashMap<String, (String, &'static str)>,
+) -> Result<()> {
+    if !has_column_on(tx, table, "strategy_id")? {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _legacy_strategy_map (symbol TEXT PRIMARY KEY, strategy_id TEXT NOT NULL);",
+        )?;
+        let symbols: Vec<String> = {
+            let mut stmt = tx.prepare(&format!("SELECT DISTINCT symbol FROM {table}"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !symbols.is_empty() {
+            let mut insert_map = tx.prepare(
+                "INSERT OR REPLACE INTO temp._legacy_strategy_map (symbol, strategy_id) VALUES (?1, ?2)",
+            )?;
+            for symbol in symbols {
+                let (id, _) = resolve_strategy_leg(map, &symbol);
+                insert_map.execute(params![symbol, id])?;
+            }
+        }
+        tx.execute_batch(create_new_sql)?;
+        tx.execute_batch(insert_new_sql)?;
+        tx.execute_batch(&format!(
+            "DROP TABLE {table}; ALTER TABLE {table}_new RENAME TO {table};"
+        ))?;
+    }
+    tx.execute_batch(index_sql)?;
+    backfill_symbol_strategy_column(tx, table, "symbol", map, false)
+}
+
+fn migrate_multi_strategy_schema_on(conn: &mut Connection) -> Result<()> {
+    let map = build_symbol_strategy_map(conn);
+    let tx = super::immediate_tx(conn)?;
+
+    // 1. Add strategy columns to additive tables.
+    if !has_column_on(&tx, "trades", "strategy_id")? {
+        tx.execute_batch("ALTER TABLE trades ADD COLUMN strategy_id TEXT;")?;
+    }
+    if !has_column_on(&tx, "trades", "strategy_type")? {
+        tx.execute_batch("ALTER TABLE trades ADD COLUMN strategy_type TEXT;")?;
+    }
+    if !has_column_on(&tx, "trades", "position_side")? {
+        tx.execute_batch("ALTER TABLE trades ADD COLUMN position_side TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_trades_strategy_mode_ts ON trades (strategy_id, mode, timestamp DESC);",
+    )?;
+    backfill_symbol_strategy_column(&tx, "trades", "symbol", &map, true)?;
+
+    if !has_column_on(&tx, "managed_orders", "strategy_id")? {
+        tx.execute_batch("ALTER TABLE managed_orders ADD COLUMN strategy_id TEXT;")?;
+    }
+    if !has_column_on(&tx, "managed_orders", "position_side")? {
+        tx.execute_batch("ALTER TABLE managed_orders ADD COLUMN position_side TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_managed_orders_strategy ON managed_orders (strategy_id, symbol);",
+    )?;
+    {
+        let symbols: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT symbol FROM managed_orders WHERE strategy_id IS NULL OR strategy_id = ''",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !symbols.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE managed_orders SET strategy_id = ?1, position_side = COALESCE(NULLIF(position_side, ''), ?2) WHERE symbol = ?3 AND (strategy_id IS NULL OR strategy_id = '')",
+            )?;
+            for symbol in symbols {
+                let (id, leg) = resolve_strategy_leg(&map, &symbol);
+                update.execute(params![id, leg, symbol])?;
+            }
+        }
+    }
+
+    if !has_column_on(&tx, "pair_intents", "strategy_id")? {
+        tx.execute_batch(
+            "ALTER TABLE pair_intents ADD COLUMN strategy_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_pair_intents_strategy_mode_created ON pair_intents (strategy_id, mode, created_at);",
+    )?;
+    backfill_symbol_strategy_column(&tx, "pair_intents", "symbol", &map, false)?;
+
+    let remainder_upgraded = !has_column_on(&tx, "remainder_plans", "strategy_id")?;
+    if remainder_upgraded {
+        tx.execute_batch(
+            "ALTER TABLE remainder_plans ADD COLUMN strategy_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    backfill_symbol_strategy_column(&tx, "remainder_plans", "symbol", &map, false)?;
+    if remainder_upgraded {
+        tx.execute_batch("DROP INDEX IF EXISTS idx_active_remainder_plan;")?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_active_remainder_plan ON remainder_plans (strategy_id, mode) WHERE active = 1;",
+    )?;
+
+    for table in [
+        "order_identity_observations",
+        "initial_order_responses",
+        "terminal_order_disagreements",
+    ] {
+        if !has_column_on(&tx, table, "strategy_id")? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN strategy_id TEXT NOT NULL DEFAULT '';"
+            ))?;
+        }
+        backfill_symbol_strategy_column(&tx, table, "expected_symbol", &map, false)?;
+    }
+
+    // 2. Rebuild primary-key tables when upgrading from legacy symbol-keyed schemas.
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "pair_runtime",
+        "CREATE TABLE pair_runtime_new (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));",
+        "INSERT INTO pair_runtime_new (strategy_id, symbol, mode, status, updated_at) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.mode, t.status, t.updated_at FROM pair_runtime t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_pair_runtime_symbol_mode ON pair_runtime (symbol, mode);",
+        &map,
+    )?;
+
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "pair_execution_guard",
+        "CREATE TABLE pair_execution_guard_new (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, dirty INTEGER NOT NULL, PRIMARY KEY (strategy_id, mode));",
+        "INSERT INTO pair_execution_guard_new (strategy_id, symbol, mode, dirty) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.mode, t.dirty FROM pair_execution_guard t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_pair_execution_guard_symbol_mode ON pair_execution_guard (symbol, mode);",
+        &map,
+    )?;
+
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "paper_accounts",
+        "CREATE TABLE paper_accounts_new (strategy_id TEXT NOT NULL DEFAULT '' PRIMARY KEY, symbol TEXT NOT NULL, position_json TEXT NOT NULL, account_json TEXT NOT NULL);",
+        "INSERT INTO paper_accounts_new (strategy_id, symbol, position_json, account_json) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.position_json, t.account_json FROM paper_accounts t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_paper_accounts_symbol ON paper_accounts (symbol);",
+        &map,
+    )?;
+
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "scoped_grid_stats",
+        "CREATE TABLE scoped_grid_stats_new (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));",
+        "INSERT INTO scoped_grid_stats_new (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.mode, t.total_trades, t.completed_cycles, t.total_realized_profit, t.total_volume_usdc, t.updated_at FROM scoped_grid_stats t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_scoped_grid_stats_symbol_mode ON scoped_grid_stats (symbol, mode);",
+        &map,
+    )?;
+
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "execution_frontiers",
+        "CREATE TABLE execution_frontiers_new (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));",
+        "INSERT INTO execution_frontiers_new (strategy_id, symbol, mode, side, price, timestamp) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.mode, t.side, t.price, t.timestamp FROM execution_frontiers t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_execution_frontiers_symbol_mode ON execution_frontiers (symbol, mode);",
+        &map,
+    )?;
+
+    migrate_pk_table_with_strategy_id(
+        &tx,
+        "cleared_pair_openings",
+        "CREATE TABLE cleared_pair_openings_new (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, quantity TEXT NOT NULL, PRIMARY KEY (strategy_id, mode, client_order_id));",
+        "INSERT INTO cleared_pair_openings_new (strategy_id, symbol, mode, client_order_id, side, price, quantity) SELECT COALESCE(m.strategy_id, 'grid_' || lower(t.symbol) || '_long'), t.symbol, t.mode, t.client_order_id, t.side, t.price, t.quantity FROM cleared_pair_openings t LEFT JOIN temp._legacy_strategy_map m ON m.symbol = t.symbol;",
+        "CREATE INDEX IF NOT EXISTS idx_cleared_pair_openings_symbol_mode ON cleared_pair_openings (symbol, mode);",
+        &map,
+    )?;
+
+    tx.execute_batch("DROP TABLE IF EXISTS temp._legacy_strategy_map;")?;
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS strategy_runtime_state (
+            strategy_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            strategy_type TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (strategy_id, mode)
+        );",
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn run_schema_migrations(conn: &mut Connection) -> Result<()> {
     remove_legacy_admin_auth(conn)?;
     {
@@ -501,5 +800,6 @@ pub(super) fn run_schema_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     migrate_trades_columns_and_scope_index(conn)?;
+    migrate_multi_strategy_schema_on(conn)?;
     finalize_legacy_retirements_and_rollups(conn)
 }

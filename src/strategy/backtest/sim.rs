@@ -1,6 +1,7 @@
 use super::BacktestParams;
 use crate::types::OrderSide;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 
 pub(super) struct BtOrder {
     pub(super) side: OrderSide,
@@ -25,6 +26,10 @@ pub(super) struct Sim<'a> {
     pub(super) fills: u64,
     pub(super) buys: u64,
     pub(super) sells: u64,
+    pub(super) closing_trades: u64,
+    pub(super) winning_trades: u64,
+    pub(super) gross_profit: Decimal,
+    pub(super) gross_loss: Decimal,
     pub(super) peak_equity: Decimal,
     pub(super) max_drawdown: Decimal,
     pub(super) peak_notional: Decimal,
@@ -48,6 +53,10 @@ impl<'a> Sim<'a> {
             fills: 0,
             buys: 0,
             sells: 0,
+            closing_trades: 0,
+            winning_trades: 0,
+            gross_profit: Decimal::ZERO,
+            gross_loss: Decimal::ZERO,
             peak_equity: Decimal::ZERO,
             max_drawdown: Decimal::ZERO,
             peak_notional: Decimal::ZERO,
@@ -227,6 +236,16 @@ impl<'a> Sim<'a> {
             .checked_mul(self.p.maker_fee_rate)
             .unwrap_or(Decimal::MAX);
         self.fees = self.fees.saturating_add(fee);
+        if side == direction.closing_side() {
+            self.closing_trades = self.closing_trades.saturating_add(1);
+            let est_net = realized_delta.saturating_sub(fee.saturating_mul(dec!(2)));
+            if est_net > Decimal::ZERO {
+                self.winning_trades = self.winning_trades.saturating_add(1);
+                self.gross_profit = self.gross_profit.saturating_add(est_net);
+            } else if est_net < Decimal::ZERO {
+                self.gross_loss = self.gross_loss.saturating_add(est_net.abs());
+            }
+        }
         self.last_fill = Some(price);
         self.fills += 1;
         if side == OrderSide::Buy {

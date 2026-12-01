@@ -90,13 +90,13 @@ pub(super) fn preserve_runtime_grid_stats(loaded: &mut GridStats, cached: &GridS
 
 fn reload_durable_base_stats(
     db: &crate::db::Database,
-    symbol: &str,
+    strategy_id: &str,
     mode: TradingMode,
     cached: &GridStats,
 ) -> anyhow::Result<GridStats> {
     let mut base = build_grid_stats(
-        db.load_scoped_stats(symbol, mode)?,
-        Some(db.get_pnl_rollup(symbol, mode)?),
+        db.load_scoped_stats_for_strategy(strategy_id, mode)?,
+        Some(db.get_pnl_rollup_for_strategy(strategy_id, mode)?),
     );
     preserve_runtime_grid_stats(&mut base, cached);
     Ok(base)
@@ -111,6 +111,7 @@ type PersistedTradeOutcome = (
 );
 
 struct PersistTradeInput<'a> {
+    strategy_id: &'a str,
     stored_trade: &'a TradeRecord,
     cached_stats: GridStats,
     stats_dirty: bool,
@@ -128,6 +129,7 @@ fn persist_trade_and_stats_on_db(
     input: PersistTradeInput<'_>,
 ) -> anyhow::Result<PersistedTradeOutcome> {
     let PersistTradeInput {
+        strategy_id,
         stored_trade,
         cached_stats,
         stats_dirty,
@@ -140,7 +142,7 @@ fn persist_trade_and_stats_on_db(
         dedup_client_order_id,
     } = input;
     let base = if stats_dirty {
-        reload_durable_base_stats(db, &stored_trade.symbol, stored_trade.mode, &cached_stats)?
+        reload_durable_base_stats(db, strategy_id, stored_trade.mode, &cached_stats)?
     } else {
         cached_stats
     };
@@ -154,13 +156,13 @@ fn persist_trade_and_stats_on_db(
         dedup_client_order_id,
     )?;
     if status == OrderFillDbOutcome::AlreadyRecorded {
-        let revision = db.symbol_trade_revision(&stored_trade.symbol);
+        let revision = db.symbol_trade_revision(strategy_id);
         return Ok((status, base, None, None, revision));
     }
     let inserted = status == OrderFillDbOutcome::Inserted;
     // Never fail after commit: paper_accounts and PaperLedger have already advanced.
     let reloaded_trades = if trades_dirty {
-        match db.get_recent_trades_for(&stored_trade.symbol, stored_trade.mode, RECENT_TRADE_LIMIT)
+        match db.get_recent_trades_for_strategy(strategy_id, stored_trade.mode, RECENT_TRADE_LIMIT)
         {
             Ok(trades) => Some(recent_trade_cache(trades)),
             Err(err) => {
@@ -173,8 +175,8 @@ fn persist_trade_and_stats_on_db(
     };
     let hourly = (inserted && notify_trade)
         .then(|| {
-            db.get_hourly_trade_stats(
-                &stored_trade.symbol,
+            db.get_hourly_trade_stats_for_strategy(
+                strategy_id,
                 stored_trade.mode,
                 stored_trade.timestamp,
             )
@@ -182,7 +184,7 @@ fn persist_trade_and_stats_on_db(
             .ok()
         })
         .flatten();
-    let revision = db.symbol_trade_revision(&stored_trade.symbol);
+    let revision = db.symbol_trade_revision(strategy_id);
     Ok((
         status,
         if inserted { updated } else { base },
@@ -324,6 +326,10 @@ impl AppState {
         let stats_dirty = self.stats_dirty.load(Ordering::SeqCst);
         let trades_dirty = self.recent_trades_dirty.load(Ordering::SeqCst);
         let cached_stats = self.stats.read().await.clone();
+        let strategy_id = trade
+            .strategy_id
+            .clone()
+            .unwrap_or_else(|| self.strategy_id.clone());
         let stored_trade = trade.clone();
         let stored_paper = paper_state.clone();
         let persisted = self
@@ -332,6 +338,7 @@ impl AppState {
                 persist_trade_and_stats_on_db(
                     db,
                     PersistTradeInput {
+                        strategy_id: &strategy_id,
                         stored_trade: &stored_trade,
                         cached_stats,
                         stats_dirty,
@@ -377,8 +384,18 @@ impl AppState {
             return (status, None);
         }
         if let Some((position, account)) = paper_state {
-            self.apply_committed_paper_state(&trade.symbol, trade.mode, position, account)
-                .await;
+            let strategy_id = trade
+                .strategy_id
+                .as_deref()
+                .unwrap_or(self.strategy_id.as_str());
+            self.apply_committed_paper_state(
+                strategy_id,
+                &trade.symbol,
+                trade.mode,
+                position,
+                account,
+            )
+            .await;
         }
         if !had_reloaded_trades {
             cache_recent_trade(&mut *self.recent_trades.write().await, trade.clone());
@@ -390,6 +407,7 @@ impl AppState {
 
     async fn apply_committed_paper_state(
         &self,
+        strategy_id: &str,
         symbol: &str,
         mode: TradingMode,
         position: PositionInfo,
@@ -399,21 +417,39 @@ impl AppState {
         let mut current_account = self.account.write().await;
         *current_position = position;
         *current_account = account;
-        self.account_view(symbol, mode, &current_position, &current_account);
+        self.account_view_for_strategy(
+            strategy_id,
+            symbol,
+            mode,
+            &current_position,
+            &current_account,
+        );
     }
 
     async fn record_trade_inner(
         self: &Arc<Self>,
-        trade: TradeRecord,
+        mut trade: TradeRecord,
         cycle_profit: Option<Decimal>,
         pair_intent: Option<GridOrder>,
         consumed_pair_source: Option<String>,
         paper_state: Option<(PositionInfo, AccountInfo)>,
         dedup_client_order_id: bool,
     ) -> Option<OrderFillDbOutcome> {
-        let (current_symbol, current_mode, channels, direction, sync_interval_secs) = {
+        let (
+            current_strategy_id,
+            current_strategy_type,
+            current_leg,
+            current_symbol,
+            current_mode,
+            channels,
+            direction,
+            sync_interval_secs,
+        ) = {
             let cfg = self.config.read().await;
             (
+                cfg.resolved_strategy_id(),
+                cfg.strategy_type(),
+                cfg.leg_scope().as_str().to_string(),
                 cfg.exchange.symbol.clone(),
                 cfg.exchange.trading_mode(),
                 super::NotificationChannels::from_app(&cfg),
@@ -421,12 +457,27 @@ impl AppState {
                 cfg.exchange.sync_interval_secs,
             )
         };
-        if trade.symbol != current_symbol || trade.mode != current_mode {
+        if trade.symbol != current_symbol
+            || trade.mode != current_mode
+            || trade
+                .strategy_id
+                .as_deref()
+                .is_some_and(|id| id != current_strategy_id)
+        {
             error!(
                 "Trade scope differs from the active strategy: {}",
                 trade.trade_id
             );
             return None;
+        }
+        if trade.strategy_id.is_none() {
+            trade.strategy_id = Some(current_strategy_id);
+        }
+        if trade.strategy_type.is_none() {
+            trade.strategy_type = Some(current_strategy_type);
+        }
+        if trade.position_side.is_none() {
+            trade.position_side = Some(current_leg);
         }
         let notify_trade = channels.any_enabled()
             && !trade.is_reverse_trade()
@@ -524,11 +575,18 @@ impl AppState {
         let config = self.config.read().await;
         let current_mode = config.exchange.trading_mode();
         let current_symbol = config.exchange.symbol.clone();
+        let current_strategy_id = config.resolved_strategy_id();
         drop(config);
         if !self.stats_dirty.load(Ordering::SeqCst) {
             let mut stats = self.stats.write().await;
             for trade in &verified {
-                if trade.symbol == current_symbol && trade.mode == current_mode {
+                if trade.symbol == current_symbol
+                    && trade.mode == current_mode
+                    && trade
+                        .strategy_id
+                        .as_deref()
+                        .is_none_or(|id| id == current_strategy_id)
+                {
                     stats.total_realized_pnl =
                         stats.total_realized_pnl.saturating_add(trade.realized_pnl);
                     stats.total_commission = stats
@@ -543,7 +601,7 @@ impl AppState {
             }
         }
         let mut recent = self.recent_trades.write().await;
-        let mut updated_symbol = None;
+        let mut updated_scope = false;
         for trade in &verified {
             if let Some(existing) = recent
                 .iter_mut()
@@ -555,12 +613,14 @@ impl AppState {
                 existing.commission_asset = trade.commission_asset.clone();
                 existing.is_maker = trade.is_maker;
                 existing.pnl_verified = true;
-                updated_symbol = Some(trade.symbol.as_str());
+                updated_scope = true;
             }
         }
-        if let Some(symbol) = updated_symbol {
-            self.recent_trades_revision
-                .store(self.db.symbol_trade_revision(symbol), Ordering::Release);
+        if updated_scope {
+            self.recent_trades_revision.store(
+                self.db.symbol_trade_revision(&current_strategy_id),
+                Ordering::Release,
+            );
         }
         Ok(verified)
     }

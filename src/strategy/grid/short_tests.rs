@@ -615,10 +615,16 @@ struct FakeExchange {
 
 async fn fake_server(fake: FakeExchange) -> (String, JoinHandle<()>) {
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async { Json(json!({"dualSidePosition": true})) }))
         .route("/fapi/v1/time", get(|| async { Json(json!({"serverTime": Utc::now().timestamp_millis()})) }))
         .route("/fapi/v2/positionRisk", get(|State(fake): State<FakeExchange>| async move {
-            Json(json!([{"symbol": "SOLUSDC", "positionSide": "BOTH", "positionAmt": fake.position.lock().unwrap().to_string(),
-                "entryPrice": "100", "markPrice": "100.5", "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"}]))
+            let amt = *fake.position.lock().unwrap();
+            Json(json!([
+                {"symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": amt.to_string(),
+                    "entryPrice": "100", "markPrice": "100.5", "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"},
+                {"symbol": "SOLUSDC", "positionSide": "SHORT", "positionAmt": amt.to_string(),
+                    "entryPrice": "100", "markPrice": "100.5", "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"}
+            ]))
         }))
         .route("/fapi/v2/account", get(|| async { Json(json!({
             "totalWalletBalance": "10000", "totalMarginBalance": "10000", "totalUnrealizedProfit": "0", "availableBalance": "10000",
@@ -648,6 +654,7 @@ async fn fake_server(fake: FakeExchange) -> (String, JoinHandle<()>) {
                 order_id: fake.posts.lock().unwrap().len() as i64,
                 client_order_id: found.client_order_id.clone(), symbol: found.symbol, status: "NEW".into(), price: found.price,
                 avg_price: None, orig_qty: found.quantity, executed_qty: Decimal::ZERO, side: query["side"].clone(),
+                position_side: query.get("positionSide").cloned().or_else(|| Some("SHORT".into())),
                 order_type: query["type"].clone(), time_in_force: query["timeInForce"].clone(), update_time: None,
             };
             fake.orders.lock().unwrap().insert(response.client_order_id.clone(), response.clone());
@@ -741,7 +748,7 @@ async fn live_opposite_position_cancels_opening_orders_even_with_stale_prices() 
 }
 
 #[tokio::test]
-async fn live_short_buys_are_reduce_only_and_opening_sells_are_not() {
+async fn live_short_orders_use_short_position_side_without_reduce_only() {
     let fake = FakeExchange::default();
     *fake.position.lock().unwrap() = dec!(-2);
     let (url, server) = fake_server(fake.clone()).await;
@@ -759,9 +766,11 @@ async fn live_short_buys_are_reduce_only_and_opening_sells_are_not() {
     let posts = fake.posts.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!(posts[0]["side"], "SELL");
+    assert_eq!(posts[0]["positionSide"], "SHORT");
     assert!(!posts[0].contains_key("reduceOnly"));
     assert_eq!(posts[1]["side"], "BUY");
-    assert_eq!(posts[1]["reduceOnly"], "true");
+    assert_eq!(posts[1]["positionSide"], "SHORT");
+    assert!(!posts[1].contains_key("reduceOnly"));
     assert!(posts
         .iter()
         .all(|p| p["type"] == "LIMIT" && p["timeInForce"] == "GTX"));
@@ -769,7 +778,7 @@ async fn live_short_buys_are_reduce_only_and_opening_sells_are_not() {
 }
 
 #[tokio::test]
-async fn live_short_tail_is_submitted_as_reduce_only_buy_and_restored() {
+async fn live_short_tail_is_submitted_with_short_position_side_and_restored() {
     let fake = FakeExchange::default();
     *fake.position.lock().unwrap() = dec!(-0.48);
     let (url, server) = fake_server(fake.clone()).await;
@@ -780,7 +789,8 @@ async fn live_short_tail_is_submitted_as_reduce_only_buy_and_restored() {
         let posts = fake.posts.lock().unwrap();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["side"], "BUY");
-        assert_eq!(posts[0]["reduceOnly"], "true");
+        assert_eq!(posts[0]["positionSide"], "SHORT");
+        assert!(!posts[0].contains_key("reduceOnly"));
         assert_eq!(posts[0]["quantity"], "0.48");
     }
     let saved = engine.state.db.load_managed_orders("SOLUSDC").unwrap();
@@ -795,7 +805,11 @@ async fn live_short_tail_is_submitted_as_reduce_only_buy_and_restored() {
         target: saved[0].clone(),
         phase: RemainderPhase::Submitting,
     };
-    engine.state.db.save_remainder_plan(&plan).unwrap();
+    engine
+        .state
+        .db
+        .save_remainder_plan_for_strategy(engine.state.strategy_id(), &plan)
+        .unwrap();
     engine.state.active_orders.write().await.clear();
     assert!(engine.recover_remainder_plan().await.unwrap());
     assert_eq!(active(&engine).await[0].side, OrderSide::Buy);

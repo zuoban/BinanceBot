@@ -189,9 +189,10 @@ impl GridTradingEngine {
         order: &GridOrder,
         cancel_result: Result<BinanceOrderResponse>,
     ) -> Option<bool> {
+        let leg_scope = self.current_leg_scope().await;
         let exchange_order = match cancel_result {
             Ok(canceled) => {
-                if !order.matches_exchange_identity(&canceled) {
+                if !order.matches_exchange_identity_for_scope(&canceled, leg_scope) {
                     self.track_identity_conflict(order, &canceled);
                     self.mark_orders_reconciliation_blocked().await;
                     if !self
@@ -223,7 +224,7 @@ impl GridTradingEngine {
             }
         };
         if let Ok(Some(exchange_order)) = &exchange_order {
-            if !order.matches_exchange_identity(exchange_order) {
+            if !order.matches_exchange_identity_for_scope(exchange_order, leg_scope) {
                 self.track_identity_conflict(order, exchange_order);
                 self.mark_orders_reconciliation_blocked().await;
                 if !self
@@ -538,8 +539,13 @@ impl GridTradingEngine {
                 return false;
             }
         };
+        let leg_scope = self.current_leg_scope().await;
         let client = Arc::clone(&self.client);
-        let mut grid_orders: Vec<BinanceOrderResponse> = live_orders
+        let mut grid_orders: Vec<BinanceOrderResponse> =
+            crate::strategy::core::ExecutionContext::filter_open_orders_for_leg(
+                live_orders,
+                leg_scope,
+            )
             .into_iter()
             .filter(|order| is_grid_order(&order.client_order_id))
             .collect();
@@ -637,12 +643,13 @@ impl GridTradingEngine {
         }
         self.state.active_orders.write().await.clear();
         if !paper {
+            let strategy_id = self.state.strategy_id().to_string();
             if let Err(e) = self
                 .state
                 .db
                 .run_blocking(move |db| {
-                    db.clear_managed_orders(&symbol)?;
-                    db.clear_pair_intents(&symbol, mode)
+                    db.clear_managed_orders_for_strategy(&strategy_id)?;
+                    db.clear_pair_intents_for_strategy(&strategy_id, mode)
                 })
                 .await
             {
@@ -668,6 +675,7 @@ impl GridTradingEngine {
         &self,
         ctx: &UncertainCanceledOrder<'_>,
         confirmation_conflict: bool,
+        leg_scope: crate::config::PositionLegScope,
     ) -> (GridOrder, bool, Option<GridOrder>) {
         let source = ctx
             .managed_sources
@@ -697,13 +705,13 @@ impl GridTradingEngine {
             retained.adopt_compatible_order_id(current);
         }
         let identity_matches = ctx.order.has_valid_symbol_and_side(ctx.symbol)
-            && retained.matches_exchange_identity(ctx.order);
+            && retained.matches_exchange_identity_for_scope(ctx.order, leg_scope);
         let active_matches = current
             .as_ref()
             .is_none_or(|current| current.has_compatible_identity(&retained));
-        let active_list_matches = current
-            .as_ref()
-            .is_none_or(|current| current.matches_exchange_identity(ctx.order));
+        let active_list_matches = current.as_ref().is_none_or(|current| {
+            current.matches_exchange_identity_for_scope(ctx.order, leg_scope)
+        });
         if identity_matches && active_matches && active_list_matches && !confirmation_conflict {
             retained.order_id = Some(ctx.order.order_id);
             retained.reserve_quantity(ctx.order.orig_qty);
@@ -721,11 +729,12 @@ impl GridTradingEngine {
 
     async fn retain_uncertain_canceled_order(&mut self, ctx: UncertainCanceledOrder<'_>) {
         self.block_reconciliation_and_invalidate_caches().await;
+        let leg_scope = self.current_leg_scope().await;
         let confirmation_conflict = ctx
             .confirmation
             .is_some_and(|found| !found.matches_identity(ctx.order));
         let (retained, identity_conflict, previous) = self
-            .stage_uncertain_canceled_order(&ctx, confirmation_conflict)
+            .stage_uncertain_canceled_order(&ctx, confirmation_conflict, leg_scope)
             .await;
         let account = self.client.account_identity_key();
         if identity_conflict {
@@ -734,7 +743,7 @@ impl GridTradingEngine {
                     self.track_identity_conflict(&retained, found);
                 }
             }
-            if !retained.matches_exchange_identity(ctx.order) {
+            if !retained.matches_exchange_identity_for_scope(ctx.order, leg_scope) {
                 self.track_identity_conflict(&retained, ctx.order);
             }
             if let Some(observed) = previous

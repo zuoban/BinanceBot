@@ -6,7 +6,8 @@ impl GridTradingEngine {
         | BotControlAction::UpdateGlobalConfig { reply, .. }
         | BotControlAction::Resume { reply, .. }
         | BotControlAction::Rebalance { reply, .. }
-        | BotControlAction::Reverse { reply, .. } = action
+        | BotControlAction::Reverse { reply, .. }
+        | BotControlAction::CloseRound { reply, .. } = action
         {
             let _ = reply.send(Err("程序正在退出，操作未执行".into()));
         }
@@ -67,6 +68,9 @@ impl GridTradingEngine {
             } => {
                 let fut = self.handle_reverse_action(expected_mode, expected_direction, reply);
                 Box::pin(fut).await;
+            }
+            BotControlAction::CloseRound { reply, .. } => {
+                let _ = reply.send(Err("网格策略不支持结清马丁轮次操作".into()));
             }
             BotControlAction::UpdateConfig { config, reply } => {
                 self.apply_and_reply_config(*config, "Configuration update rejected", reply)
@@ -190,6 +194,20 @@ impl GridTradingEngine {
             let _ = reply.send(Err(message));
             return;
         }
+        if !config.exchange.is_paper() {
+            match self.core.verify_hedge_mode(&self.client, true, true).await {
+                HedgeModeCheckResult::Verified => {}
+                HedgeModeCheckResult::NotHedgeMode => {
+                    let _ =
+                        reply.send(Err(crate::exchange::model::HEDGE_MODE_REQUIRED_ERROR.into()));
+                    return;
+                }
+                HedgeModeCheckResult::Unavailable(detail) => {
+                    let _ = reply.send(Err(format!("无法确认交易所双向持仓模式：{}", detail)));
+                    return;
+                }
+            }
+        }
         if let Err(error) = self
             .state
             .resume_trading_in_mode(expected_mode, expected_epoch)
@@ -214,22 +232,29 @@ impl GridTradingEngine {
         self.shutdown_inner(false).await
     }
 
-    async fn verify_removed_invalid_symbol(&mut self, symbol: &str) -> Result<()> {
+    async fn verify_removed_invalid_symbol(&mut self, _symbol: &str) -> Result<()> {
         anyhow::ensure!(
             self.state.active_orders.read().await.is_empty(),
             "无效交易对仍有内存挂单，请核实恢复数据"
         );
-        let symbol = symbol.to_owned();
+        let strategy_id = self.state.strategy_id().to_string();
         let clear = self
             .state
             .db
             .run_blocking(move |db| {
-                if !db.load_managed_orders(&symbol)?.is_empty() {
+                if !db
+                    .load_managed_orders_for_strategy(&strategy_id)?
+                    .is_empty()
+                {
                     return Ok(false);
                 }
                 for mode in [TradingMode::Unknown, TradingMode::Paper, TradingMode::Live] {
-                    if !db.load_pair_intents(&symbol, mode)?.is_empty()
-                        || db.load_remainder_plan(&symbol, mode)?.is_some()
+                    if !db
+                        .load_pair_intents_for_strategy(&strategy_id, mode)?
+                        .is_empty()
+                        || db
+                            .load_remainder_plan_for_strategy(&strategy_id, mode)?
+                            .is_some()
                     {
                         return Ok(false);
                     }

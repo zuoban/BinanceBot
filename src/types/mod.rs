@@ -212,10 +212,113 @@ pub(super) fn default_sync_interval_secs() -> u64 {
     3
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MartingalePhase {
+    Idle,
+    WaitingEntry,
+    ActiveRound,
+    TrailingTakeProfit,
+    RoundSettling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MartingaleRuntimeSummary {
+    pub phase: MartingalePhase,
+    pub round_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_entry_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_entry_price: Option<Decimal>,
+    pub filled_safety_orders: usize,
+    pub max_safety_orders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_peak_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_order_algo_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rsi: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trend_ema: Option<Decimal>,
+    #[serde(default)]
+    pub cooldown_remaining_bars: usize,
+    #[serde(default)]
+    pub pending_next_round_config: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrendPositionState {
+    #[default]
+    Flat,
+    Long,
+    Short,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrendRuntimeSummary {
+    pub position_state: TrendPositionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_atr: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_stop_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_extreme_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_order_algo_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_processed_kline_close_ms: Option<i64>,
+    #[serde(default)]
+    pub cooldown_remaining: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_atr: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_adx: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_fast_ema: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_slow_ema: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_donchian_high: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_donchian_low: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_supertrend: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_supertrend_dir: Option<String>,
+    #[serde(default)]
+    pub awaiting_post_resume_bar: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "strategy_type", rename_all = "snake_case")]
+pub enum StrategyRuntimeSnapshot {
+    Martingale(MartingaleRuntimeSummary),
+    Trend(TrendRuntimeSummary),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotSnapshot {
     #[serde(default = "chrono::Utc::now")]
     pub generated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub strategy_id: String,
+    #[serde(default)]
+    pub strategy_type: crate::config::StrategyType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<String>,
     pub status: BotStatus,
     pub mode: TradingMode,
     #[serde(default)]
@@ -229,6 +332,14 @@ pub struct BotSnapshot {
     pub account: AccountInfo,
     pub account_cny_rate: Option<crate::fx::CnyRate>,
     pub grid_config: crate::config::GridConfigSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub martingale_config: Option<crate::config::MartingaleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub martingale_state: Option<MartingaleRuntimeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_config: Option<crate::config::TrendConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_state: Option<TrendRuntimeSummary>,
     pub active_orders: Vec<GridOrder>,
     pub recent_trades: Vec<TradeRecord>,
     pub hourly_trade_stats: Option<HourlyTradeStats>,
@@ -256,6 +367,10 @@ pub enum BotControlAction {
     Reverse {
         expected_mode: TradingMode,
         expected_direction: GridDirection,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    CloseRound {
+        expected_mode: TradingMode,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     Shutdown {
@@ -342,6 +457,43 @@ impl<T> ApiResponse<T> {
             data: None,
             message: Some(message.into()),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KlineBar {
+    pub open_time_ms: i64,
+    pub close_time_ms: i64,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    pub volume: Decimal,
+    pub is_closed: bool,
+}
+
+#[must_use]
+pub fn kline_interval_duration_ms(interval: &str) -> Option<i64> {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match interval {
+        "1m" => Some(MINUTE),
+        "3m" => Some(3 * MINUTE),
+        "5m" => Some(5 * MINUTE),
+        "15m" => Some(15 * MINUTE),
+        "30m" => Some(30 * MINUTE),
+        "1h" => Some(HOUR),
+        "2h" => Some(2 * HOUR),
+        "4h" => Some(4 * HOUR),
+        "6h" => Some(6 * HOUR),
+        "8h" => Some(8 * HOUR),
+        "12h" => Some(12 * HOUR),
+        "1d" => Some(DAY),
+        "3d" => Some(3 * DAY),
+        "1w" => Some(7 * DAY),
+        "1M" => Some(30 * DAY),
+        _ => None,
     }
 }
 

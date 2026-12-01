@@ -50,6 +50,7 @@ fn response(order: &GridOrder, id: i64) -> BinanceOrderResponse {
         orig_qty: order.quantity,
         executed_qty: Decimal::ZERO,
         side: "SELL".into(),
+        position_side: Some("LONG".into()),
         order_type: "LIMIT".into(),
         time_in_force: "GTX".into(),
         update_time: None,
@@ -71,6 +72,7 @@ fn lookup(
 
 async fn exchange_server(fake: Exchange) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async { Json(json!({"dualSidePosition": true})) }))
         .route("/fapi/v1/openOrders", get(|State(fake): State<Exchange>| async move {
             if consume(&fake.hide_open) { return Json(Vec::<BinanceOrderResponse>::new()) }
             Json(fake.orders.lock().unwrap().values().filter(|o| !o.is_terminal()).cloned().collect::<Vec<_>>())
@@ -104,6 +106,7 @@ async fn exchange_server(fake: Exchange) -> (String, tokio::task::JoinHandle<()>
             if consume(&fake.reject_post) { return (StatusCode::BAD_REQUEST, Json(json!({"code": -5022, "msg": "would take liquidity"}))) }
             let mut order = response(&source("new", query["price"].parse().unwrap(), query["quantity"].parse().unwrap()), 999);
             order.client_order_id = query["newClientOrderId"].clone();
+            order.position_side = query.get("positionSide").cloned().or(order.position_side);
             fake.orders.lock().unwrap().insert(order.client_order_id.clone(), order.clone());
             if consume(&fake.lose_post) {
                 (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code": -1000, "msg": "response lost"})))
@@ -113,7 +116,7 @@ async fn exchange_server(fake: Exchange) -> (String, tokio::task::JoinHandle<()>
             if consume(&fake.fail_position) {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
             }
-            (StatusCode::OK, Json(json!([{"symbol": "SOLUSDC", "positionAmt": fake.position.lock().unwrap().to_string(), "entryPrice":"120", "markPrice":"122.31", "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"1"}])))
+            (StatusCode::OK, Json(json!([{"symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": fake.position.lock().unwrap().to_string(), "entryPrice":"120", "markPrice":"122.31", "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"1"}])))
         }))
         .route("/fapi/v2/account", get(|| async { Json(json!({
             "totalWalletBalance":"10000", "totalMarginBalance":"10000", "totalUnrealizedProfit":"0", "availableBalance":"10000",
@@ -171,7 +174,8 @@ async fn lost_submit_response_is_adopted_after_restart_with_provenance() {
     let posts = fake.posts.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["quantity"], "0.48");
-    assert_eq!(posts[0]["reduceOnly"], "true");
+    assert_eq!(posts[0]["positionSide"], "LONG");
+    assert!(!posts[0].contains_key("reduceOnly"));
     assert_eq!(posts[0]["timeInForce"], "GTX");
     server.abort();
 }
@@ -426,7 +430,7 @@ async fn partially_filled_remainder_lookup_refreshes_risk_before_reducing_reserv
     let mut plan = engine.load_remainder_plan().await.unwrap().unwrap();
     engine
         .position_cache
-        .get(&engine.client, "SOLUSDC")
+        .get(&engine.client, "SOLUSDC", "LONG")
         .await
         .unwrap();
     engine.account_cache.get(&engine.client).await.unwrap();
@@ -698,9 +702,9 @@ async fn crossed_gtx_rejected_plan_recovers_after_restart_and_replenishes_sells(
         assert!(posts[1..]
             .iter()
             .all(|p| p["newClientOrderId"] != plan.target.client_order_id));
-        assert!(posts
-            .iter()
-            .all(|p| p["timeInForce"] == "GTX" && p["reduceOnly"] == "true"));
+        assert!(posts.iter().all(|p| p["timeInForce"] == "GTX"
+            && p["positionSide"] == "LONG"
+            && !p.contains_key("reduceOnly")));
     }
     // Once retired, the old target cannot reappear or be resubmitted on another cycle.
     restarted.maintain_grid_window().await;

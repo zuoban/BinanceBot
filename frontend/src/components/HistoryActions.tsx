@@ -5,15 +5,16 @@ import { post } from '../lib/api';
 import { downloadDatabase, exportSnapshotNotice, exportSnapshotSuccess, useDatabaseAction } from '../lib/database';
 import { invalidateStrategyQueries } from '../lib/queries';
 
-export function HistoryActions({ symbol }: { symbol: string }) {
+export function HistoryActions({ symbol, strategyId, cacheKey }: { symbol: string; strategyId?: string; cacheKey?: string }) {
   const client = useQueryClient();
   const { busy, run } = useDatabaseAction<'export' | 'clear'>();
-  const path = `/api/pairs/${encodeURIComponent(symbol)}`;
+  const path = strategyId ? `/api/strategies/${encodeURIComponent(strategyId)}` : `/api/pairs/${encodeURIComponent(symbol)}`;
+  const targetKey = cacheKey ?? strategyId ?? symbol;
   const download = () => run('export', async signal => {
     await downloadDatabase(`${path}/database/export`, undefined, signal);
     return exportSnapshotSuccess(`${symbol} 全部模式的成交历史`);
   });
-  const refresh = () => invalidateStrategyQueries(client, { pairs: false, overview: true, snapshot: symbol, clearTrades: symbol, cancelFirst: true });
+  const refresh = () => invalidateStrategyQueries(client, { pairs: false, overview: true, snapshot: targetKey, clearTrades: targetKey, cancelFirst: true });
   const clear = () => run('clear', async () => {
     let started = false;
     try {

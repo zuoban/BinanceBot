@@ -1,5 +1,6 @@
 use super::*;
 
+mod algo_orders;
 mod fill_reconciler;
 mod http_and_signing;
 mod market_data;

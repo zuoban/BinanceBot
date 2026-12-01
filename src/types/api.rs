@@ -5,14 +5,33 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TradingPairView {
+    #[serde(default)]
+    pub(crate) strategy_id: String,
+    #[serde(default)]
+    pub(crate) strategy_type: crate::config::StrategyType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) strategy_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position_side: Option<String>,
     pub(crate) symbol: String,
-    /// True when this pair has a stable /api/pairs/{symbol} route.
+    /// True when this pair has a stable /api/strategies/{id} (and /api/pairs/{symbol}) route.
     pub(crate) scoped: bool,
     pub(crate) status: BotStatus,
     pub(crate) mode: TradingMode,
     #[serde(default)]
     pub(crate) account_scope: String,
     pub(crate) grid_config: crate::config::GridConfigSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) martingale_config: Option<crate::config::MartingaleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trend_config: Option<crate::config::TrendConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CreatedStrategyView {
+    pub(crate) strategy_id: String,
+    pub(crate) symbol: String,
+    pub(crate) strategy_type: crate::config::StrategyType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +43,14 @@ pub(crate) struct OverviewPairView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PairSummary {
+    #[serde(default)]
+    pub(crate) strategy_id: String,
+    #[serde(default)]
+    pub(crate) strategy_type: crate::config::StrategyType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) strategy_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position_side: Option<String>,
     pub(crate) symbol: String,
     pub(crate) status: BotStatus,
     pub(crate) mode: TradingMode,
@@ -32,6 +59,14 @@ pub(crate) struct PairSummary {
     #[serde(default = "super::default_sync_interval_secs")]
     pub(crate) sync_interval_secs: u64,
     pub(crate) grid_config: crate::config::GridConfigSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) martingale_config: Option<crate::config::MartingaleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) martingale_state: Option<super::MartingaleRuntimeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trend_config: Option<crate::config::TrendConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trend_state: Option<super::TrendRuntimeSummary>,
     pub(crate) ticker: SummaryTicker,
     pub(crate) position: SummaryPosition,
     pub(crate) stats: SummaryStats,
@@ -81,6 +116,12 @@ pub(crate) struct OverviewSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TodayPnlGroup {
+    #[serde(default)]
+    pub(crate) strategy_id: String,
+    #[serde(default)]
+    pub(crate) strategy_type: crate::config::StrategyType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position_side: Option<String>,
     pub(crate) symbol: String,
     pub(crate) mode: TradingMode,
     pub(crate) realized_pnl: Decimal,
@@ -324,13 +365,25 @@ pub(crate) struct WebGlobalConfigView {
 pub(crate) struct UpdateConfigPayload {
     #[serde(default)]
     pub(crate) baseline_version: Option<String>,
+    #[serde(default)]
+    pub(crate) strategy_type: Option<crate::config::StrategyType>,
+    #[serde(default)]
+    pub(crate) strategy_name: Option<String>,
     pub(crate) symbol: String,
     #[serde(default)]
     pub(crate) direction: Option<GridDirection>,
+    #[serde(default)]
     pub(crate) grid_interval: Decimal,
+    #[serde(default)]
     pub(crate) order_amount_usdc: Decimal,
+    #[serde(default)]
     pub(crate) buy_window: usize,
+    #[serde(default)]
     pub(crate) sell_window: usize,
+    #[serde(default)]
+    pub(crate) martingale_config: Option<crate::config::MartingaleConfig>,
+    #[serde(default)]
+    pub(crate) trend_config: Option<crate::config::TrendConfig>,
     #[serde(default)]
     pub(crate) post_only: Option<bool>,
     /// Retired: the run mode now derives from API credentials. Rejected so a
@@ -377,12 +430,16 @@ impl std::fmt::Debug for UpdateConfigPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             baseline_version,
+            strategy_type,
+            strategy_name,
             symbol,
             direction,
             grid_interval,
             order_amount_usdc,
             buy_window,
             sell_window,
+            martingale_config,
+            trend_config,
             post_only,
             dry_run,
             is_testnet,
@@ -409,12 +466,16 @@ impl std::fmt::Debug for UpdateConfigPayload {
         } = self;
         f.debug_struct("UpdateConfigPayload")
             .field("baseline_version", baseline_version)
+            .field("strategy_type", strategy_type)
+            .field("strategy_name", strategy_name)
             .field("symbol", symbol)
             .field("direction", direction)
             .field("grid_interval", grid_interval)
             .field("order_amount_usdc", order_amount_usdc)
             .field("buy_window", buy_window)
             .field("sell_window", sell_window)
+            .field("martingale_config", martingale_config)
+            .field("trend_config", trend_config)
             .field("post_only", post_only)
             .field("dry_run", dry_run)
             .field("is_testnet", is_testnet)
@@ -481,6 +542,12 @@ impl UpdateConfigPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WebConfigView {
     pub(crate) config_version: String,
+    #[serde(default)]
+    pub(crate) strategy_id: String,
+    #[serde(default)]
+    pub(crate) strategy_type: crate::config::StrategyType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) strategy_name: Option<String>,
     pub(crate) symbol: String,
     pub(crate) direction: GridDirection,
     pub(crate) grid_interval: Decimal,
@@ -506,6 +573,10 @@ pub(crate) struct WebConfigView {
     pub(crate) pause_on_max_position: bool,
     pub(crate) cancel_opening_on_max_position: bool,
     pub(crate) min_liquidation_distance_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) martingale_config: Option<crate::config::MartingaleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trend_config: Option<crate::config::TrendConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tick_size: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]

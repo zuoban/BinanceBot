@@ -3,13 +3,14 @@ import { Button, Card } from 'antd';
 import { modeLabel } from '../lib/format';
 import { groupTradePnl, positionAmount } from '../lib/portfolio';
 import { sameTrades } from '../lib/tableEqual';
-import type { Mode, Overview, Status, Trade } from '../lib/types';
+import type { Mode, Overview, Status, StrategyType, Trade } from '../lib/types';
 import { FreshnessText, NoData, Pnl, SignalButton, SignalChip, type Signal } from './Common';
 import { LoadErrorBoundary } from './LoadErrorBoundary';
 
 const LazyTradesTable = lazy(() => import('./DataTables').then(mod => ({ default: mod.TradesTable })));
 
 type StatusFilter = 'all' | Status | 'LIVE';
+export type StrategyTypeFilter = 'all' | StrategyType;
 type OverviewSort = 'position' | 'symbol' | 'today' | 'orders';
 
 const positionAmountCache = new WeakMap<Overview['pairs'][number]['snapshot'], number | null>();
@@ -28,10 +29,12 @@ export function filterAndSortOverviewEntries(
   statusFilter: StatusFilter,
   sort: OverviewSort,
   tradeCountsBySymbol: Map<string, { buy: number; sell: number } | null>,
+  strategyTypeFilter: StrategyTypeFilter = 'all',
 ) {
   const query = search.toUpperCase().trim();
   const matchesStatus = (e: Overview['pairs'][number]) => statusFilter === 'all' || (statusFilter === 'LIVE' ? e.mode === 'LIVE' : e.snapshot.status === statusFilter);
-  const filtered = entries.filter(e => e.snapshot.symbol.includes(query) && matchesStatus(e));
+  const matchesType = (e: Overview['pairs'][number]) => strategyTypeFilter === 'all' || (e.snapshot.strategy_type ?? 'grid') === strategyTypeFilter;
+  const filtered = entries.filter(e => (e.snapshot.symbol.includes(query) || (e.snapshot.strategy_name?.toUpperCase().includes(query) ?? false)) && matchesStatus(e) && matchesType(e));
   if (sort === 'position') {
     return filtered
       .map(entry => ({ entry, running: Number(entry.snapshot.status === 'RUNNING'), amount: cachedPositionAmount(entry.snapshot) }))
@@ -39,9 +42,9 @@ export function filterAndSortOverviewEntries(
       .map(item => item.entry);
   }
   if (sort === 'today') {
-    const totalToday = (symbol: string) => { const c = tradeCountsBySymbol.get(symbol); return c ? c.buy + c.sell : -1; };
+    const totalToday = (key: string) => { const c = tradeCountsBySymbol.get(key); return c ? c.buy + c.sell : -1; };
     return filtered
-      .map(entry => ({ entry, count: totalToday(entry.snapshot.symbol) }))
+      .map(entry => ({ entry, count: totalToday(entry.snapshot.strategy_id || entry.snapshot.symbol) }))
       .sort((a, b) => (b.count - a.count) || a.entry.snapshot.symbol.localeCompare(b.entry.snapshot.symbol))
       .map(item => item.entry);
   }

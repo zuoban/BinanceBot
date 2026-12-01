@@ -19,9 +19,11 @@ use tracing::warn;
 #[cfg(test)]
 use tracing::{error, info};
 
+pub(crate) mod kline_hub;
 pub(crate) mod market_hub;
 pub(crate) mod user_data;
 
+pub(crate) use kline_hub::{KlineStreamHub, KlineSubscription, KlineSubscriptionKey};
 pub(crate) use market_hub::MarketStreamHub;
 pub(crate) use user_data::{UserDataHub, UserDataScope};
 

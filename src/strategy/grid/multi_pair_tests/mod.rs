@@ -60,3 +60,4 @@ fn ticker(symbol: &str, price: Decimal) -> TickerInfo {
 
 mod isolation_and_transitions;
 mod partial_fills_and_inconsistent;
+mod phase1b_hedge_mode;

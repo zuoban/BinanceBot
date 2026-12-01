@@ -15,6 +15,7 @@ async fn partial_fill_refreshes_inflight_position_and_fails_closed_on_error() {
     let release = Arc::new(Notify::new());
     let orders_requested = Arc::new(Notify::new());
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async { Json(json!({"dualSidePosition": true})) }))
         .route("/fapi/v2/positionRisk", get({
             let calls = calls.clone();
             let stage = stage.clone();
@@ -38,7 +39,7 @@ async fn partial_fill_refreshes_inflight_position_and_fails_closed_on_error() {
                     }
                     let size = if call == 0 { "0" } else if stage.load(Ordering::SeqCst) == 1 { "1" } else { "1.5" };
                     (StatusCode::OK, Json(json!([{
-                        "symbol": "SOLUSDC", "positionSide": "BOTH", "positionAmt": size,
+                        "symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": size,
                         "entryPrice": "100", "markPrice": "100", "unRealizedProfit": "0",
                         "liquidationPrice": "0", "leverage": "20"
                     }])))
@@ -57,7 +58,7 @@ async fn partial_fill_refreshes_inflight_position_and_fails_closed_on_error() {
                     Json(json!([{
                         "orderId": 123, "clientOrderId": "gb_partial", "symbol": "SOLUSDC",
                         "status": "PARTIALLY_FILLED", "price": "100", "origQty": "2",
-                        "executedQty": filled, "side": "BUY", "type": "LIMIT", "timeInForce": "GTX"
+                        "executedQty": filled, "side": "BUY", "positionSide": "LONG", "type": "LIMIT", "timeInForce": "GTX"
                     }]))
                 }
             }
@@ -117,7 +118,8 @@ async fn partial_fill_refreshes_inflight_position_and_fails_closed_on_error() {
         .insert(order.client_order_id.clone(), order);
     let cache = engine.position_cache.clone();
     let client = engine.client.clone();
-    let old_load = tokio::spawn(async move { cache.get(&client, "SOLUSDC").await.unwrap() });
+    let old_load =
+        tokio::spawn(async move { cache.get(&client, "SOLUSDC", "LONG").await.unwrap() });
     loading.notified().await;
     let sync = tokio::spawn(async move {
         let ok = engine.sync_live_orders().await;
@@ -237,7 +239,7 @@ async fn pause_during_partial_fill_refresh_keeps_discovered_order_recoverable() 
                 Json(
                     json!([{"orderId":123, "clientOrderId":"gb_pause_partial", "symbol":"SOLUSDC",
                 "status":"PARTIALLY_FILLED", "price":"100", "origQty":"2", "executedQty":"1",
-                "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]),
+                "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]),
                 )
             }),
         )
@@ -253,7 +255,7 @@ async fn pause_during_partial_fill_refresh_keeps_discovered_order_recoverable() 
                         started.notify_one();
                         release.notified().await;
                         Json(
-                            json!([{"symbol":"SOLUSDC", "positionSide":"BOTH", "positionAmt":"1",
+                            json!([{"symbol":"SOLUSDC", "positionSide":"LONG", "positionAmt":"1",
                         "entryPrice":"100", "markPrice":"100", "unRealizedProfit":"0",
                         "liquidationPrice":"0", "leverage":"20"}]),
                         )
@@ -310,7 +312,7 @@ async fn inconsistent_open_order_uses_individual_lookup_to_recover() {
             .route("/fapi/v1/openOrders", get(|| async {
                 Json(json!([{"orderId":123, "clientOrderId":"gb_inconsistent", "symbol":"SOLUSDC",
                     "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-                    "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]))
+                    "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]))
             }))
             .route("/fapi/v1/order", get({
                 let stage = stage.clone();
@@ -326,12 +328,12 @@ async fn inconsistent_open_order_uses_individual_lookup_to_recover() {
                             else if status == "FILLED" { "2" } else { "1" };
                         (StatusCode::OK, Json(json!({"orderId":123, "clientOrderId":"gb_inconsistent",
                             "symbol":"SOLUSDC", "status":status, "price":"100", "origQty":"2",
-                            "executedQty":executed, "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"})))
+                            "executedQty":executed, "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"})))
                     }
                 }
             }))
             .route("/fapi/v2/positionRisk", get(|| async {
-                Json(json!([{"symbol":"SOLUSDC", "positionSide":"BOTH", "positionAmt":"2",
+                Json(json!([{"symbol":"SOLUSDC", "positionSide":"LONG", "positionAmt":"2",
                     "entryPrice":"100", "markPrice":"100", "unRealizedProfit":"0",
                     "liquidationPrice":"0", "leverage":"20"}]))
             }))
@@ -440,7 +442,7 @@ async fn inconsistent_open_order_identity_conflicts_preserve_original_record() {
                     Json(
                         json!([{"orderId":id, "clientOrderId":"gb_identity", "symbol":symbol,
                     "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-                    "side":side, "type":"LIMIT", "timeInForce":"GTX"}]),
+                    "side":side, "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]),
                     )
                 }),
             )
@@ -519,7 +521,7 @@ async fn inconsistent_open_order_preserves_existing_disk_order_metadata() {
             Json(
                 json!([{"orderId":123, "clientOrderId":"gb_disk_metadata", "symbol":"SOLUSDC",
             "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-            "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]),
+            "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]),
             )
         }),
     );
@@ -577,7 +579,7 @@ async fn inconsistent_order_blocks_other_pairs_before_waiting_for_lookup() {
                 Json(
                     json!([{"orderId":123, "clientOrderId":"gb_unknown", "symbol":"SOLUSDC",
                 "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-                "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]),
+                "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]),
                 )
             }),
         )
@@ -595,7 +597,7 @@ async fn inconsistent_order_blocks_other_pairs_before_waiting_for_lookup() {
                         Json(
                             json!({"orderId":123, "clientOrderId":"gb_unknown", "symbol":"SOLUSDC",
                         "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-                        "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}),
+                        "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}),
                         )
                     }
                 }
@@ -678,7 +680,7 @@ async fn inconsistent_individual_lookup_revokes_readiness_before_next_lookup() {
                     let id: i64 = query["orderId"].parse().unwrap();
                     Json(json!({"orderId":id, "clientOrderId":format!("gb_query_{id}"), "symbol":"SOLUSDC",
                         "status":if call == 0 { "FILLED" } else { "NEW" }, "price":"100",
-                        "origQty":"1", "executedQty":"0", "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}))
+                        "origQty":"1", "executedQty":"0", "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}))
                 }
             }
         }));

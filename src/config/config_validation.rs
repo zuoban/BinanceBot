@@ -1,4 +1,7 @@
-use super::{AppConfig, ExchangeConfig, GridConfig, NtfyConfig, ServerConfig, TelegramConfig};
+use super::{
+    validate_strategy_id as check_strategy_id, AppConfig, ExchangeConfig, GridConfig, NtfyConfig,
+    ServerConfig, TelegramConfig,
+};
 use anyhow::Context;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -6,30 +9,100 @@ use rust_decimal_macros::dec;
 const MAX_CONFIG_NOTIONAL_OR_PRICE: Decimal = dec!(1_000_000_000_000);
 pub(crate) const MAX_SYNC_INTERVAL_SECS: u64 = 300;
 
+pub(crate) fn check_leg_conflict_against(
+    existing: &[super::StrategyInstanceConfig],
+    ignore_id: Option<&str>,
+    symbol: &str,
+    leg: super::PositionLegScope,
+) -> anyhow::Result<()> {
+    for other in existing {
+        if ignore_id.is_some_and(|id| other.id == id) || !other.symbol.eq_ignore_ascii_case(symbol)
+        {
+            continue;
+        }
+        if other.strategy.leg_scope().conflicts_with(leg) {
+            let label = super::normalized_strategy_name(other.name.clone())
+                .unwrap_or_else(|| other.id.clone());
+            anyhow::bail!(
+                "{} 的 {} 仓位腿已被策略「{}」占用，请选用其他方向或创建其他交易对",
+                symbol,
+                leg.label_zh(),
+                label
+            );
+        }
+    }
+    Ok(())
+}
+
 impl AppConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_global_position_limit(self.global_max_position_notional)?;
         validate_min_available_margin_pct(self.min_available_margin_pct)?;
-        if !self.pairs.is_empty() {
+        if !self.strategies.is_empty() || !self.pairs.is_empty() {
             for config in self.strategy_configs()? {
-                config
-                    .validate()
-                    .with_context(|| format!("交易对 {} 配置无效", config.exchange.symbol))?;
+                config.validate().with_context(|| {
+                    format!(
+                        "策略 {} ({}) 配置无效",
+                        config.resolved_strategy_id(),
+                        config.exchange.symbol
+                    )
+                })?;
             }
             return Ok(());
         }
+        if let Some(id) = self.strategy_id.as_deref() {
+            check_strategy_id(id)?;
+        }
         validate_symbol(&self.exchange.symbol)?;
-        self.grid.validate()?;
+        self.resolved_strategy_config().validate()?;
         self.exchange.validate()?;
         self.telegram.validate()?;
         self.ntfy.validate()?;
         Ok(())
     }
 
-    /// Resolve independent engine configs; the global symbol is ignored when pairs are explicit.
+    /// Resolve independent engine configs; the global symbol is ignored when strategies/pairs are explicit.
     pub fn strategy_configs(&self) -> anyhow::Result<Vec<Self>> {
+        if !self.strategies.is_empty() {
+            let mut ids = std::collections::HashSet::new();
+            let mut configs = Vec::with_capacity(self.strategies.len());
+            for (idx, entry) in self.strategies.iter().enumerate() {
+                check_strategy_id(&entry.id)?;
+                anyhow::ensure!(ids.insert(&entry.id), "重复配置策略 ID: {}", entry.id);
+                validate_symbol(&entry.symbol)?;
+                check_leg_conflict_against(
+                    &self.strategies[..idx],
+                    None,
+                    &entry.symbol,
+                    entry.strategy.leg_scope(),
+                )?;
+                let mut config = self.clone();
+                config.strategies.clear();
+                config.pairs.clear();
+                config.strategy_id = Some(entry.id.clone());
+                config.strategy_name = super::normalized_strategy_name(entry.name.clone());
+                config.exchange.symbol = entry.symbol.clone();
+                config.strategy = Some(entry.strategy.clone());
+                match &entry.strategy {
+                    super::StrategyConfig::Grid(grid) => config.grid = *grid,
+                    super::StrategyConfig::Martingale(m) => {
+                        config.grid.direction = m.direction;
+                    }
+                    super::StrategyConfig::Trend(t) => {
+                        config.grid.direction = t.direction.default_grid_direction();
+                    }
+                }
+                configs.push(config);
+            }
+            return Ok(configs);
+        }
         if self.pairs.is_empty() {
-            return Ok(vec![self.clone()]);
+            let mut single = self.clone();
+            if single.strategy_id.is_none() {
+                single.strategy_id = Some(single.resolved_strategy_id());
+            }
+            single.strategy_name = super::normalized_strategy_name(single.strategy_name.take());
+            return Ok(vec![single]);
         }
         let mut symbols = std::collections::HashSet::new();
         let mut configs = Vec::with_capacity(self.pairs.len());
@@ -41,9 +114,15 @@ impl AppConfig {
                 pair.symbol
             );
             let mut config = self.clone();
+            config.strategies.clear();
             config.pairs.clear();
             config.exchange.symbol = pair.symbol.clone();
             config.grid = pair.grid.unwrap_or(self.grid);
+            config.strategy_id = Some(super::legacy_grid_strategy_id(
+                &pair.symbol,
+                config.grid.direction,
+            ));
+            config.strategy_name = None;
             configs.push(config);
         }
         Ok(configs)
@@ -107,6 +186,295 @@ impl GridConfig {
             anyhow::ensure!(
                 distance > Decimal::ZERO && distance < dec!(100),
                 "强平距离阈值必须大于 0 且小于 100（百分比）"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl super::MartingaleConfig {
+    /// Compute cumulative price deviations `[D_1, ..., D_N]` in percentage points.
+    pub fn cumulative_deviations_pct(&self) -> anyhow::Result<Vec<Decimal>> {
+        anyhow::ensure!(
+            (1..=15).contains(&self.max_safety_orders),
+            "最大安全单数量必须在 1-15 之间"
+        );
+        anyhow::ensure!(
+            self.price_deviation_pct > Decimal::ZERO && self.price_deviation_pct < dec!(95),
+            "初始安全单偏离百分比必须大于 0 且小于 95"
+        );
+        anyhow::ensure!(
+            self.step_scale >= Decimal::ONE && self.step_scale <= dec!(10),
+            "安全单间距乘数必须在 1.0-10.0 之间"
+        );
+        let mut out = Vec::with_capacity(self.max_safety_orders);
+        let mut cumulative = Decimal::ZERO;
+        let mut step = self.price_deviation_pct;
+        for idx in 0..self.max_safety_orders {
+            if idx > 0 {
+                step = step
+                    .checked_mul(self.step_scale)
+                    .ok_or_else(|| anyhow::anyhow!("安全单累计偏离超出数值范围"))?;
+            }
+            cumulative = cumulative
+                .checked_add(step)
+                .ok_or_else(|| anyhow::anyhow!("安全单累计偏离超出数值范围"))?;
+            anyhow::ensure!(cumulative <= dec!(1000), "安全单累计偏离过大");
+            out.push(cumulative);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.base_order_usdc > Decimal::ZERO
+                && self.base_order_usdc <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+            "首单名义金额必须大于 0 且不超过允许上限"
+        );
+        anyhow::ensure!(
+            self.safety_order_usdc > Decimal::ZERO
+                && self.safety_order_usdc <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+            "基础安全单金额必须大于 0 且不超过允许上限"
+        );
+        anyhow::ensure!(
+            (1..=15).contains(&self.max_safety_orders),
+            "最大安全单数量必须在 1-15 之间"
+        );
+        anyhow::ensure!(
+            (1..=self.max_safety_orders).contains(&self.active_safety_window),
+            "盘口活跃安全单窗口必须在 1 与最大安全单数量之间"
+        );
+        anyhow::ensure!(
+            self.volume_scale >= Decimal::ONE && self.volume_scale <= dec!(10),
+            "安全单倍投乘数必须在 1.0-10.0 之间"
+        );
+        let mut notional = self.safety_order_usdc;
+        for idx in 0..self.max_safety_orders {
+            if idx > 0 {
+                notional = notional
+                    .checked_mul(self.volume_scale)
+                    .ok_or_else(|| anyhow::anyhow!("安全单名义金额超出数值范围"))?;
+            }
+            anyhow::ensure!(
+                notional <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                "第 {} 档安全单金额超出允许上限",
+                idx + 1
+            );
+        }
+        let deviations = self.cumulative_deviations_pct()?;
+        let max_dev = *deviations.last().unwrap_or(&Decimal::ZERO);
+        if self.direction == crate::types::GridDirection::Long {
+            anyhow::ensure!(
+                max_dev < dec!(95),
+                "做多方向最大安全单累计偏离（{max_dev}%）必须严格小于 95%"
+            );
+        }
+        anyhow::ensure!(
+            self.take_profit_pct > Decimal::ZERO && self.take_profit_pct <= dec!(500),
+            "止盈百分比必须大于 0 且不超过 500%"
+        );
+        if let Some(callback) = self.trailing_tp_callback_pct {
+            anyhow::ensure!(
+                callback > Decimal::ZERO && callback < self.take_profit_pct,
+                "追踪止盈回撤百分比必须大于 0 且严格小于止盈百分比"
+            );
+        }
+        if let Some(stop_loss) = self.stop_loss_pct {
+            anyhow::ensure!(
+                stop_loss > max_dev,
+                "硬止损百分比（{stop_loss}%）必须严格大于最后一档安全单累计偏离（{max_dev}%）"
+            );
+            if self.direction == crate::types::GridDirection::Long {
+                anyhow::ensure!(stop_loss < dec!(99), "做多硬止损百分比必须严格小于 99%");
+            }
+        }
+        if let Some(rsi) = &self.entry_rsi {
+            anyhow::ensure!(
+                crate::types::kline_interval_duration_ms(&rsi.interval).is_some(),
+                "不支持的 RSI K 线周期：{}",
+                rsi.interval
+            );
+            anyhow::ensure!((2..=100).contains(&rsi.period), "RSI 周期必须在 2-100 之间");
+            anyhow::ensure!(
+                rsi.threshold >= Decimal::ONE && rsi.threshold <= dec!(99),
+                "RSI 入场阈值必须在 1-99 之间"
+            );
+        }
+        if let Some(ema) = &self.trend_ema_filter {
+            anyhow::ensure!(
+                crate::types::kline_interval_duration_ms(&ema.interval).is_some(),
+                "不支持的趋势 EMA K 线周期：{}",
+                ema.interval
+            );
+            anyhow::ensure!(
+                (5..=500).contains(&ema.period),
+                "趋势 EMA 周期必须在 5-500 之间"
+            );
+        }
+        anyhow::ensure!(
+            self.stop_loss_cooldown_bars <= 200,
+            "止损冷却 K 线根数必须在 0-200 之间"
+        );
+        if let Some(limit) = self.max_position_usdc {
+            anyhow::ensure!(
+                limit > Decimal::ZERO && limit <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                "最大持仓金额必须大于 0 且不超过允许上限"
+            );
+        }
+        if let Some(distance) = self.min_liquidation_distance_pct {
+            anyhow::ensure!(
+                distance > Decimal::ZERO && distance < dec!(100),
+                "强平距离阈值必须大于 0 且小于 100（百分比）"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl super::TrendConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::types::kline_interval_duration_ms(&self.kline_interval).is_some(),
+            "CTA 趋势策略 K 线周期不受支持：{}",
+            self.kline_interval
+        );
+        anyhow::ensure!(
+            (2..=200).contains(&self.atr_period),
+            "CTA ATR 周期必须在 2-200 之间"
+        );
+        match &self.template {
+            super::TrendTemplateConfig::Donchian {
+                entry_period,
+                exit_period,
+                filter_ema_period,
+            } => {
+                anyhow::ensure!(
+                    (2..=500).contains(entry_period),
+                    "唐奇安入场突破周期必须在 2-500 之间"
+                );
+                anyhow::ensure!(
+                    (1..=*entry_period).contains(exit_period),
+                    "唐奇安出场周期必须在 1 与入场周期之间"
+                );
+                if let Some(ema_p) = filter_ema_period {
+                    anyhow::ensure!(
+                        (5..=500).contains(ema_p),
+                        "唐奇安过滤 EMA 周期必须在 5-500 之间"
+                    );
+                }
+            }
+            super::TrendTemplateConfig::DualEma {
+                fast_period,
+                slow_period,
+                min_spread_pct,
+                cooldown_bars,
+            } => {
+                anyhow::ensure!(
+                    (2..=200).contains(fast_period),
+                    "双 EMA 快线周期必须在 2-200 之间"
+                );
+                anyhow::ensure!(
+                    *slow_period > *fast_period && *slow_period <= 500,
+                    "双 EMA 慢线周期必须严格大于快线周期且不超过 500"
+                );
+                anyhow::ensure!(
+                    *min_spread_pct >= Decimal::ZERO && *min_spread_pct <= dec!(10),
+                    "双 EMA 最小偏离过滤须在 0-10% 之间"
+                );
+                anyhow::ensure!(*cooldown_bars <= 100, "双 EMA 冷却 K 线数不能超过 100");
+            }
+            super::TrendTemplateConfig::Supertrend {
+                atr_period,
+                multiplier,
+                ..
+            } => {
+                anyhow::ensure!(
+                    (2..=200).contains(atr_period),
+                    "Supertrend ATR 周期必须在 2-200 之间"
+                );
+                anyhow::ensure!(
+                    *multiplier >= dec!(0.5) && *multiplier <= dec!(20),
+                    "Supertrend 倍数必须在 0.5-20.0 之间"
+                );
+            }
+        }
+        match &self.sizing {
+            super::TrendSizingMode::FixedNotional { order_usdc } => {
+                anyhow::ensure!(
+                    *order_usdc > Decimal::ZERO && *order_usdc <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                    "固定开仓名义金额必须大于 0 且不超过允许上限"
+                );
+            }
+            super::TrendSizingMode::FixedRiskAtr {
+                risk_usdc,
+                atr_period,
+                stop_atr_mult,
+                max_position_usdc,
+            } => {
+                anyhow::ensure!(
+                    *risk_usdc > Decimal::ZERO && *risk_usdc <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                    "单笔固定风险金额必须大于 0 且不超过允许上限"
+                );
+                anyhow::ensure!(
+                    (2..=200).contains(atr_period),
+                    "风险定仓 ATR 周期必须在 2-200 之间"
+                );
+                anyhow::ensure!(
+                    *stop_atr_mult > Decimal::ZERO && *stop_atr_mult <= dec!(20),
+                    "风险定仓止损 ATR 倍数必须在 (0, 20] 之间"
+                );
+                anyhow::ensure!(
+                    *max_position_usdc > Decimal::ZERO
+                        && *max_position_usdc <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                    "风险定仓最大名义金额上限必须大于 0 且不超过允许上限"
+                );
+            }
+        }
+        if let Some(mult) = self.stop_atr_mult {
+            anyhow::ensure!(
+                mult > Decimal::ZERO && mult <= dec!(20),
+                "初始 ATR 止损倍数必须在 (0, 20] 之间"
+            );
+        }
+        if let Some(act) = self.trailing_activation_pct {
+            anyhow::ensure!(
+                act > Decimal::ZERO && act <= dec!(200),
+                "移动止盈激活涨幅必须在 (0, 200]% 之间"
+            );
+        }
+        if let Some(cb) = self.trailing_callback_pct {
+            anyhow::ensure!(
+                cb > Decimal::ZERO && cb < dec!(50),
+                "移动止盈回撤比例必须在 (0, 50)% 之间"
+            );
+        }
+        if let Some(atr_mult) = self.trailing_atr_mult {
+            anyhow::ensure!(
+                atr_mult > Decimal::ZERO && atr_mult <= dec!(20),
+                "移动止盈 ATR 倍数必须在 (0, 20] 之间"
+            );
+        }
+        anyhow::ensure!(
+            self.sl_update_debounce_pct > Decimal::ZERO && self.sl_update_debounce_pct <= dec!(10),
+            "止损单改价防抖阈值必须在 (0, 10]% 之间"
+        );
+        if let Some(limit) = self.max_position_usdc {
+            anyhow::ensure!(
+                limit > Decimal::ZERO && limit <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+                "CTA 最大持仓名义价值必须大于 0 且不超过允许上限"
+            );
+        }
+        if let Some(distance) = self.min_liquidation_distance_pct {
+            anyhow::ensure!(
+                distance > Decimal::ZERO && distance < dec!(100),
+                "强平距离阈值必须大于 0 且小于 100（百分比）"
+            );
+        }
+        if let Some(adx) = &self.adx_filter {
+            anyhow::ensure!((2..=100).contains(&adx.period), "ADX 周期必须在 2-100 之间");
+            anyhow::ensure!(
+                adx.min_adx >= Decimal::ZERO && adx.min_adx <= dec!(100),
+                "ADX 最小趋势强度阈值必须在 0-100 之间"
             );
         }
         Ok(())
@@ -300,6 +668,19 @@ pub(crate) fn validate_min_available_margin_pct(pct: Option<Decimal>) -> anyhow:
             "可用保证金比例阈值必须大于 0 且小于 100（百分比）"
         );
     }
+    Ok(())
+}
+
+pub fn validate_strategy_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "策略 ID 只能包含 1-64 位字母、数字、下划线或连字符: {}",
+        id
+    );
     Ok(())
 }
 

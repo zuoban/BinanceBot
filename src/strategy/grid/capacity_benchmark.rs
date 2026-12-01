@@ -203,7 +203,7 @@ async fn simulated_live_reconciliation() {
         (0..pairs)
             .map(|i| {
                 json!({
-                    "symbol": format!("BENCH{i}USDT"), "positionSide": "BOTH",
+                    "symbol": format!("BENCH{i}USDT"), "positionSide": "LONG",
                     "positionAmt": "0", "entryPrice": "0", "markPrice": "100",
                     "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"
                 })
@@ -294,6 +294,7 @@ async fn simulated_live_reconciliation() {
                             "origQty": "1",
                             "executedQty": "0",
                             "side": "BUY",
+                            "positionSide": "LONG",
                             "type": "LIMIT",
                             "timeInForce": "GTX"
                         }))

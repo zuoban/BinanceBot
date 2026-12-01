@@ -114,7 +114,7 @@ it('locks the symbol while adding a pair and unlocks it if saving fails', async 
   await selectSymbol(user, 'SOLUSDC');
   const symbol = screen.getByLabelText('合约交易对');
   await user.click(screen.getByRole('button', { name: '保存并添加' }));
-  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/pairs', expect.objectContaining({ symbol: 'SOLUSDC' })));
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/strategies', expect.objectContaining({ symbol: 'SOLUSDC', strategy_type: 'grid' })));
   await waitFor(() => expect(symbol).toBeDisabled());
   await act(async () => { fail(new Error('保存失败')); });
   await waitFor(() => expect(mocks.error).toHaveBeenCalledWith('保存失败'));
@@ -153,8 +153,8 @@ it('submits the new strategy defaults', async () => {
   const user = userEvent.setup();
   await selectSymbol(user, 'SOLUSDC');
   await user.click(screen.getByRole('button', { name: '保存并添加' }));
-  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/pairs', expect.objectContaining({
-    symbol: 'SOLUSDC', buy_window: 3, sell_window: 3, max_position_usdc: '1000', pause_on_max_position: true, post_only: true,
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/strategies', expect.objectContaining({
+    symbol: 'SOLUSDC', strategy_type: 'grid', buy_window: 3, sell_window: 3, max_position_usdc: '1000', pause_on_max_position: true, post_only: true,
   })));
 });
 
@@ -171,8 +171,8 @@ it('requires a position limit when pause is enabled and allows clearing it when 
   expect(await screen.findByText('撤销开仓单需要大于 0 的持仓上限')).toBeInTheDocument();
   await user.click(screen.getByRole('switch', { name: '达到上限时仅撤开仓单' }));
   await user.click(screen.getByRole('button', { name: '保存并添加' }));
-  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/pairs', expect.objectContaining({
-    max_position_usdc: null, pause_on_max_position: false,
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/strategies', expect.objectContaining({
+    strategy_type: 'grid', max_position_usdc: null, pause_on_max_position: false,
   })));
 });
 

@@ -97,6 +97,9 @@ async fn failed_removal_drains_old_verification_before_restoring_replacement() {
         *runtime.handle.states.write().await = runtime.states();
 
         let mut trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "retiring-verification".into(),
             client_order_id: "gb_b_retiring_verification".into(),
             symbol: "SOLUSDC".into(),

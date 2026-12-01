@@ -3,7 +3,7 @@ import { useLocation, useNavigate, type NavigateFunction } from 'react-router-do
 import { Input, Modal } from 'antd';
 import type { InputRef } from 'antd';
 import { AppstoreOutlined, BulbOutlined, EditOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, QuestionCircleOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, StopOutlined, SwapOutlined } from '@ant-design/icons';
-import { pairRoute } from '../lib/api';
+import { strategyKey, strategyRoute } from '../lib/api';
 import { directionLabel, statusLabel } from '../lib/format';
 import { useTheme, type ThemePreference } from '../lib/theme';
 import type { Pair } from '../lib/types';
@@ -74,10 +74,10 @@ function CommandPalette({ open, onClose, commands }: { open: boolean; onClose: (
 }
 
 export function routeSymbol(pathname: string) {
-  const symbol = pathname.match(/^\/pairs\/([^/]+)/)?.[1];
-  if (!symbol) return undefined;
+  const id = pathname.match(/^\/(?:pairs|strategies)\/([^/]+)/)?.[1];
+  if (!id) return undefined;
   try {
-    const decoded = decodeURIComponent(symbol);
+    const decoded = decodeURIComponent(id);
     return decoded && decoded !== 'new' ? decoded : undefined;
   } catch {
     return undefined;
@@ -97,8 +97,8 @@ interface PaletteHostProps {
   onLogout: () => void | Promise<void>;
 }
 
-function useGlobalShortcuts({ symbols, current, pathname, currentUrl, saving, navigate, setOpen, setHelp }: {
-  symbols: string[];
+function useGlobalShortcuts({ pairs, current, pathname, currentUrl, saving, navigate, setOpen, setHelp }: {
+  pairs: Pair[] | undefined;
   current: string | undefined;
   pathname: string;
   currentUrl: string;
@@ -108,8 +108,8 @@ function useGlobalShortcuts({ symbols, current, pathname, currentUrl, saving, na
   setHelp: (open: boolean) => void;
 }) {
   const lead = useRef(0);
-  const shortcutState = useRef({ symbols, current, pathname, currentUrl, saving });
-  shortcutState.current = { symbols, current, pathname, currentUrl, saving };
+  const shortcutState = useRef({ pairs, current, pathname, currentUrl, saving });
+  shortcutState.current = { pairs, current, pathname, currentUrl, saving };
   useEffect(() => { if (saving) setOpen(false); }, [saving, setOpen]);
   useEffect(() => {
     const typing = (target: EventTarget | null) => target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || Boolean(target.closest('[role="menu"], [role="listbox"]')));
@@ -137,12 +137,12 @@ function useGlobalShortcuts({ symbols, current, pathname, currentUrl, saving, na
         if (event.key === 's') { go('/settings'); return; }
         if (event.key === 'n') { go('/pairs/new'); return; }
       }
-      const { symbols: currentSymbols, current: activeSymbol, pathname: currentPathname } = shortcutState.current;
-      if ((event.key === '[' || event.key === ']') && currentSymbols.length > 1 && activeSymbol) {
-        const index = currentSymbols.indexOf(activeSymbol);
+      const { pairs: currentPairs, current: activeId, pathname: currentPathname } = shortcutState.current;
+      if ((event.key === '[' || event.key === ']') && currentPairs && currentPairs.length > 1 && activeId) {
+        const index = currentPairs.findIndex(pair => strategyKey(pair) === activeId || pair.symbol === activeId);
         if (index < 0) return;
-        const next = currentSymbols[(index + (event.key === ']' ? 1 : -1) + currentSymbols.length) % currentSymbols.length];
-        go(pairRoute(next, currentPathname.endsWith('/config')));
+        const next = currentPairs[(index + (event.key === ']' ? 1 : -1) + currentPairs.length) % currentPairs.length];
+        go(strategyRoute(next, currentPathname.endsWith('/config')));
       }
     };
     window.addEventListener('keydown', onKey);
@@ -177,9 +177,8 @@ export const PaletteHost = memo(function PaletteHost({ open, setOpen, pairs, sta
       return next;
     });
   }, []);
-  const symbols = useMemo(() => pairs?.map(pair => pair.symbol) ?? [], [pairs]);
   const current = routeSymbol(pathname);
-  useGlobalShortcuts({ symbols, current, pathname, currentUrl, saving, navigate, setOpen, setHelp });
+  useGlobalShortcuts({ pairs, current, pathname, currentUrl, saving, navigate, setOpen, setHelp });
   const closePalette = useCallback(() => setOpen(false), [setOpen]);
   const closeHelp = useCallback(() => setHelp(false), []);
   const commands = useMemo<Command[]>(() => {
@@ -191,14 +190,16 @@ export const PaletteHost = memo(function PaletteHost({ open, setOpen, pairs, sta
       { key: 'go-settings', group: '页面', label: '全局设置', hint: 'g s', keywords: 'settings 设置 api telegram ntfy', icon: <SettingOutlined />, run: () => go('/settings') },
       { key: 'go-new', group: '页面', label: '新增交易对', hint: 'g n', keywords: 'new add 新增 添加', icon: <PlusOutlined />, run: () => go('/pairs/new') },
       ...(pairs ?? []).flatMap(pair => {
-        const guard = strategyActionGuard(pair, stale, Boolean(busy?.has(pair.symbol)));
+        const key = strategyKey(pair);
+        const nameHint = pair.strategy_name ? ` · ${pair.strategy_name}` : '';
+        const guard = strategyActionGuard(pair, stale, Boolean(busy?.has(key)));
         return [
-          { key: `pair-${pair.symbol}`, group: '交易对', label: pair.symbol, hint: `${statusLabel[pair.status]} · ${directionLabel(pair.grid_config.direction)}`, keywords: '策略 查看', icon: <LineChartOutlined />, run: () => go(pairRoute(pair.symbol)) },
-          { key: `config-${pair.symbol}`, group: '交易对', label: `${pair.symbol} 策略参数`, hint: '编辑', keywords: 'config 配置 参数', icon: <EditOutlined />, run: () => go(pairRoute(pair.symbol, true)) },
-          { key: `toggle-${pair.symbol}`, group: '操作', label: `${guard.toggleLabel} ${pair.symbol}`, hint: pair.mode === 'LIVE' && !guard.running ? '实盘 · 需确认' : undefined, keywords: guard.running ? 'pause 暂停 停止' : 'resume 恢复 启动', icon: guard.running ? <PauseOutlined /> : <PlayCircleOutlined />, disabled: guard.toggleDisabled, run: () => void run(pair, guard.toggleAction) },
-          { key: `rebalance-${pair.symbol}`, group: '操作', label: `重建 ${pair.symbol} 网格`, hint: '需确认', keywords: 'rebalance 重建 网格', icon: <ReloadOutlined />, disabled: guard.rebalanceDisabled, run: () => void run(pair, 'rebalance') },
-          { key: `reverse-${pair.symbol}`, group: '操作', label: `反手 ${pair.symbol}（转${directionLabel(guard.nextDirection)}）`, hint: '二次确认', keywords: `reverse 反手 转向 ${directionLabel(guard.nextDirection)}`, icon: <SwapOutlined />, disabled: guard.reverseDisabled, run: () => void run(pair, 'reverse') },
-          { key: `cancel-${pair.symbol}`, group: '操作', label: `撤单并暂停 ${pair.symbol}`, hint: '需确认', keywords: 'cancel 撤单', icon: <StopOutlined />, disabled: guard.cancelDisabled, run: () => void run(pair, 'cancel_all') },
+          { key: `pair-${key}`, group: '交易对', label: pair.symbol, hint: `${statusLabel[pair.status]} · ${directionLabel(pair.grid_config.direction)}${nameHint}`, keywords: `策略 查看 ${pair.strategy_name ?? ''}`, icon: <LineChartOutlined />, run: () => go(strategyRoute(pair)) },
+          { key: `config-${key}`, group: '交易对', label: `${pair.symbol} 策略参数`, hint: '编辑', keywords: `config 配置 参数 ${pair.strategy_name ?? ''}`, icon: <EditOutlined />, run: () => go(strategyRoute(pair, true)) },
+          { key: `toggle-${key}`, group: '操作', label: `${guard.toggleLabel} ${pair.symbol}`, hint: pair.mode === 'LIVE' && !guard.running ? '实盘 · 需确认' : undefined, keywords: guard.running ? 'pause 暂停 停止' : 'resume 恢复 启动', icon: guard.running ? <PauseOutlined /> : <PlayCircleOutlined />, disabled: guard.toggleDisabled, run: () => void run(pair, guard.toggleAction) },
+          { key: `rebalance-${key}`, group: '操作', label: `重建 ${pair.symbol} 网格`, hint: '需确认', keywords: 'rebalance 重建 网格', icon: <ReloadOutlined />, disabled: guard.rebalanceDisabled, run: () => void run(pair, 'rebalance') },
+          { key: `reverse-${key}`, group: '操作', label: `反手 ${pair.symbol}（转${directionLabel(guard.nextDirection)}）`, hint: '二次确认', keywords: `reverse 反手 转向 ${directionLabel(guard.nextDirection)}`, icon: <SwapOutlined />, disabled: guard.reverseDisabled, run: () => void run(pair, 'reverse') },
+          { key: `cancel-${key}`, group: '操作', label: `撤单并暂停 ${pair.symbol}`, hint: '需确认', keywords: 'cancel 撤单', icon: <StopOutlined />, disabled: guard.cancelDisabled, run: () => void run(pair, 'cancel_all') },
         ];
       }),
       ...(Object.entries(themeLabels) as [ThemePreference, string][]).map(([key, label]) => ({ key: `theme-${key}`, group: '外观', label: `主题：${label}`, hint: preference === key ? '当前' : undefined, keywords: 'theme dark light 主题 深色 浅色', icon: <BulbOutlined />, run: () => setPreference(key) })),

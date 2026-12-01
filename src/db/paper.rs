@@ -1,5 +1,7 @@
 use super::{
-    config_runtime::save_pair_status_on, immediate_tx, migrations::has_legacy_paper_history_on,
+    config_runtime::{resolve_strategy_id_for_symbol_on, save_strategy_status_on},
+    immediate_tx,
+    migrations::has_legacy_paper_history_on,
     Database,
 };
 use crate::sync_ext::MutexUnpoisonedExt;
@@ -8,7 +10,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 struct Contribution {
     asset: String,
@@ -208,75 +210,95 @@ impl AssetLedger {
 /// Compact process-local contributions; trade history is never the balance source.
 #[derive(Default)]
 pub(super) struct PaperLedger {
-    symbols: BTreeMap<String, Contribution>,
+    strategies: BTreeMap<String, Contribution>,
     assets: HashMap<String, AssetLedger>,
-    unresolved_legacy: HashMap<String, BTreeSet<String>>,
+    unresolved_legacy: HashMap<String, BTreeMap<String, String>>,
 }
 
 impl PaperLedger {
     pub(super) fn load(conn: &Connection) -> Result<Self> {
         let mut ledger = Self::default();
-        let mut accounts =
-            conn.prepare("SELECT symbol, position_json, account_json FROM paper_accounts")?;
+        let mut accounts = conn.prepare(
+            "SELECT strategy_id, symbol, position_json, account_json FROM paper_accounts",
+        )?;
         let mut rows = accounts.query([])?;
         while let Some(row) = rows.next()? {
-            let symbol: String = row.get(0)?;
-            let position: PositionInfo = serde_json::from_str(&row.get::<_, String>(1)?)
+            let raw_id: String = row.get(0)?;
+            let symbol: String = row.get(1)?;
+            let strategy_id = if raw_id.is_empty() {
+                resolve_strategy_id_for_symbol_on(conn, &symbol)
+            } else {
+                raw_id
+            };
+            let position: PositionInfo = serde_json::from_str(&row.get::<_, String>(2)?)
                 .with_context(|| format!("Invalid paper position for {symbol}"))?;
-            let account: AccountInfo = serde_json::from_str(&row.get::<_, String>(2)?)
+            let account: AccountInfo = serde_json::from_str(&row.get::<_, String>(3)?)
                 .with_context(|| format!("Invalid paper account for {symbol}"))?;
             anyhow::ensure!(
                 !account.asset.is_empty(),
                 "Missing paper asset for {symbol}"
             );
-            ledger.publish(&symbol, &position, &account, true);
+            ledger.publish(&strategy_id, &position, &account, true);
         }
         let mut legacy = conn.prepare(
-            "SELECT symbol FROM trades WHERE mode IN ('PAPER', 'UNKNOWN') \
-             UNION SELECT symbol FROM execution_frontiers WHERE mode IN ('PAPER', 'UNKNOWN') \
-             UNION SELECT symbol FROM cleared_pair_openings WHERE mode IN ('PAPER', 'UNKNOWN')",
+            "SELECT COALESCE(NULLIF(strategy_id, ''), symbol), symbol FROM trades WHERE mode IN ('PAPER', 'UNKNOWN') \
+             UNION SELECT COALESCE(NULLIF(strategy_id, ''), symbol), symbol FROM execution_frontiers WHERE mode IN ('PAPER', 'UNKNOWN') \
+             UNION SELECT COALESCE(NULLIF(strategy_id, ''), symbol), symbol FROM cleared_pair_openings WHERE mode IN ('PAPER', 'UNKNOWN')",
         )?;
         let mut rows = legacy.query([])?;
         while let Some(row) = rows.next()? {
-            let symbol: String = row.get(0)?;
-            ledger.record_legacy(&symbol);
+            let scope: String = row.get(0)?;
+            let symbol: String = row.get(1)?;
+            let resolved = if scope == symbol {
+                resolve_strategy_id_for_symbol_on(conn, &symbol)
+            } else {
+                scope
+            };
+            ledger.record_legacy_for(&resolved, &symbol);
         }
         Ok(ledger)
     }
 
-    pub(super) fn record_legacy(&mut self, symbol: &str) {
+    pub(super) fn record_legacy_for(&mut self, strategy_id: &str, symbol: &str) {
         // An already registered in-process baseline remains known even when a
         // caller records analysis-only trade history without a state update.
         // A fresh process still rejects that history unless a durable row exists.
-        if self.symbols.contains_key(symbol) {
+        if self.strategies.contains_key(strategy_id) {
             return;
         }
         let asset = crate::types::quote_asset(symbol).unwrap_or(symbol);
         self.unresolved_legacy
             .entry(asset.to_owned())
             .or_default()
-            .insert(symbol.to_owned());
+            .insert(strategy_id.to_owned(), symbol.to_owned());
     }
 
-    pub(super) fn commit(&mut self, symbol: &str, position: &PositionInfo, account: &AccountInfo) {
+    pub(super) fn commit(
+        &mut self,
+        strategy_id: &str,
+        symbol: &str,
+        position: &PositionInfo,
+        account: &AccountInfo,
+    ) {
         let asset = crate::types::quote_asset(symbol).unwrap_or(symbol);
         if let Some(unresolved) = self.unresolved_legacy.get_mut(asset) {
-            unresolved.remove(symbol);
+            unresolved.remove(strategy_id);
+            unresolved.retain(|_, sym| sym != symbol);
             if unresolved.is_empty() {
                 self.unresolved_legacy.remove(asset);
             }
         }
-        self.publish(symbol, position, account, true);
+        self.publish(strategy_id, position, account, true);
     }
 
     fn publish(
         &mut self,
-        symbol: &str,
+        strategy_id: &str,
         position: &PositionInfo,
         account: &AccountInfo,
         committed: bool,
     ) {
-        if let Some(previous) = self.symbols.get_mut(symbol) {
+        if let Some(previous) = self.strategies.get_mut(strategy_id) {
             if !committed
                 && (!previous.accepts_valuation(position, account)
                     || previous.is_unchanged(position, account))
@@ -312,11 +334,12 @@ impl PaperLedger {
                 .or_default()
                 .add(&contribution);
         }
-        self.symbols.insert(symbol.to_owned(), contribution);
+        self.strategies.insert(strategy_id.to_owned(), contribution);
     }
 
     fn shared(
         &mut self,
+        strategy_id: &str,
         symbol: &str,
         position: &PositionInfo,
         account: &AccountInfo,
@@ -325,7 +348,7 @@ impl PaperLedger {
             !account.asset.is_empty(),
             "Missing paper asset for {symbol}"
         );
-        if let Some(first_unresolved) = self
+        if let Some((_, first_unresolved)) = self
             .unresolved_legacy
             .get(&account.asset)
             .and_then(|unresolved| unresolved.iter().next())
@@ -334,7 +357,7 @@ impl PaperLedger {
                 "旧模拟盘状态无法从成交历史可靠恢复：{first_unresolved}，请先人工核对并迁移仓位和余额"
             );
         }
-        self.publish(symbol, position, account, false);
+        self.publish(strategy_id, position, account, false);
         if !self.assets.contains_key(account.asset.as_str()) {
             self.assets
                 .insert(account.asset.clone(), Default::default());
@@ -344,7 +367,7 @@ impl PaperLedger {
         };
         if totals.saturated {
             totals.recompute(
-                self.symbols
+                self.strategies
                     .values()
                     .filter(|item| item.asset == account.asset),
             );
@@ -356,8 +379,9 @@ impl PaperLedger {
 impl Database {
     /// Publish one committed local subledger's valuation and return its shared wallet.
     /// The same Database owns the cache; steady-state publication never queries SQLite.
-    pub(crate) fn shared_paper_account(
+    pub(crate) fn shared_paper_account_for_strategy(
         &self,
+        strategy_id: &str,
         symbol: &str,
         position: &PositionInfo,
         account: &AccountInfo,
@@ -365,7 +389,7 @@ impl Database {
         {
             let mut ledger = self.paper_ledger.lock_unpoisoned();
             if let Some(ledger) = ledger.as_mut() {
-                return ledger.shared(symbol, position, account);
+                return ledger.shared(strategy_id, symbol, position, account);
             }
         }
         // Writers hold `conn` until after updating `paper_ledger`, so loading all
@@ -376,7 +400,21 @@ impl Database {
             Some(existing) => existing,
             None => ledger.insert(PaperLedger::load(&conn)?),
         };
-        ledger.shared(symbol, position, account)
+        ledger.shared(strategy_id, symbol, position, account)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_paper_account(
+        &self,
+        symbol: &str,
+        position: &PositionInfo,
+        account: &AccountInfo,
+    ) -> Result<AccountInfo> {
+        let strategy_id = {
+            let conn = self.lock_read_connection("resolve_paper_strategy");
+            resolve_strategy_id_for_symbol_on(&conn, symbol)
+        };
+        self.shared_paper_account_for_strategy(&strategy_id, symbol, position, account)
     }
 
     /// Pre-load the shared paper ledger on a blocking thread so later runtime
@@ -394,16 +432,17 @@ impl Database {
         }
     }
 
-    pub(crate) fn load_paper_state(
+    pub(crate) fn load_paper_state_for_strategy(
         &self,
+        strategy_id: &str,
         symbol: &str,
     ) -> Result<Option<(PositionInfo, AccountInfo)>> {
-        let conn = self.lock_read_connection("load_paper_state");
+        let conn = self.lock_read_connection("load_paper_state_for_strategy");
         let saved: Option<(String, String)> = conn
             .prepare_cached(
-                "SELECT position_json, account_json FROM paper_accounts WHERE symbol = ?1",
+                "SELECT position_json, account_json FROM paper_accounts WHERE strategy_id = ?1",
             )?
-            .query_row(params![symbol], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![strategy_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         if let Some((position, account)) = saved {
             return Ok(Some((
@@ -413,6 +452,33 @@ impl Database {
         }
         // Older versions never stored the account. Cleared history and earlier
         // restarts make replay ambiguous, so do not invent a balance or position.
+        let legacy = has_legacy_paper_history_for_strategy_on(&conn, strategy_id)?;
+        anyhow::ensure!(
+            !legacy,
+            "旧模拟盘状态无法从成交历史可靠恢复：{}，请先人工核对并迁移仓位和余额",
+            symbol
+        );
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_paper_state(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<(PositionInfo, AccountInfo)>> {
+        let conn = self.lock_read_connection("load_paper_state");
+        let saved: Option<(String, String)> = conn
+            .prepare_cached(
+                "SELECT position_json, account_json FROM paper_accounts WHERE symbol = ?1 ORDER BY rowid DESC LIMIT 1",
+            )?
+            .query_row(params![symbol], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((position, account)) = saved {
+            return Ok(Some((
+                serde_json::from_str(&position)?,
+                serde_json::from_str(&account)?,
+            )));
+        }
         let legacy = has_legacy_paper_history_on(&conn, symbol)?;
         anyhow::ensure!(
             !legacy,
@@ -426,9 +492,10 @@ impl Database {
     pub fn initialize_legacy_paper_account(&self, symbol: &str) -> Result<()> {
         let mut conn = self.lock_connection("initialize_legacy_paper_account");
         let tx = immediate_tx(&mut conn)?;
+        let strategy_id = resolve_strategy_id_for_symbol_on(&tx, symbol);
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM paper_accounts WHERE symbol = ?1)",
-            params![symbol],
+            "SELECT EXISTS(SELECT 1 FROM paper_accounts WHERE strategy_id = ?1 OR symbol = ?2)",
+            params![strategy_id, symbol],
             |row| row.get(0),
         )?;
         anyhow::ensure!(!exists, "该交易对已有模拟盘状态，拒绝覆盖");
@@ -442,18 +509,35 @@ impl Database {
         };
         let account = AccountInfo::initial_paper(symbol, Some(Utc::now()));
         tx.execute(
-            "INSERT INTO paper_accounts (symbol, position_json, account_json) VALUES (?1, ?2, ?3)",
+            "INSERT INTO paper_accounts (strategy_id, symbol, position_json, account_json) VALUES (?1, ?2, ?3, ?4)",
             params![
+                strategy_id,
                 symbol,
                 serde_json::to_string(&position)?,
                 serde_json::to_string(&account)?
             ],
         )?;
-        save_pair_status_on(&tx, symbol, TradingMode::Paper, BotStatus::Paused)?;
+        save_strategy_status_on(
+            &tx,
+            &strategy_id,
+            symbol,
+            TradingMode::Paper,
+            BotStatus::Paused,
+        )?;
         tx.commit()?;
         if let Some(ledger) = self.paper_ledger.lock_unpoisoned().as_mut() {
-            ledger.commit(symbol, &position, &account);
+            ledger.commit(&strategy_id, symbol, &position, &account);
         }
         Ok(())
     }
+}
+
+fn has_legacy_paper_history_for_strategy_on(conn: &Connection, strategy_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM trades WHERE strategy_id = ?1 AND mode IN ('PAPER', 'UNKNOWN')) \
+             OR EXISTS(SELECT 1 FROM execution_frontiers WHERE strategy_id = ?1 AND mode IN ('PAPER', 'UNKNOWN')) \
+             OR EXISTS(SELECT 1 FROM cleared_pair_openings WHERE strategy_id = ?1 AND mode IN ('PAPER', 'UNKNOWN'))",
+        )?
+        .query_row(params![strategy_id], |row| row.get(0))?)
 }

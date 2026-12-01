@@ -23,27 +23,7 @@ pub(crate) fn validate_kline_interval(interval: &str) -> Result<()> {
 }
 
 pub(crate) fn interval_duration_ms(interval: &str) -> Option<i64> {
-    const MINUTE: i64 = 60_000;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
-    match interval {
-        "1m" => Some(MINUTE),
-        "3m" => Some(3 * MINUTE),
-        "5m" => Some(5 * MINUTE),
-        "15m" => Some(15 * MINUTE),
-        "30m" => Some(30 * MINUTE),
-        "1h" => Some(HOUR),
-        "2h" => Some(2 * HOUR),
-        "4h" => Some(4 * HOUR),
-        "6h" => Some(6 * HOUR),
-        "8h" => Some(8 * HOUR),
-        "12h" => Some(12 * HOUR),
-        "1d" => Some(DAY),
-        "3d" => Some(3 * DAY),
-        "1w" => Some(7 * DAY),
-        "1M" => Some(30 * DAY),
-        _ => None,
-    }
+    crate::types::kline_interval_duration_ms(interval)
 }
 
 pub(crate) fn estimate_kline_count(interval: &str, days: u32) -> Option<u64> {

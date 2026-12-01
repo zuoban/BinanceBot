@@ -117,6 +117,7 @@ async fn paired_paper_close_after_history_cleanup_records_the_cycle_spread() {
             other_trade.trade_id = "other_symbol_trade".into();
             other_trade.client_order_id = "other_symbol_order".into();
             other_trade.symbol = "BTCUSDC".into();
+            other_trade.strategy_id = None;
             assert!(engine.state.db.insert_trade(&other_trade).unwrap());
 
             let deleted = if symbol_only {

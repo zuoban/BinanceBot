@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { App, Button, Dropdown, Space } from 'antd';
 import { MoreOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
-import { api, errorMessage, pairPath, post } from '../lib/api';
+import { api, errorMessage, pairPath, post, strategyKey } from '../lib/api';
 import { useMountedRef } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { formatDecimal, parseSignedDecimal } from '../lib/decimal';
@@ -81,9 +81,25 @@ export async function runBatchControls(pairs: Pair[], action: 'pause' | 'resume'
   return outcomes;
 }
 function controlConfirmCopy(pair: Pair, action: Action) {
+  if (action === 'close_round') {
+    if (pair.strategy_type === 'trend') {
+      return {
+        title: `${pair.symbol} · 手动市价平仓`,
+        content: pair.mode === 'LIVE'
+          ? '将撤销活跃 STOP_MARKET 止损条件单，并以市价平清当前 CTA 趋势持仓，随后暂停策略。操作不可撤销。'
+          : '将撤销模拟止损单并按当前标记价格市价平清 CTA 持仓，随后暂停策略。',
+      };
+    }
+    return {
+      title: `${pair.symbol} · 手动结清本轮`,
+      content: pair.mode === 'LIVE'
+        ? '将撤销本轮全部安全单与条件止损单，并以市价平清当前策略方向持仓，随后暂停策略。操作不可撤销。'
+        : '将撤销本轮全部模拟安全单并按当前价格市价结清本轮持仓，随后暂停策略。',
+    };
+  }
   const titleAction = action === 'resume' ? '恢复策略' : action === 'rebalance' ? '重建网格' : '撤单并暂停';
   const content = action === 'resume'
-    ? (pair.mode === 'LIVE' ? '恢复后将使用真实资金下单，请确认交易对和参数。' : '恢复后将按当前参数继续维护网格。')
+    ? (pair.mode === 'LIVE' ? '恢复后将使用真实资金下单，请确认交易对和参数。' : '恢复后将按当前参数继续维护策略。')
     : action === 'rebalance'
       ? '将撤销机器人挂单并重新构建网格，请确认交易对和参数。'
       : '将撤销此交易对的机器人挂单并暂停，保留持仓。';
@@ -132,7 +148,7 @@ function buildReversePlan(latest: Snapshot) {
   return { fromDirection, toDirection, expectedStatus: latest.status, stepOneContent, stepTwoContent };
 }
 
-function resolveControlOutcome(action: Action, observedState: boolean): { resultText: string; confirmedState: boolean; outcome: ControlResult } {
+function resolveControlOutcome(action: Action, observedState: boolean, pair?: Pair): { resultText: string; confirmedState: boolean; outcome: ControlResult } {
   const cancellationUnverified = action === 'pause' || action === 'cancel_all';
   const confirmedState = observedState && !cancellationUnverified;
   if (cancellationUnverified) {
@@ -146,7 +162,13 @@ function resolveControlOutcome(action: Action, observedState: boolean): { result
   }
   return {
     resultText: confirmedState
-      ? (action === 'rebalance' ? '重建请求已提交，请查看挂单及日志' : action === 'reverse' ? '反手交易已完成' : '已确认')
+      ? (action === 'rebalance'
+        ? '重建请求已提交，请查看挂单及日志'
+        : action === 'reverse'
+          ? '反手交易已完成'
+          : action === 'close_round'
+            ? (pair?.strategy_type === 'trend' ? '持仓已手动平清并暂停' : '本轮已手动结清并暂停')
+            : '已确认')
       : '已提交，状态尚未确认，请查看日志',
     confirmedState,
     outcome: confirmedState ? 'confirmed' : 'state_unconfirmed',
@@ -285,11 +307,12 @@ export function ControlProvider({ pairs, children }: { pairs?: Pair[]; children:
   }, []);
   useEffect(() => {
     if (!pairs) return;
-    store.pruneResults(new Set(pairs.map(pair => pair.symbol)));
+    store.pruneResults(new Set(pairs.map(pair => strategyKey(pair))));
   }, [pairs, store]);
   const run = useCallback(async (pair: Pair, action: Action, confirmed = false): Promise<ControlResult> => {
-    if (locked.current.has(pair.symbol) || !mounted.current) return 'not_submitted';
-    locked.current.add(pair.symbol);
+    const key = strategyKey(pair);
+    if (locked.current.has(key) || !mounted.current) return 'not_submitted';
+    locked.current.add(key);
     store.setBusyFromLocked(locked.current);
     let submitted = false;
     try {
@@ -320,45 +343,50 @@ export function ControlProvider({ pairs, children }: { pairs?: Pair[]; children:
           };
         }
       } else {
-        const dangerous = action === 'rebalance' || action === 'cancel_all' || (action === 'resume' && pair.mode === 'LIVE');
+        const dangerous = action === 'rebalance' || action === 'cancel_all' || action === 'close_round' || (action === 'resume' && pair.mode === 'LIVE');
         if (dangerous && !confirmed) {
           const { title, content } = controlConfirmCopy(pair, action);
-          if (!await confirm({ title, content, okText: '确认执行', cancelText: '取消' }) || !mounted.current) return 'not_submitted';
+          if (!await confirm({ title, content, okText: '确认执行', ...(action === 'close_round' ? { okButtonProps: { danger: true } } : {}), cancelText: '取消' }) || !mounted.current) return 'not_submitted';
         }
       }
       if (!mounted.current) return 'not_submitted';
-      store.startSubmission(pair.symbol, action);
+      const key = strategyKey(pair);
+      store.startSubmission(key, action);
       submitted = true;
       if (action === 'reverse') {
         await post(pairPath(pair, 'control'), { action: 'reverse', expected_mode: expectedMode, expected_direction: expectedDirection }, { timeoutMs: 60_000 });
+      } else if (action === 'close_round') {
+        await post(pairPath(pair, 'control'), { action: 'close_round', expected_mode: pair.mode }, { timeoutMs: 60_000 });
       } else {
         await post(pairPath(pair, 'control'), action === 'resume' || action === 'rebalance' ? { action, expected_mode: pair.mode } : { action });
       }
       if (!mounted.current) return 'state_unconfirmed';
       const observedState = await confirmControlState(pair, action, sleep, abortRef.current!.signal, reverseExpectation).catch(() => false);
-      const { resultText, confirmedState, outcome } = resolveControlOutcome(action, observedState);
+      const { resultText, confirmedState, outcome } = resolveControlOutcome(action, observedState, pair);
       if (mounted.current) {
-        store.setResult(pair.symbol, resultText);
+        store.setResult(key, resultText);
         if (!confirmedState) message.warning(`${pair.symbol}：${resultText}`);
       }
       return outcome;
     } catch (error) {
+      const key = strategyKey(pair);
       const text = errorMessage(error);
       const { resultText, outcome, warn } = formatControlFailure(submitted, text);
       if (mounted.current) {
-        store.setResult(pair.symbol, resultText);
+        store.setResult(key, resultText);
         if (warn) message.warning(`${pair.symbol}：${resultText}`);
         else message.error(`${pair.symbol}：${text}`);
       }
       return outcome;
     } finally {
-      locked.current.delete(pair.symbol);
-      store.finishSymbol(pair.symbol, locked.current, mounted.current);
+      const key = strategyKey(pair);
+      locked.current.delete(key);
+      store.finishSymbol(key, locked.current, mounted.current);
       if (submitted) {
         const batch = pendingInvalidations.current;
         batch.accounts = true;
-        batch.snapshots.add(pair.symbol);
-        if (action === 'reverse') batch.configSymbols.add(pair.symbol);
+        batch.snapshots.add(key);
+        if (action === 'reverse') batch.configSymbols.add(key);
         if (!batch.scheduled) {
           batch.scheduled = true;
           queueMicrotask(() => {
@@ -390,10 +418,11 @@ export function ControlProvider({ pairs, children }: { pairs?: Pair[]; children:
   return <Context.Provider value={store}>{children}</Context.Provider>;
 }
 export function PairControls({ pair, stale = false }: { pair: Pair; stale?: boolean }) {
-  const { busy, run } = useControls(pair.symbol);
+  const key = strategyKey(pair);
+  const { busy, run } = useControls(key);
   return <Space>
     <StrategyToggle pair={pair} stale={stale} size="middle" className={undefined} withSymbolAriaLabel={false} />
-    <Dropdown trigger={['click']} menu={{ items: strategySecondaryItems(pair, stale), onClick: ({ key }) => void run(pair, key as Action) }} disabled={busy.has(pair.symbol)}>
+    <Dropdown trigger={['click']} menu={{ items: strategySecondaryItems(pair, stale), onClick: ({ key: actionKey }) => void run(pair, actionKey as Action) }} disabled={busy.has(key)}>
       <Button size="middle" icon={<MoreOutlined />} aria-label={`${pair.symbol} 更多操作`}>更多操作</Button>
     </Dropdown>
   </Space>;

@@ -14,7 +14,7 @@ async fn server() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let calls = Arc::new(AtomicUsize::new(0));
-    // 0 = normal, 1 = error, 2 = missing, 3 = hedge, 4 = bulk missing.
+    // 0 = normal hedge, 1 = error, 2 = missing, 3 = one-way (rejected), 4 = bulk missing.
     let mode = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route(
         "/fapi/v2/positionRisk",
@@ -42,11 +42,16 @@ async fn server() -> (
                     {
                         vec![]
                     } else if current_mode == 3 {
-                        vec![position("SOLUSDC", "LONG"), position("SOLUSDC", "SHORT")]
+                        vec![position("SOLUSDC", "BOTH")]
                     } else if let Some(symbol) = query.get("symbol") {
-                        vec![position(symbol, "BOTH")]
+                        vec![position(symbol, "LONG"), position(symbol, "SHORT")]
                     } else {
-                        vec![position("SOLUSDC", "BOTH"), position("BTCUSDT", "BOTH")]
+                        vec![
+                            position("SOLUSDC", "LONG"),
+                            position("SOLUSDC", "SHORT"),
+                            position("BTCUSDT", "LONG"),
+                            position("BTCUSDT", "SHORT"),
+                        ]
                     };
                     (StatusCode::OK, Json(json!(rows)))
                 }
@@ -60,7 +65,7 @@ async fn server() -> (
 }
 
 #[test]
-fn position_index_keeps_duplicates_and_hedge_errors_scoped_to_each_symbol() {
+fn position_index_keeps_duplicates_and_one_way_errors_scoped_to_each_symbol() {
     let row = |symbol: &str, side: &str| {
         serde_json::from_value(json!({
             "symbol": symbol, "positionSide": side, "positionAmt": "0",
@@ -71,20 +76,33 @@ fn position_index_keeps_duplicates_and_hedge_errors_scoped_to_each_symbol() {
     };
     let snapshot = PositionSnapshot::from_vec(
         vec![
-            row("SOLUSDC", "BOTH"),
-            row("solusdc", "BOTH"),
-            row("ETHUSDC", "LONG"),
-            row("BTCUSDT", "BOTH"),
+            row("SOLUSDC", "LONG"),
+            row("solusdc", "LONG"),
+            row("ETHUSDC", "BOTH"),
+            row("BTCUSDT", "LONG"),
+            row("BTCUSDT", "SHORT"),
         ],
         Instant::now(),
     );
-    assert!(snapshot.lookup("SOLUSDC").is_err());
-    assert!(snapshot.lookup("ethusdc").is_err());
+    assert!(snapshot.lookup_leg("SOLUSDC", "LONG").is_err());
+    assert!(snapshot.lookup_leg("ethusdc", "LONG").is_err());
     assert_eq!(
-        snapshot.lookup("btcusdt").unwrap().unwrap().symbol,
+        snapshot
+            .lookup_leg("btcusdt", "LONG")
+            .unwrap()
+            .unwrap()
+            .symbol,
         "BTCUSDT"
     );
-    assert!(snapshot.lookup("BNBUSDC").unwrap().is_none());
+    assert_eq!(
+        snapshot
+            .lookup_leg("btcusdt", "SHORT")
+            .unwrap()
+            .unwrap()
+            .symbol,
+        "BTCUSDT"
+    );
+    assert!(snapshot.lookup_leg("BNBUSDC", "LONG").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -94,7 +112,10 @@ async fn concurrent_symbols_share_bulk_request_and_credentials_are_isolated() {
     let config = AppConfig::default().exchange;
     let client = BinanceFuturesClient::with_base_url(&config, url.clone());
     let cache = PositionCache::default();
-    let (sol, btc) = tokio::join!(cache.get(&client, "SOLUSDC"), cache.get(&client, "BTCUSDT"));
+    let (sol, btc) = tokio::join!(
+        cache.get(&client, "SOLUSDC", "LONG"),
+        cache.get(&client, "BTCUSDT", "SHORT")
+    );
     assert_eq!(sol.unwrap().0.unwrap().symbol, "SOLUSDC");
     assert_eq!(btc.unwrap().0.unwrap().symbol, "BTCUSDT");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -102,10 +123,10 @@ async fn concurrent_symbols_share_bulk_request_and_credentials_are_isolated() {
     let mut other = config.clone();
     other.api_secret = "other".into();
     let other = BinanceFuturesClient::with_base_url(&other, url);
-    cache.get(&other, "SOLUSDC").await.unwrap();
+    cache.get(&other, "SOLUSDC", "LONG").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let other_endpoint = BinanceFuturesClient::with_base_url(&config, other_url);
-    cache.get(&other_endpoint, "SOLUSDC").await.unwrap();
+    cache.get(&other_endpoint, "SOLUSDC", "LONG").await.unwrap();
     assert_eq!(other_calls.load(Ordering::SeqCst), 1);
     server_task.abort();
     other_server.abort();
@@ -123,7 +144,7 @@ async fn slow_response_is_shared_without_resetting_its_observation_time() {
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(MAX_AGE).await;
-                    Json(json!([{"symbol":"SOLUSDC", "positionSide":"BOTH",
+                    Json(json!([{"symbol":"SOLUSDC", "positionSide":"LONG",
                     "positionAmt":"1", "entryPrice":"100", "markPrice":"100",
                     "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"20"}]))
                 }
@@ -135,9 +156,9 @@ async fn slow_response_is_shared_without_resetting_its_observation_time() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = BinanceFuturesClient::with_base_url(&AppConfig::default().exchange, url);
     let cache = PositionCache::default();
-    let first = cache.get(&client, "SOLUSDC").await.unwrap();
+    let first = cache.get(&client, "SOLUSDC", "LONG").await.unwrap();
     assert!(first.1.elapsed() >= MAX_AGE);
-    let shared = cache.get(&client, "SOLUSDC").await.unwrap();
+    let shared = cache.get(&client, "SOLUSDC", "LONG").await.unwrap();
     assert_eq!(shared.1, first.1);
     assert_eq!(shared.0.unwrap().position_amt, rust_decimal_macros::dec!(1));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -145,20 +166,30 @@ async fn slow_response_is_shared_without_resetting_its_observation_time() {
 }
 
 #[tokio::test]
-async fn missing_positions_use_symbol_fallback_and_hedge_is_rejected() {
+async fn missing_positions_use_symbol_fallback_and_one_way_is_rejected() {
     let (url, calls, mode, server) = server().await;
     let client = BinanceFuturesClient::with_base_url(&AppConfig::default().exchange, url);
     let cache = PositionCache::default();
     mode.store(2, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_none());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     cache.invalidate(&client);
     mode.store(4, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_some());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     cache.invalidate(&client);
     mode.store(3, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.is_err());
+    assert!(cache.get(&client, "SOLUSDC", "LONG").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     server.abort();
 }
@@ -168,20 +199,26 @@ async fn expired_positions_are_not_served_after_failure_and_can_recover() {
     let (url, calls, mode, server) = server().await;
     let client = BinanceFuturesClient::with_base_url(&AppConfig::default().exchange, url);
     let cache = PositionCache::default();
-    cache.get(&client, "SOLUSDC").await.unwrap();
+    cache.get(&client, "SOLUSDC", "LONG").await.unwrap();
     let (_epoch, entry) = cache.entries.entry(&client.account_cache_key());
     entry.lock().await.snapshot.as_mut().unwrap().cached_at = Instant::now() - MAX_AGE;
     mode.store(1, Ordering::SeqCst);
     let failed =
-        futures_util::future::join_all((0..20).map(|_| cache.get(&client, "SOLUSDC"))).await;
+        futures_util::future::join_all((0..20).map(|_| cache.get(&client, "SOLUSDC", "LONG")))
+            .await;
     assert!(failed.iter().all(Result::is_err));
     assert!(entry.lock().await.snapshot.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     mode.store(0, Ordering::SeqCst);
-    assert!(cache.get(&client, "BTCUSDT").await.is_err());
+    assert!(cache.get(&client, "BTCUSDT", "LONG").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     tokio::time::sleep(FAILURE_COOLDOWN).await;
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_some());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     server.abort();
 }
@@ -192,14 +229,14 @@ async fn critical_refresh_bypasses_failure_cooldown_and_locked_entry() {
     let client = BinanceFuturesClient::with_base_url(&AppConfig::default().exchange, url);
     let cache = PositionCache::default();
     mode.store(1, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.is_err());
+    assert!(cache.get(&client, "SOLUSDC", "LONG").await.is_err());
     mode.store(0, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.is_err());
+    assert!(cache.get(&client, "SOLUSDC", "LONG").await.is_err());
     let (_, entry) = cache.entries.entry(&client.account_cache_key());
     let held = entry.lock().await;
     let critical = tokio::time::timeout(
         Duration::from_secs(1),
-        cache.refresh_critical(&client, "SOLUSDC"),
+        cache.refresh_critical(&client, "SOLUSDC", "LONG"),
     )
     .await
     .unwrap()
@@ -207,7 +244,7 @@ async fn critical_refresh_bypasses_failure_cooldown_and_locked_entry() {
     assert_eq!(critical.0.unwrap().symbol, "SOLUSDC");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     drop(held);
-    cache.get(&client, "SOLUSDC").await.unwrap();
+    cache.get(&client, "SOLUSDC", "LONG").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     server.abort();
 }
@@ -237,7 +274,7 @@ async fn ordinary_wait_is_bounded_and_retired_failure_cannot_poison_new_generati
                     (
                         StatusCode::OK,
                         Json(json!([{
-                            "symbol": "SOLUSDC", "positionSide": "BOTH",
+                            "symbol": "SOLUSDC", "positionSide": "LONG",
                             "positionAmt": "1",
                             "entryPrice": "100", "markPrice": "100", "unRealizedProfit": "0",
                             "liquidationPrice": "0", "leverage": "20"
@@ -260,7 +297,7 @@ async fn ordinary_wait_is_bounded_and_retired_failure_cannot_poison_new_generati
         let cache = cache.clone();
         async move {
             cache
-                .get(&client, "SOLUSDC")
+                .get(&client, "SOLUSDC", "LONG")
                 .await
                 .unwrap()
                 .0
@@ -269,7 +306,8 @@ async fn ordinary_wait_is_bounded_and_retired_failure_cannot_poison_new_generati
         }
     });
     started.notified().await;
-    let waiting = futures_util::future::join_all((0..20).map(|_| cache.get(&client, "BTCUSDT")));
+    let waiting =
+        futures_util::future::join_all((0..20).map(|_| cache.get(&client, "BTCUSDT", "LONG")));
     let waiting = tokio::time::timeout(Duration::from_secs(1), waiting)
         .await
         .unwrap();
@@ -279,19 +317,22 @@ async fn ordinary_wait_is_bounded_and_retired_failure_cannot_poison_new_generati
         .is_some_and(|err| err.is::<SharedRequestPending>())));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     cache.invalidate(&client);
-    let fresh = tokio::time::timeout(Duration::from_secs(1), cache.get(&client, "SOLUSDC"))
-        .await
-        .unwrap()
-        .unwrap()
-        .0
-        .unwrap();
+    let fresh = tokio::time::timeout(
+        Duration::from_secs(1),
+        cache.get(&client, "SOLUSDC", "LONG"),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .0
+    .unwrap();
     assert_eq!(fresh.position_amt, rust_decimal::Decimal::ONE);
     release.notify_one();
     assert_eq!(old_load.await.unwrap(), rust_decimal::Decimal::ONE);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         cache
-            .get(&client, "SOLUSDC")
+            .get(&client, "SOLUSDC", "LONG")
             .await
             .unwrap()
             .0
@@ -323,7 +364,7 @@ async fn critical_position_retries_when_another_pair_invalidates_in_flight() {
                         started.notify_one();
                         release.notified().await;
                     }
-                    Json(json!([{"symbol":"SOLUSDC", "positionSide":"BOTH",
+                    Json(json!([{"symbol":"SOLUSDC", "positionSide":"LONG",
                     "positionAmt":if old { "0" } else { "1" }, "entryPrice":"100",
                     "markPrice":"100", "unRealizedProfit":"0", "liquidationPrice":"0",
                     "leverage":"20"}]))
@@ -342,7 +383,12 @@ async fn critical_position_retries_when_another_pair_invalidates_in_flight() {
     let critical = tokio::spawn({
         let client = client.clone();
         let cache = cache.clone();
-        async move { cache.refresh_critical(&client, "SOLUSDC").await.unwrap() }
+        async move {
+            cache
+                .refresh_critical(&client, "SOLUSDC", "LONG")
+                .await
+                .unwrap()
+        }
     });
     started.notified().await;
     cache.invalidate(&client);
@@ -371,7 +417,7 @@ async fn concurrent_critical_position_refreshes_do_not_invalidate_each_other() {
                     calls.fetch_add(1, Ordering::SeqCst);
                     barrier.wait().await;
                     Json(
-                        json!([{"symbol":"SOLUSDC", "positionSide":"BOTH", "positionAmt":"1",
+                        json!([{"symbol":"SOLUSDC", "positionSide":"LONG", "positionAmt":"1",
                     "entryPrice":"100", "markPrice":"100", "unRealizedProfit":"0",
                     "liquidationPrice":"0", "leverage":"20"}]),
                     )
@@ -392,8 +438,8 @@ async fn concurrent_critical_position_refreshes_do_not_invalidate_each_other() {
         let cache = cache.clone();
         async move {
             tokio::join!(
-                cache.refresh_critical(&client, "SOLUSDC"),
-                cache.refresh_critical(&client, "SOLUSDC")
+                cache.refresh_critical(&client, "SOLUSDC", "LONG"),
+                cache.refresh_critical(&client, "SOLUSDC", "LONG")
             )
         }
     });
@@ -415,17 +461,37 @@ async fn periodic_position_miss_caches_single_symbol_and_leaves_critical_capacit
     let client = BinanceFuturesClient::with_base_url(&AppConfig::default().exchange, url);
     let cache = PositionCache::default();
     mode.store(2, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_none());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     // Subsequent periodic reads within TTL reuse the cached flat symbol result.
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_none());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     cache.invalidate(&client);
     mode.store(4, Ordering::SeqCst);
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_some());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(cache.get(&client, "SOLUSDC").await.unwrap().0.is_some());
+    assert!(cache
+        .get(&client, "SOLUSDC", "LONG")
+        .await
+        .unwrap()
+        .0
+        .is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 
     // Exhaust Normal budget while Critical reserve remains available.
@@ -453,13 +519,13 @@ async fn periodic_position_miss_caches_single_symbol_and_leaves_critical_capacit
     // Prime bulk snapshot, then exhaust Normal budget for periodic_client's account key.
     cache.invalidate(&periodic_client);
     while periodic_client
-        .get_position_for_periodic_sync("SOLUSDC")
+        .get_position_for_periodic_sync("SOLUSDC", "LONG")
         .await
         .is_ok()
     {}
     // Critical get_position / refresh_critical still has emergency capacity.
     assert!(cache
-        .refresh_critical(&periodic_client, "SOLUSDC")
+        .refresh_critical(&periodic_client, "SOLUSDC", "LONG")
         .await
         .unwrap()
         .0

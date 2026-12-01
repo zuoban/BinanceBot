@@ -39,6 +39,9 @@ fn formats_daily_snapshot_message_with_accounts_trades_pnl_and_positions() {
         }],
         pair_positions: vec![
             crate::snapshots::DailyPositionItem {
+                strategy_id: None,
+                strategy_type: None,
+                position_side: None,
                 symbol: "SOLUSDC".into(),
                 mode: TradingMode::Live,
                 direction: GridDirection::Long,
@@ -50,6 +53,9 @@ fn formats_daily_snapshot_message_with_accounts_trades_pnl_and_positions() {
                 unrealized_pnl: Some(dec!(69.00)),
             },
             crate::snapshots::DailyPositionItem {
+                strategy_id: None,
+                strategy_type: None,
+                position_side: None,
                 symbol: "ETHUSDC".into(),
                 mode: TradingMode::Live,
                 direction: GridDirection::Short,
@@ -62,6 +68,9 @@ fn formats_daily_snapshot_message_with_accounts_trades_pnl_and_positions() {
             },
         ],
         trades: vec![crate::snapshots::DailyTradeGroup {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             symbol: "SOLUSDC".into(),
             mode: TradingMode::Live,
             buy_count: 12,
@@ -98,6 +107,9 @@ fn daily_snapshot_message_saturates_extreme_trade_counts_and_pnl() {
         pair_positions: Vec::new(),
         trades: vec![
             crate::snapshots::DailyTradeGroup {
+                strategy_id: None,
+                strategy_type: None,
+                position_side: None,
                 symbol: "SOLUSDC".into(),
                 mode: TradingMode::Live,
                 buy_count: u64::MAX,
@@ -106,6 +118,9 @@ fn daily_snapshot_message_saturates_extreme_trade_counts_and_pnl() {
                 pending_pnl_count: u64::MAX,
             },
             crate::snapshots::DailyTradeGroup {
+                strategy_id: None,
+                strategy_type: None,
+                position_side: None,
                 symbol: "BTCUSDC".into(),
                 mode: TradingMode::Live,
                 buy_count: 10,
@@ -256,4 +271,150 @@ fn truncate_telegram_html_preserves_within_limit_and_truncates_entities_bold_and
         let (u, ok) = rendered_utf16_units_and_balanced_bold(&out);
         assert!(u <= 4096 && ok, "filler={filler_len}, units={u}, out={out}");
     }
+}
+
+#[test]
+fn formats_hedge_mode_and_dual_leg_anomaly_alerts() {
+    let now = DateTime::parse_from_rfc3339("2026-10-11T18:26:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let hedge = crate::telegram::HedgeModeAlert {
+        strategy_id: "st_sol01".into(),
+        symbol: "SOLUSDC".into(),
+        strategy_type: crate::config::StrategyType::Grid,
+        position_side: crate::config::PositionLegScope::Long,
+        detail: "交易所返回 <single>".into(),
+        timestamp: now,
+    };
+    let (h_title, h_body) = crate::telegram::format_hedge_mode_plain_parts(&hedge);
+    assert_eq!(h_title, "⚠️ 未开启双向持仓模式｜SOLUSDC");
+    assert!(h_body.contains("[网格 · 做多 (LONG)] (st_sol01)"));
+    assert!(h_body.contains("双向持仓模式（Hedge Mode）"));
+
+    let anomaly = crate::telegram::DualLegAnomalyAlert {
+        strategy_id: "st_btc01".into(),
+        symbol: "BTCUSDC".into(),
+        strategy_type: crate::config::StrategyType::Grid,
+        long_size: dec!(1.5),
+        short_size: dec!(-0.5),
+        timestamp: now,
+    };
+    let (a_title, a_body) = crate::telegram::format_dual_leg_anomaly_plain_parts(&anomaly);
+    assert_eq!(a_title, "⚠️ 双向异常持仓｜BTCUSDC");
+    assert!(a_body.contains("多头腿持仓：1.5｜空头腿持仓：-0.5"));
+}
+
+#[test]
+fn martingale_round_trade_context_and_daily_snapshot_prefix_render_cleanly() {
+    let now = DateTime::parse_from_rfc3339("2026-11-10T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let round = crate::telegram::MartingaleRoundNotification {
+        strategy_id: "st_mg01".into(),
+        symbol: "BTCUSDC".into(),
+        strategy_name: Some("BTC <马丁>".into()),
+        mode: TradingMode::Live,
+        direction: GridDirection::Short,
+        round_id: 4,
+        outcome: crate::telegram::MartingaleRoundOutcome::TrailingTakeProfit,
+        filled_safety_orders: 2,
+        max_safety_orders: 5,
+        net_pnl: dec!(18.75),
+        duration_secs: 3725,
+        auto_restart: true,
+        timestamp: now,
+    };
+    let html = crate::telegram::format_martingale_round_message(&round);
+    assert!(html.contains("<b>🎯 [马丁 · 做空] 轮次 #4 追踪止盈结清｜BTCUSDC｜实盘</b>"));
+    assert!(html.contains("策略：BTC &lt;马丁&gt; (st_mg01)"));
+    assert!(html.contains("成交安全单：2 / 5"));
+    assert!(html.contains("本轮净盈亏：+18.7500 USDC"));
+    assert!(html.contains("后续状态：自动准备下一轮"));
+
+    // Trade notification: Grid stays unchanged while Martingale includes strategy + order role line.
+    let trade = super::trade(crate::types::OrderSide::Buy);
+    let stats = crate::types::HourlyTradeStats {
+        window_start: now,
+        window_end: now,
+        buckets: Vec::new(),
+        realized_pnl: Decimal::ZERO,
+        pending_pnl_count: 0,
+    };
+    let grid_ctx =
+        crate::telegram::TradeNotificationContext::for_trade(&trade, Some(&stats), now, 1)
+            .with_direction(GridDirection::Long);
+    let mg_ctx = crate::telegram::TradeNotificationContext::for_trade(&trade, Some(&stats), now, 1)
+        .with_direction(GridDirection::Long)
+        .with_strategy_context(
+            crate::config::StrategyType::Martingale,
+            Some("安全单 #2".into()),
+        );
+    let grid_msg = crate::telegram::format_trade_message(&trade, &grid_ctx);
+    let mg_msg = crate::telegram::format_trade_message(&trade, &mg_ctx);
+    assert!(!grid_msg.contains("订单角色："));
+    assert!(!grid_msg.contains("[马丁"));
+    assert!(mg_msg.contains("<b>🟢 [马丁 · 做多] BUY｜"));
+    assert!(mg_msg.contains("\n订单角色：安全单 #2"));
+
+    // Daily snapshot marks Martingale positions with [马丁] while Grid stays unmarked.
+    let snap = crate::snapshots::DailySnapshot {
+        date: "2026-11-10".into(),
+        window_start: now - Duration::days(1),
+        window_end: now,
+        generated_at: now,
+        accounts: Vec::new(),
+        positions: vec![crate::snapshots::DailyPositionGroup {
+            mode: TradingMode::Live,
+            asset: "USDC".into(),
+            count: 1,
+            long: Some(Decimal::ZERO),
+            short: Some(dec!(6450)),
+            total: Some(dec!(6450)),
+        }],
+        pair_positions: vec![crate::snapshots::DailyPositionItem {
+            strategy_id: Some("st_mg01".into()),
+            strategy_type: Some(crate::config::StrategyType::Martingale),
+            position_side: Some("SHORT".into()),
+            symbol: "BTCUSDC".into(),
+            mode: TradingMode::Live,
+            direction: GridDirection::Short,
+            status: crate::types::BotStatus::Running,
+            size: dec!(-0.1),
+            entry_price: dec!(65000),
+            mark_price: Some(dec!(64500)),
+            position_amount: Some(dec!(6450)),
+            unrealized_pnl: Some(dec!(50)),
+        }],
+        trades: Vec::new(),
+    };
+    let daily_html = format_daily_snapshot_message(&snap);
+    assert!(daily_html.contains("  - [马丁] BTCUSDC（空 0.1）：6450.00 USDC｜浮盈 +50.00 USDC"));
+
+    // CTA Trend notification & [趋势] daily snapshot prefix
+    let trend_note = crate::telegram::TrendTradeNotification {
+        strategy_id: "st_tr01".into(),
+        symbol: "ETHUSDC".into(),
+        strategy_name: Some("ETH 唐奇安".into()),
+        mode: TradingMode::Live,
+        template_label: "唐奇安突破",
+        signal_direction: GridDirection::Long,
+        kind: crate::telegram::TrendEventKind::StopLoss,
+        execution_price: dec!(2500),
+        quantity: dec!(0.5),
+        stop_loss_price: Some(dec!(2450)),
+        net_pnl: Some(dec!(-25)),
+        reason: "ATR 硬止损触发".into(),
+        timestamp: now,
+    };
+    let trend_html = crate::telegram::format_trend_message(&trend_note);
+    assert!(trend_html.contains("<b>🛑 [趋势 · 做多] ATR 硬止损触发｜ETHUSDC｜实盘</b>"));
+    assert!(trend_html.contains("模板：唐奇安突破"));
+    assert!(trend_html.contains("净盈亏：-25.0000 USDC"));
+
+    let mut snap_trend = snap.clone();
+    snap_trend.pair_positions[0].strategy_type = Some(crate::config::StrategyType::Trend);
+    let trend_daily_html = format_daily_snapshot_message(&snap_trend);
+    assert!(
+        trend_daily_html.contains("  - [趋势] BTCUSDC（空 0.1）：6450.00 USDC｜浮盈 +50.00 USDC")
+    );
 }

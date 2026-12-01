@@ -17,21 +17,7 @@ impl GridTradingEngine {
     }
 
     pub(super) async fn update_paper_valuation(&self) {
-        let symbol = self.state.config.read().await.exchange.symbol.clone();
-        let ticker = self.state.ticker.read().await.clone();
-        let mut position = self.state.position.write().await;
-        let mut account = self.state.account.write().await;
-        update_paper_account(&mut position, &mut account, &ticker);
-        if let Err(error) = self
-            .state
-            .db
-            .shared_paper_account(&symbol, &position, &account)
-        {
-            error!(%error, "Could not value shared paper account");
-            self.state
-                .paper_restore_failed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        crate::strategy::core::PaperBroker::update_valuation(&self.state).await;
     }
 
     fn apply_fresh_ticker_fields(
@@ -117,33 +103,8 @@ impl GridTradingEngine {
 
     /// Check simulated fills in paper mode
     async fn collect_paper_fill_candidates(&self, current_price: Decimal) -> Vec<GridOrder> {
-        let mut filled_orders = Vec::new();
-        {
-            let orders = self.state.active_orders.read().await;
-            for order in orders.values() {
-                let crossed = match order.side {
-                    OrderSide::Buy => current_price <= order.price,
-                    OrderSide::Sell => current_price >= order.price,
-                };
-                if crossed {
-                    filled_orders.push(order.clone());
-                }
-            }
-        }
-        filled_orders.sort_by(|a, b| {
-            a.side
-                .as_str()
-                .cmp(b.side.as_str())
-                .then_with(|| {
-                    if a.side == OrderSide::Buy {
-                        b.price.cmp(&a.price)
-                    } else {
-                        a.price.cmp(&b.price)
-                    }
-                })
-                .then_with(|| a.client_order_id.cmp(&b.client_order_id))
-        });
-        filled_orders
+        let orders = self.state.active_orders.read().await;
+        crate::strategy::core::PaperBroker::collect_limit_fill_candidates(&orders, current_price)
     }
 
     pub(super) async fn simulate_order_fills(&mut self, current_price: Decimal) {

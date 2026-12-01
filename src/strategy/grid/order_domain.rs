@@ -39,42 +39,7 @@ pub(super) fn is_window_order(order: &GridOrder) -> bool {
         && order.purpose != OrderPurpose::Reverse
 }
 
-// Paper accounts have no exchange-provided leverage until one is explicitly set.
-// Treat the default zero as 1x so a missing leverage never understates margin.
-pub(super) fn update_paper_account(
-    position: &mut PositionInfo,
-    account: &mut AccountInfo,
-    ticker: &TickerInfo,
-) {
-    let price = ticker.grid_reference_price();
-    if price > Decimal::ZERO {
-        position.mark_price = price;
-    }
-    position.unrealized_pnl = if position.size.is_zero() || position.mark_price <= Decimal::ZERO {
-        Decimal::ZERO
-    } else {
-        let diff = position.mark_price.saturating_sub(position.entry_price);
-        diff.checked_mul(position.size).unwrap_or_else(|| {
-            if diff.is_sign_negative() == position.size.is_sign_negative() {
-                Decimal::MAX
-            } else {
-                Decimal::MIN
-            }
-        })
-    };
-    account.unrealized_profit = position.unrealized_pnl;
-    account.margin_balance = account
-        .total_wallet_balance
-        .saturating_add(position.unrealized_pnl);
-    account.available_balance = account
-        .margin_balance
-        .saturating_sub(position.position_margin());
-    account.update_time = if ticker.mark_price > Decimal::ZERO {
-        ticker.mark_update_time
-    } else {
-        ticker.update_time
-    };
-}
+pub(super) use crate::strategy::core::paper_broker::update_paper_account;
 
 #[must_use]
 #[inline]

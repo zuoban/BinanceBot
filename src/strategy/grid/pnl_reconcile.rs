@@ -214,12 +214,17 @@ impl GridTradingEngine {
             return;
         }
         let offset = self.pnl_reconcile_offset % pending_count;
-        let pending_symbol = self.state.config.read().await.exchange.symbol.clone();
+        let strategy_id = self.state.config.read().await.resolved_strategy_id();
         let (pending, clear_revision) = match self
             .state
             .db
             .run_blocking(move |db| {
-                db.get_unverified_trades_with_clear_revision(&pending_symbol, mode, 32, offset)
+                db.get_unverified_trades_with_clear_revision_for_strategy(
+                    &strategy_id,
+                    mode,
+                    32,
+                    offset,
+                )
             })
             .await
         {

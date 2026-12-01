@@ -1,9 +1,9 @@
 import { useLayoutEffect, useMemo, type RefObject } from 'react';
 import { Alert, Empty, Space } from 'antd';
-import { ArrowDownOutlined, ArrowUpOutlined, CheckCircleOutlined, CloseCircleOutlined, CloseOutlined, ExclamationCircleOutlined, InfoCircleOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { ArrowDownOutlined, ArrowUpOutlined, CheckCircleOutlined, CloseCircleOutlined, CloseOutlined, ExclamationCircleOutlined, FundOutlined, InfoCircleOutlined, LineChartOutlined, SwapOutlined, TableOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { Link } from 'react-router-dom';
 import { parseSignedDecimal } from '../lib/decimal';
-import type { GridConfig, Mode, Status } from '../lib/types';
+import type { GridConfig, Mode, Status, StrategyType, TrendDirectionMode } from '../lib/types';
 type Direction = GridConfig['direction'];
 import { ageText, compactNumber, directionLabel, modeLabel, number, numeric, sig3Format, statusLabel } from '../lib/format';
 import { useRelativeNow } from '../lib/useNow';
@@ -12,7 +12,7 @@ const signalIcon: Record<Signal, React.ReactNode> = { calm: <CheckCircleOutlined
 function controlResultMeta(result: string): { tier: Signal; alertType: 'error' | 'warning' | 'success' | 'info'; pending: boolean } {
   if (result.startsWith('未提交')) return { tier: 'red', alertType: 'error', pending: false };
   if (result.includes('尚未确认') || result.includes('结果不明')) return { tier: 'yellow', alertType: 'warning', pending: false };
-  if (result === '已确认' || result === '反手交易已完成') return { tier: 'calm', alertType: 'success', pending: false };
+  if (result === '已确认' || result === '反手交易已完成' || result === '本轮已手动结清并暂停' || result === '持仓已手动平清并暂停') return { tier: 'calm', alertType: 'success', pending: false };
   return { tier: 'blue', alertType: 'info', pending: result === '正在提交…' };
 }
 export function ControlResultBanner({ symbol, results, result: directResult, clearResult, variant = 'inline' }: { symbol: string; results?: Record<string, string>; result?: string; clearResult?: (symbol: string) => void; variant?: 'inline' | 'alert' }) {
@@ -37,6 +37,16 @@ export function SignalButton({ tier, active, onClick, children }: { tier: Signal
   return <button type="button" className={`signal signal-${tier} signal-button${active ? ' signal-active' : ''}`} aria-pressed={active} title={active ? '点击取消筛选' : '点击筛选'} onClick={onClick}><span className="signal-icon" aria-hidden="true">{signalIcon[tier]}</span>{children}</button>;
 }
 export const ModeTag = ({ mode }: { mode: Mode }) => <SignalChip tier={mode === 'LIVE' ? 'orange' : mode === 'UNKNOWN' ? 'yellow' : 'blue'}>{modeLabel[mode]}</SignalChip>;
+const strategyTypeLabel: Record<StrategyType, string> = { grid: '网格', martingale: '马丁', trend: '趋势' };
+export const StrategyTypeTag = ({ type = 'grid' }: { type?: StrategyType }) => (
+  <SignalChip
+    tier={type === 'martingale' ? 'orange' : type === 'trend' ? 'calm' : 'blue'}
+    compact
+    icon={type === 'martingale' ? <FundOutlined /> : type === 'trend' ? <LineChartOutlined /> : <TableOutlined />}
+  >
+    {strategyTypeLabel[type] ?? '网格'}
+  </SignalChip>
+);
 const statusTier: Record<Status, Signal> = {
   RUNNING: 'calm',
   PAUSED: 'blue',
@@ -44,7 +54,10 @@ const statusTier: Record<Status, Signal> = {
   ERROR: 'red',
 };
 export const StatusTag = ({ status }: { status: Status }) => <SignalChip tier={statusTier[status]} icon={<span className={`status-dot status-dot-${status.toLowerCase()}`} />}>{statusLabel[status]}</SignalChip>;
-export function DirectionTag({ direction }: { direction: Direction }) {
+export function DirectionTag({ direction }: { direction: Direction | TrendDirectionMode }) {
+  if (direction === 'BOTH') {
+    return <span className="strategy-direction strategy-direction-long" role="img" aria-label={`策略方向：${directionLabel(direction)}`}><SwapOutlined />{directionLabel(direction)}</span>;
+  }
   const short = direction === 'SHORT';
   return <span className={`strategy-direction strategy-direction-${short ? 'short' : 'long'}`} role="img" aria-label={`策略方向：${directionLabel(direction)}`}>{short ? <ArrowDownOutlined /> : <ArrowUpOutlined />}{directionLabel(direction)}</span>;
 }
@@ -52,7 +65,7 @@ export function SideTag({ side, label }: { side: 'BUY' | 'SELL'; label?: string 
   const buy = side === 'BUY';
   return <span className={`side-tag side-${buy ? 'buy' : 'sell'}`}><span aria-hidden="true">{buy ? '↑' : '↓'}</span>{label ?? (buy ? '买入' : '卖出')}</span>;
 }
-export function DirectionText({ direction }: { direction: Direction }) {
+export function DirectionText({ direction }: { direction: Direction | TrendDirectionMode }) {
   return <SideTag side={direction === 'SHORT' ? 'SELL' : 'BUY'} label={directionLabel(direction)} />;
 }
 export function Pnl({ value, compact = false }: { value: unknown; compact?: boolean }) {

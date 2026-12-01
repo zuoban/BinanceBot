@@ -358,11 +358,17 @@ async fn user_data_hub_rotates_expired_listen_key_and_wakes_symbol_on_order_upda
         .await
         .unwrap();
 
-        // Second connection sends an ORDER_TRADE_UPDATE for BTCUSDC.
+        // Second connection sends an ORDER_TRADE_UPDATE for BTCUSDC SHORT and then BTCUSDC LONG.
         let (sock2, _) = ws_listener.accept().await.unwrap();
         let mut ws2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
         ws2.send(Message::Text(
-            r#"{"e":"ORDER_TRADE_UPDATE","E":1700000001000,"o":{"s":"BTCUSDC","x":"TRADE","X":"FILLED"}}"#
+            r#"{"e":"ORDER_TRADE_UPDATE","E":1700000000500,"o":{"s":"BTCUSDC","ps":"SHORT","x":"TRADE","X":"FILLED"}}"#
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws2.send(Message::Text(
+            r#"{"e":"ORDER_TRADE_UPDATE","E":1700000001000,"o":{"s":"BTCUSDC","ps":"LONG","x":"TRADE","X":"FILLED"}}"#
                 .to_string(),
         ))
         .await
@@ -387,24 +393,36 @@ async fn user_data_hub_rotates_expired_listen_key_and_wakes_symbol_on_order_upda
         Duration::from_secs(30),
         Duration::from_secs(10),
     );
-    let (_scope_tx, scope_rx) = watch::channel(UserDataScope {
-        client,
+    let (_long_tx, long_rx) = watch::channel(UserDataScope {
+        client: Arc::clone(&client),
         symbol: "BTCUSDC".to_string(),
+        leg_scope: crate::config::PositionLegScope::Long,
         is_paper: false,
     });
-    let (mut wakeup_rx, guard_task) = hub.register(scope_rx);
+    let (_short_tx, short_rx) = watch::channel(UserDataScope {
+        client,
+        symbol: "BTCUSDC".to_string(),
+        leg_scope: crate::config::PositionLegScope::Short,
+        is_paper: false,
+    });
+    let (mut long_wakeup_rx, long_task) = hub.register(long_rx);
+    let (mut short_wakeup_rx, short_task) = hub.register(short_rx);
 
-    // Wait for wakeup counter to advance at least twice (initial connect + second connect order update).
+    // Wait for both LONG and SHORT wakeups (register + connect + order update for their respective leg).
     tokio::time::timeout(Duration::from_secs(4), async {
-        while *wakeup_rx.borrow_and_update() < 3 {
-            wakeup_rx.changed().await.unwrap();
+        while *long_wakeup_rx.borrow_and_update() < 3 || *short_wakeup_rx.borrow_and_update() < 3 {
+            tokio::select! {
+                _ = long_wakeup_rx.changed() => {}
+                _ = short_wakeup_rx.changed() => {}
+            }
         }
     })
     .await
     .unwrap();
     assert!(key_seq.load(Ordering::SeqCst) >= 2);
 
-    guard_task.abort();
+    long_task.abort();
+    short_task.abort();
     ws_server.abort();
     http_server.abort();
 }
@@ -458,6 +476,7 @@ async fn user_data_hub_closes_listen_key_when_deactivated_during_backoff() {
     let (scope_tx, scope_rx) = watch::channel(UserDataScope {
         client: Arc::clone(&client),
         symbol: "BTCUSDC".to_string(),
+        leg_scope: crate::config::PositionLegScope::Long,
         is_paper: false,
     });
     let (_wakeup_rx, guard_task) = hub.register(scope_rx);
@@ -469,6 +488,7 @@ async fn user_data_hub_closes_listen_key_when_deactivated_during_backoff() {
         .send(UserDataScope {
             client,
             symbol: "BTCUSDC".to_string(),
+            leg_scope: crate::config::PositionLegScope::Long,
             is_paper: true,
         })
         .unwrap();
@@ -551,4 +571,163 @@ async fn market_stream_hub_indexes_subscribers_by_symbol_across_rotations_and_dr
     g2.abort();
     let _ = g2.await;
     assert!(hub.test_desired_symbols().is_empty());
+}
+
+#[test]
+fn user_data_parser_handles_algo_update_leg_routing_and_invalidation() {
+    use super::user_data::{parse_user_data_frame, ParsedUserDataAction};
+
+    let flat_triggered = r#"{"e":"ALGO_UPDATE","E":1770736694138,"ai":4001,"s":"SOLUSDC","c":"msl_1","S":"SELL","ps":"LONG","ot":"STOP_MARKET","at":"CONDITIONAL","cp":true,"X":"TRIGGERED"}"#;
+    assert_eq!(
+        parse_user_data_frame(flat_triggered),
+        ParsedUserDataAction::OrderUpdate {
+            symbol: "SOLUSDC".into(),
+            position_side: Some("LONG".into()),
+            invalidate_caches: true,
+        }
+    );
+
+    let nested_canceled = r#"{"e":"ALGO_UPDATE","E":1770736694138,"o":{"s":"ETHUSDC","ps":"SHORT","x":"CANCELED","X":"CANCELED"}}"#;
+    assert_eq!(
+        parse_user_data_frame(nested_canceled),
+        ParsedUserDataAction::OrderUpdate {
+            symbol: "ETHUSDC".into(),
+            position_side: Some("SHORT".into()),
+            invalidate_caches: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn kline_stream_hub_deduplicates_warmup_subscribes_and_backfills_gaps() {
+    use axum::{extract::Query, routing::get, Json, Router};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let rest_calls = Arc::new(AtomicUsize::new(0));
+    let kline_app = Router::new().route(
+        "/fapi/v1/klines",
+        get({
+            let rest_calls = rest_calls.clone();
+            move |Query(q): Query<HashMap<String, String>>| {
+                let rest_calls = rest_calls.clone();
+                async move {
+                    rest_calls.fetch_add(1, Ordering::SeqCst);
+                    if q.contains_key("startTime") {
+                        // Gap backfill returns bar at 120_000 (missing bar 2 between 60_000 and 180_000).
+                        return Json(json!([[
+                            120_000i64, "101", "103", "100", "102", "20", 179_999i64, "0", 5, "0",
+                            "0", "0"
+                        ]]));
+                    }
+                    Json(json!([[
+                        60_000i64, "100", "102", "99", "101", "10", 119_999i64, "0", 5, "0", "0",
+                        "0"
+                    ]]))
+                }
+            }
+        }),
+    );
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}", http_listener.local_addr().unwrap());
+    let http_server =
+        tokio::spawn(async move { axum::serve(http_listener, kline_app).await.unwrap() });
+
+    let commands_seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cmds_ref = commands_seen.clone();
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_server = tokio::spawn(async move {
+        let (sock, _) = ws_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        // Wait for initial SUBSCRIBE command.
+        if let Some(Ok(Message::Text(txt))) = ws.next().await {
+            cmds_ref
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&txt).unwrap());
+        }
+        // Unclosed bar at 180_000 should be ignored.
+        ws.send(Message::Text(
+            json!({"e":"kline","s":"SOLUSDC","k":{"t":180_000,"T":239_999,"s":"SOLUSDC","i":"1m","o":"102","h":"104","l":"101","c":"103","v":"15","x":false}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // Closed bar at 180_000 skips 120_000 -> hub must backfill 120_000 first, then emit 180_000.
+        ws.send(Message::Text(
+            json!({"e":"kline","s":"SOLUSDC","k":{"t":180_000,"T":239_999,"s":"SOLUSDC","i":"1m","o":"102","h":"105","l":"101","c":"104","v":"30","x":true}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // Duplicate 180_000 closed bar must be ignored.
+        ws.send(Message::Text(
+            json!({"e":"kline","s":"SOLUSDC","k":{"t":180_000,"T":239_999,"s":"SOLUSDC","i":"1m","o":"102","h":"105","l":"101","c":"104","v":"30","x":true}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Ok(txt) = msg.to_text() {
+                if let Ok(val) = serde_json::from_str::<Value>(txt) {
+                    cmds_ref.lock().unwrap().push(val);
+                }
+            }
+        }
+    });
+
+    let client = Arc::new(crate::exchange::BinanceFuturesClient::with_base_url(
+        &crate::config::ExchangeConfig::default(),
+        http_url,
+    ));
+    let hub = KlineStreamHub::with_options(format!("ws://{ws_addr}"), Duration::from_secs(5));
+
+    let (sub1, sub2) = tokio::join!(
+        hub.subscribe("SOLUSDC", "1m", Some(client.clone()), 50),
+        hub.subscribe("SOLUSDC", "1m", Some(client), 50),
+    );
+    let mut sub1 = sub1.unwrap();
+    let mut sub2 = sub2.unwrap();
+    assert_eq!(sub1.cached_bars.len(), 1);
+    assert_eq!(sub2.cached_bars.len(), 1);
+    assert_eq!(sub1.cached_bars[0].open_time_ms, 60_000);
+    // Warmup REST was called only once for two subscribers on the same (SOLUSDC, 1m).
+    assert_eq!(rest_calls.load(Ordering::SeqCst), 1);
+
+    // Wait for backfilled bar (120_000) followed by closed WS bar (180_000) on both subscribers.
+    let bar_a1 = tokio::time::timeout(Duration::from_secs(2), sub1.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let bar_a2 = tokio::time::timeout(Duration::from_secs(2), sub1.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bar_a1.open_time_ms, 120_000);
+    assert_eq!(bar_a2.open_time_ms, 180_000);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sub1.rx.recv())
+            .await
+            .is_err()
+    );
+
+    let bar_b1 = sub2.rx.recv().await.unwrap();
+    let bar_b2 = sub2.rx.recv().await.unwrap();
+    assert_eq!(bar_b1.open_time_ms, 120_000);
+    assert_eq!(bar_b2.open_time_ms, 180_000);
+
+    // Check dynamic SUBSCRIBE payload contained solusdc@kline_1m (not URL query string).
+    assert_eq!(commands_seen.lock().unwrap()[0]["method"], "SUBSCRIBE");
+    assert_eq!(
+        commands_seen.lock().unwrap()[0]["params"][0],
+        "solusdc@kline_1m"
+    );
+
+    drop(sub1);
+    assert_eq!(hub.active_stream_count(), 1);
+    drop(sub2);
+    assert_eq!(hub.active_stream_count(), 0);
+
+    ws_server.abort();
+    http_server.abort();
 }

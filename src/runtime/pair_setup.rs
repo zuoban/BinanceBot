@@ -1,12 +1,64 @@
 use super::{PairTask, PreparePairOptions, TradingRuntime};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, StrategyType};
 use crate::exchange::UserDataScope;
 use crate::server::AppState;
-use crate::strategy::GridTradingEngine;
+use crate::strategy::{GridTradingEngine, MartingaleTradingEngine, TrendTradingEngine};
 use crate::types::TickerInfo;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
+
+enum PairEngine {
+    Grid(Box<GridTradingEngine>),
+    Martingale(Box<MartingaleTradingEngine>),
+    Trend(Box<TrendTradingEngine>),
+}
+
+impl PairEngine {
+    fn set_market_stream_tx(&mut self, tx: watch::Sender<String>) {
+        match self {
+            Self::Grid(engine) => engine.set_market_stream_tx(tx),
+            Self::Martingale(engine) => engine.set_market_stream_tx(tx),
+            Self::Trend(engine) => engine.set_market_stream_tx(tx),
+        }
+    }
+
+    fn set_user_data_channels(
+        &mut self,
+        scope_tx: watch::Sender<UserDataScope>,
+        data_rx: watch::Receiver<u64>,
+    ) {
+        match self {
+            Self::Grid(engine) => engine.set_user_data_channels(scope_tx, data_rx),
+            Self::Martingale(engine) => engine.set_user_data_channels(scope_tx, data_rx),
+            Self::Trend(engine) => engine.set_user_data_channels(scope_tx, data_rx),
+        }
+    }
+
+    async fn initialize(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Grid(engine) => engine.initialize().await,
+            Self::Martingale(engine) => engine.initialize().await,
+            Self::Trend(engine) => engine.initialize().await,
+        }
+    }
+
+    async fn reconcile_initial_pause(&mut self) {
+        match self {
+            Self::Grid(engine) => engine.reconcile_initial_pause().await,
+            Self::Martingale(engine) => engine.reconcile_initial_pause().await,
+            Self::Trend(engine) => engine.reconcile_initial_pause().await,
+        }
+    }
+
+    async fn run(self) {
+        match self {
+            Self::Grid(mut engine) => Box::pin(engine.run()).await,
+            Self::Martingale(engine) => Box::pin(engine.run()).await,
+            Self::Trend(engine) => Box::pin(engine.run()).await,
+        }
+    }
+}
 
 impl TradingRuntime {
     pub(super) async fn prepare_pair(
@@ -41,9 +93,10 @@ impl TradingRuntime {
         let previous_unclean = if let Some(prearmed) = options.prearmed {
             prearmed
         } else {
+            let strategy_id = strategy.resolved_strategy_id();
             let symbol = strategy.exchange.symbol.clone();
             let mode = strategy.exchange.trading_mode();
-            db.run_blocking(move |db| db.arm_execution_guard(&symbol, mode))
+            db.run_blocking(move |db| db.arm_strategy_execution_guard(&strategy_id, &symbol, mode))
                 .await?
         };
         // Restoring durable state can wait for SQLite and scan trade history.
@@ -134,19 +187,46 @@ impl TradingRuntime {
             .await?;
         #[cfg(test)]
         Self::notify_test_prepare_hook(&mut options, &strategy.exchange.symbol).await;
-        let mut engine = GridTradingEngine::new_with_caches(
-            state.clone(),
-            client.clone(),
-            action_rx,
-            ticker_rx,
-            self.account_cache.clone(),
-            self.position_cache.clone(),
-            self.market_cache.clone(),
-        );
+        let mut engine = match strategy.strategy_type() {
+            StrategyType::Grid => PairEngine::Grid(Box::new(GridTradingEngine::new_with_caches(
+                state.clone(),
+                client.clone(),
+                action_rx,
+                ticker_rx,
+                self.account_cache.clone(),
+                self.position_cache.clone(),
+                self.market_cache.clone(),
+            ))),
+            StrategyType::Martingale => {
+                PairEngine::Martingale(Box::new(MartingaleTradingEngine::new_with_caches(
+                    state.clone(),
+                    client.clone(),
+                    action_rx,
+                    ticker_rx,
+                    self.account_cache.clone(),
+                    self.position_cache.clone(),
+                    self.market_cache.clone(),
+                    Some(self.kline_hub.clone()),
+                )))
+            }
+            StrategyType::Trend => {
+                PairEngine::Trend(Box::new(TrendTradingEngine::new_with_caches(
+                    state.clone(),
+                    client.clone(),
+                    action_rx,
+                    ticker_rx,
+                    self.account_cache.clone(),
+                    self.position_cache.clone(),
+                    self.market_cache.clone(),
+                    Some(self.kline_hub.clone()),
+                )))
+            }
+        };
         engine.set_market_stream_tx(market_tx);
         let (user_scope_tx, user_scope_rx) = watch::channel(UserDataScope {
             client,
             symbol: strategy.exchange.symbol.clone(),
+            leg_scope: strategy.leg_scope(),
             is_paper: strategy.exchange.is_paper(),
         });
         let background = self.spawn_pair_background_tasks(
@@ -188,7 +268,7 @@ impl TradingRuntime {
 
     fn spawn_pair_background_tasks(
         &self,
-        engine: &mut GridTradingEngine,
+        engine: &mut PairEngine,
         market_rx: watch::Receiver<String>,
         ticker_tx: broadcast::Sender<TickerInfo>,
         user_scope_tx: watch::Sender<UserDataScope>,
@@ -210,7 +290,7 @@ impl TradingRuntime {
     }
 
     fn spawn_pair_engine_task(
-        mut engine: GridTradingEngine,
+        mut engine: PairEngine,
         engine_state: Arc<AppState>,
         start: Option<oneshot::Receiver<()>>,
         mut startup_shutdown: Option<watch::Receiver<bool>>,

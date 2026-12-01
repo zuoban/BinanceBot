@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Outlet, useBlocker, useLocation } from 'react-router-dom';
 import { App, Button, Drawer } from 'antd';
 import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons';
-import { pairRoute } from '../lib/api';
+import { strategyKey, strategyRoute } from '../lib/api';
 import { useAsyncLock } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { useLiveAccounts, usePairs } from '../lib/queries';
@@ -48,13 +48,13 @@ const samePairEpoch = (pair: Pair, observation: AccountObservation) =>
   && (pair.account_scope === undefined || observation.snapshot.account_scope === undefined || pair.account_scope === observation.snapshot.account_scope);
 
 function useLivePairStatuses(pairsData: Pair[] | undefined, accounts: AccountObservation[], pairsUpdatedAt = 0) {
-  const accountPairs = useMemo(() => new Map(accounts.map(entry => [entry.snapshot.symbol, entry])), [accounts]);
+  const accountPairs = useMemo(() => new Map(accounts.map(entry => [entry.snapshot.strategy_id || entry.snapshot.symbol, entry])), [accounts]);
   const pairCache = useRef<{ overrides: WeakMap<Pair, Pair>; current?: Pair[] }>({ overrides: new WeakMap() });
   const currentPairs = useMemo(() => {
     if (!pairsData) return undefined;
     let changed = false;
     const mapped = pairsData.map(pair => {
-      const observation = accountPairs.get(pair.symbol);
+      const observation = accountPairs.get(strategyKey(pair)) ?? accountPairs.get(pair.symbol);
       if (observation && samePairEpoch(pair, observation) && !observation.account_observation_stale && (observation.received_at_ms === undefined || observation.received_at_ms >= pairsUpdatedAt) && observation.snapshot.status !== pair.status) {
         changed = true;
         const cached = pairCache.current.overrides.get(pair);
@@ -82,11 +82,11 @@ function useLivePairStatuses(pairsData: Pair[] | undefined, accounts: AccountObs
     return false;
   }, [accounts]);
   const pairModeChanged = useMemo(() => mixedAccountScopes || Boolean(pairsData?.some(pair => {
-    const observation = accountPairs.get(pair.symbol);
+    const observation = accountPairs.get(strategyKey(pair)) ?? accountPairs.get(pair.symbol);
     return observation && !samePairEpoch(pair, observation);
   })), [pairsData, accountPairs, mixedAccountScopes]);
   const mode = useMemo<Mode | undefined>(() => {
-    const pairModes = currentPairs?.map(pair => accountPairs.get(pair.symbol)?.mode ?? pair.mode) ?? [];
+    const pairModes = currentPairs?.map(pair => (accountPairs.get(strategyKey(pair)) ?? accountPairs.get(pair.symbol))?.mode ?? pair.mode) ?? [];
     const observed = accounts.length ? [...accounts.map(entry => entry.mode), ...pairModes] : pairModes;
     if (!observed.length) return undefined;
     if (observed.includes('LIVE')) return 'LIVE';
@@ -166,7 +166,7 @@ export default function Shell() {
     ? 'settings'
     : location.pathname.startsWith('/backtest')
       ? 'backtest'
-      : location.pathname.startsWith('/pairs/')
+      : location.pathname.startsWith('/pairs/') || location.pathname.startsWith('/strategies/')
         ? 'pair'
         : 'overview';
   const closeDrawer = useCallback(() => setDrawer(false), []);
@@ -218,13 +218,14 @@ const SidebarBody = memo(function SidebarBody({ idPrefix, pairs, pending, symbol
       <Link to="/backtest" onClick={onNavigate} className={`sidebar-link${page === 'backtest' ? ' sidebar-link-active' : ''}`} aria-current={page === 'backtest' ? 'page' : undefined}><ExperimentOutlined aria-hidden="true" />策略回测</Link>
       <Link to="/settings" onClick={onNavigate} className={`sidebar-link${page === 'settings' ? ' sidebar-link-active' : ''}`} aria-current={page === 'settings' ? 'page' : undefined}><SettingOutlined aria-hidden="true" />全局设置</Link>
     </nav>
-    <div className="sidebar-section"><span id={`${idPrefix}-pairs-label`}>交易对</span><Link to="/pairs/new" onClick={onNavigate} className="sidebar-add" aria-label="新增交易对" aria-current={pathname === '/pairs/new' ? 'page' : undefined} title="新增交易对"><PlusOutlined aria-hidden="true" /></Link></div>
+    <div className="sidebar-section"><span id={`${idPrefix}-pairs-label`}>交易对</span><Link to="/pairs/new" onClick={onNavigate} className="sidebar-add" aria-label="新增交易对" aria-current={pathname === '/pairs/new' || pathname === '/strategies/new' ? 'page' : undefined} title="新增交易对"><PlusOutlined aria-hidden="true" /></Link></div>
     <nav ref={pairsRef} className="sidebar-pairs" aria-labelledby={`${idPrefix}-pairs-label`}>
       {pending && !pairs && [0, 1, 2].map(item => <div className="sidebar-pair-skeleton" key={item} aria-hidden="true" />)}
       {pairs?.map(pair => {
         const short = pair.grid_config.direction === 'SHORT';
-        const active = pair.symbol === symbol;
-        return <Link key={pair.symbol} to={pairRoute(pair.symbol, pathname.endsWith('/config'))} onClick={onNavigate} className={`sidebar-pair${active ? ' sidebar-pair-active' : ''}`} aria-current={active ? 'page' : undefined} title={`${pair.symbol} · ${statusLabel[pair.status]} · ${directionLabel(pair.grid_config.direction)}`}>
+        const key = strategyKey(pair);
+        const active = key === symbol || pair.symbol === symbol;
+        return <Link key={key} to={strategyRoute(pair, pathname.endsWith('/config'))} onClick={onNavigate} className={`sidebar-pair${active ? ' sidebar-pair-active' : ''}`} aria-current={active ? 'page' : undefined} title={`${pair.symbol} · ${statusLabel[pair.status]} · ${directionLabel(pair.grid_config.direction)}${pair.strategy_name ? ` · ${pair.strategy_name}` : ''}`}>
           <span className="sidebar-icon-slot" aria-hidden="true"><span className={`status-dot status-dot-${pair.status.toLowerCase()}`} /></span>
           <span className="sidebar-pair-symbol">{pair.symbol}</span>
           <span className={`sidebar-pair-side ${short ? 'short' : 'long'}`} aria-hidden="true">{short ? <ArrowDownOutlined /> : <ArrowUpOutlined />}</span>

@@ -3,7 +3,7 @@ use crate::exchange::account_cache::AccountCache;
 use crate::exchange::market_cache::MarketCache;
 use crate::exchange::position_cache::PositionCache;
 use crate::exchange::rate_limit::RateLimiter;
-use crate::exchange::{BinanceFuturesClient, MarketStreamHub, UserDataHub};
+use crate::exchange::{BinanceFuturesClient, KlineStreamHub, MarketStreamHub, UserDataHub};
 use crate::fx::CnyRateCache;
 use crate::lifecycle::stop_engine;
 use crate::server::AppState;
@@ -32,10 +32,11 @@ struct PairTask {
 enum RuntimeCommand {
     Add {
         config: Box<AppConfig>,
-        reply: oneshot::Sender<Result<(), String>>,
+        force_fresh_id: bool,
+        reply: oneshot::Sender<Result<String, String>>,
     },
     Remove {
-        symbol: String,
+        id_or_symbol: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
@@ -56,8 +57,15 @@ impl PairTask {
 
 impl RuntimeCommand {
     fn reject_on_shutdown(self) {
-        let (Self::Add { reply, .. } | Self::Remove { reply, .. }) = self;
-        let _ = reply.send(Err("程序正在退出，无法修改交易对列表".into()));
+        let msg = "程序正在退出，无法修改交易对列表".to_string();
+        match self {
+            Self::Add { reply, .. } => {
+                let _ = reply.send(Err(msg));
+            }
+            Self::Remove { reply, .. } => {
+                let _ = reply.send(Err(msg));
+            }
+        }
     }
 }
 
@@ -92,6 +100,8 @@ pub struct TradingRuntime {
     position_cache: Arc<PositionCache>,
     market_cache: Arc<MarketCache>,
     market_hub: Arc<MarketStreamHub>,
+    #[allow(dead_code)]
+    kline_hub: Arc<KlineStreamHub>,
     user_data_hub: Arc<UserDataHub>,
     rate_limiter: Arc<RateLimiter>,
     global_position_limit: Arc<crate::server::state::GlobalPositionLimit>,
@@ -150,12 +160,25 @@ impl TradingRuntime {
                         }
                     }
                     match command {
-                        RuntimeCommand::Add { config, reply } => {
-                            let result = self.add_pair(*config).await.map_err(|error| error.to_string());
+                        RuntimeCommand::Add {
+                            config,
+                            force_fresh_id,
+                            reply,
+                        } => {
+                            let result = self
+                                .add_strategy(*config, force_fresh_id)
+                                .await
+                                .map_err(|error| error.to_string());
                             let _ = reply.send(result);
                         }
-                        RuntimeCommand::Remove { symbol, reply } => {
-                            let result = self.remove_pair(&symbol).await.map_err(|error| error.to_string());
+                        RuntimeCommand::Remove {
+                            id_or_symbol,
+                            reply,
+                        } => {
+                            let result = self
+                                .remove_strategy(&id_or_symbol)
+                                .await
+                                .map_err(|error| error.to_string());
                             let _ = reply.send(result);
                         }
                     }

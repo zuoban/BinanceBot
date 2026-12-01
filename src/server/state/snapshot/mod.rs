@@ -45,11 +45,19 @@ fn sort_active_orders_desc(orders: &mut [GridOrder]) {
 
 fn recent_scoped_trades<'a>(
     trades: impl Iterator<Item = &'a TradeRecord>,
+    strategy_id: &str,
     symbol: &str,
     mode: TradingMode,
 ) -> Vec<TradeRecord> {
     let mut recent: Vec<TradeRecord> = trades
-        .filter(|trade| trade.mode == mode && trade.symbol == symbol)
+        .filter(|trade| {
+            trade.mode == mode
+                && trade.symbol == symbol
+                && trade
+                    .strategy_id
+                    .as_deref()
+                    .is_none_or(|id| id == strategy_id)
+        })
         .cloned()
         .collect();
     sort_and_truncate_recent_trades(&mut recent, 20);
@@ -65,7 +73,8 @@ impl AppState {
         // Keep both reads together until the shared valuation is published.
         let position = self.position.read().await;
         let local_account = self.account.read().await;
-        let account = self.account_view(
+        let account = self.account_view_for_strategy(
+            &config.resolved_strategy_id(),
             &config.exchange.symbol,
             config.exchange.trading_mode(),
             &position,
@@ -82,6 +91,10 @@ impl AppState {
             let _commit = self.trade_commit_lock.lock().await;
             let config = self.config.read().await;
             let status = *self.status.read().await;
+            let strategy_id = config.resolved_strategy_id();
+            let strategy_type = config.strategy_type();
+            let strategy_name = config.strategy_name.clone();
+            let position_side = Some(config.grid.direction.leg_str().to_string());
             let symbol = config.exchange.symbol.clone();
             let account_scope = config.exchange.account_scope();
             let sync_interval_secs = config.exchange.sync_interval_secs;
@@ -102,6 +115,10 @@ impl AppState {
             (
                 mode,
                 AccountSnapshotData {
+                    strategy_id,
+                    strategy_type,
+                    strategy_name,
+                    position_side,
                     symbol,
                     status,
                     account_scope,
@@ -179,19 +196,33 @@ impl AppState {
             active_buy_orders,
             active_sell_orders,
         };
+        let strategy_id = config.resolved_strategy_id();
+        let martingale_config = config.martingale_config().cloned();
+        let martingale_state = self.martingale_runtime_summary().await;
+        let trend_config = config.trend_config().cloned();
+        let trend_state = self.trend_runtime_summary().await;
         let recent = recent_scoped_trades(
             self.recent_trades.read().await.iter(),
+            &strategy_id,
             &config.exchange.symbol,
             mode,
         );
         Some((
             PairSummary {
+                strategy_id,
+                strategy_type: config.strategy_type(),
+                strategy_name: config.strategy_name.clone(),
+                position_side: Some(config.leg_scope().as_str().to_string()),
                 symbol: config.exchange.symbol.clone(),
                 status,
                 mode,
                 account_scope: config.exchange.account_scope(),
                 sync_interval_secs: config.exchange.sync_interval_secs,
                 grid_config: config.summary(),
+                martingale_config,
+                martingale_state,
+                trend_config,
+                trend_state,
                 ticker,
                 position,
                 stats,
@@ -251,10 +282,16 @@ impl AppState {
         let (position, account) = self
             .with_position_and_account(config, PositionInfo::clone)
             .await;
+        let martingale_state = self.martingale_runtime_summary().await;
+        let trend_state = self.trend_runtime_summary().await;
         BotSnapshot {
             generated_at,
             status,
             mode: config.exchange.trading_mode(),
+            strategy_id: config.resolved_strategy_id(),
+            strategy_type: config.strategy_type(),
+            strategy_name: config.strategy_name.clone(),
+            position_side: Some(config.leg_scope().as_str().to_string()),
             symbol: config.exchange.symbol.clone(),
             account_scope: config.exchange.account_scope(),
             sync_interval_secs: config.exchange.sync_interval_secs,
@@ -264,6 +301,10 @@ impl AppState {
             account,
             account_cny_rate: None,
             grid_config: config.summary(),
+            martingale_config: config.martingale_config().cloned(),
+            martingale_state,
+            trend_config: config.trend_config().cloned(),
+            trend_state,
             active_orders: Vec::new(),
             recent_trades: Vec::new(),
             hourly_trade_stats: None,
@@ -307,7 +348,13 @@ impl AppState {
                 .await
                 .iter()
                 .rev()
-                .filter(|t| t.symbol == base.symbol && t.mode == base.mode)
+                .filter(|t| {
+                    t.symbol == base.symbol
+                        && t.mode == base.mode
+                        && t.strategy_id
+                            .as_deref()
+                            .is_none_or(|id| id == base.strategy_id)
+                })
                 .take(50)
                 .cloned()
                 .collect();

@@ -127,6 +127,22 @@ impl GridTradingEngine {
         pause_epoch: u64,
         started: Option<Instant>,
     ) -> std::result::Result<bool, &'static str> {
+        if *self.state.status.read().await == BotStatus::Running {
+            match self
+                .core
+                .verify_hedge_mode(&self.client, false, false)
+                .await
+            {
+                HedgeModeCheckResult::Verified => {}
+                HedgeModeCheckResult::NotHedgeMode => {
+                    return Err("hedge_mode_required");
+                }
+                HedgeModeCheckResult::Unavailable(_) => {
+                    self.mark_orders_reconciliation_blocked().await;
+                    return Err("hedge_mode_unavailable");
+                }
+            }
+        }
         let sync_fut = self.sync_live_orders_with_priority(ReconciliationPriority::Periodic);
         let orders_ready = Box::pin(sync_fut).await;
         if let Some(started) = started {
@@ -288,34 +304,38 @@ impl GridTradingEngine {
     }
 
     async fn sync_position(&self, shared_position: bool) -> AccountSyncResult {
-        let symbol = self.state.config.read().await.exchange.symbol.clone();
-        let started = Instant::now();
-        let position_result = if shared_position {
-            self.position_cache.get(&self.client, &symbol).await
-        } else {
-            self.position_cache
-                .refresh_critical(&self.client, &symbol)
-                .await
+        let (symbol, leg_scope) = {
+            let config = self.state.config.read().await;
+            (config.exchange.symbol.clone(), config.leg_scope())
         };
+        let started = Instant::now();
+        let position_result = self
+            .core
+            .sync_leg_position(&self.client, &symbol, leg_scope, shared_position)
+            .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match position_result {
-            Ok((Some(pos), received_at)) => {
-                let synced_at = chrono::Duration::from_std(received_at.elapsed())
-                    .ok()
-                    .map(|age| Utc::now() - age);
-                *self.state.position.write().await = pos.into_position_info(synced_at);
+            Ok((pos, received_at)) => {
+                *self.state.position.write().await = pos;
                 return AccountSyncResult::Ready(received_at);
             }
-            Err(error) if error.is::<SharedRequestPending>() => {
+            Err(LegSyncFailure::Pending) => {
                 debug!(%symbol, elapsed_ms, "Binance position sync is waiting for a shared request");
                 return AccountSyncResult::Pending;
             }
-            Err(error) => {
+            Err(LegSyncFailure::HedgeModeRequired(detail)) => {
+                warn!(%symbol, elapsed_ms, error = %detail, "Binance hedge mode is required");
+                crate::metrics::POSITION_SYNC_FAILURES.inc();
+            }
+            Err(LegSyncFailure::DualLegAnomaly) => {
+                crate::metrics::POSITION_SYNC_FAILURES.inc();
+            }
+            Err(LegSyncFailure::Failed(error)) => {
                 warn!(%symbol, elapsed_ms, error = %error, "Could not sync Binance position");
                 crate::metrics::POSITION_SYNC_FAILURES.inc();
             }
-            Ok((None, _)) => {
-                warn!(%symbol, elapsed_ms, "Binance position response contains no record for symbol");
+            Err(LegSyncFailure::Missing) => {
+                warn!(%symbol, elapsed_ms, "Binance hedge position response contains no matching leg for symbol");
             }
         }
         self.state.position.write().await.update_time = None;

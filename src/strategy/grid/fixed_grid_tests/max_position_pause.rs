@@ -428,11 +428,16 @@ async fn max_position_pause_on_live_sync_stays_paused_when_cancellation_fails() 
         orig_qty: dec!(2),
         executed_qty: dec!(1),
         side: "BUY".into(),
+        position_side: Some("LONG".into()),
         order_type: "LIMIT".into(),
         time_in_force: "GTX".into(),
         update_time: None,
     };
     let app = Router::new()
+        .route(
+            "/fapi/v1/positionSide/dual",
+            get(|| async { Json(serde_json::json!({"dualSidePosition": true})) }),
+        )
         .route(
             "/fapi/v1/premiumIndex",
             get(|| async { Json(serde_json::json!({"symbol": "SOLUSDC", "markPrice": "100"})) }),
@@ -448,7 +453,7 @@ async fn max_position_pause_on_live_sync_stays_paused_when_cancellation_fails() 
             "/fapi/v2/positionRisk",
             get(|| async {
                 Json(serde_json::json!([{
-                    "symbol": "SOLUSDC", "positionAmt": "10", "entryPrice": "99",
+                    "symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": "10", "entryPrice": "99",
                     "markPrice": "100", "unRealizedProfit": "10",
                     "liquidationPrice": "0", "leverage": "20"
                 }]))

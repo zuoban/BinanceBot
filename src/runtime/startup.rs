@@ -5,7 +5,7 @@ use crate::exchange::account_cache::AccountCache;
 use crate::exchange::market_cache::MarketCache;
 use crate::exchange::position_cache::PositionCache;
 use crate::exchange::rate_limit::RateLimiter;
-use crate::exchange::{MarketStreamHub, UserDataHub};
+use crate::exchange::{KlineStreamHub, MarketStreamHub, UserDataHub};
 use crate::fx::CnyRateCache;
 use crate::runtime::RuntimeHandle;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ impl TradingRuntime {
         let account_cache = Arc::new(AccountCache::default());
         let position_cache = Arc::new(PositionCache::default());
         let market_hub = Arc::new(MarketStreamHub::new());
+        let kline_hub = Arc::new(KlineStreamHub::new());
         let user_data_hub = Arc::new(UserDataHub::new(
             account_cache.clone(),
             position_cache.clone(),
@@ -55,6 +56,7 @@ impl TradingRuntime {
             position_cache,
             market_cache: Arc::new(MarketCache::default()),
             market_hub,
+            kline_hub,
             user_data_hub,
             rate_limiter,
             auth,
@@ -215,7 +217,7 @@ impl TradingRuntime {
         let mut startup_error = runtime
             .prepare_startup_pairs(
                 strategies,
-                !config.pairs.is_empty(),
+                !config.strategies.is_empty() || !config.pairs.is_empty(),
                 &mut shutdown,
                 #[cfg(test)]
                 hook,

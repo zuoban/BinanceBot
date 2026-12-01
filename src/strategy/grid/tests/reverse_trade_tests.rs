@@ -3,8 +3,9 @@ use super::*;
 #[derive(Clone)]
 struct MarketOrderLogEntry {
     side: String,
+    position_side: Option<String>,
     quantity: Decimal,
-    reduce_only: bool,
+    has_reduce_only: bool,
 }
 
 #[derive(Clone, Default)]
@@ -28,6 +29,10 @@ async fn reverse_exchange_server(
     mock: ReverseMockExchange,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
+        .route(
+            "/fapi/v1/positionSide/dual",
+            get(|| async { Json(serde_json::json!({"dualSidePosition": true})) }),
+        )
         .route(
             "/fapi/v1/time",
             get(|| async {
@@ -111,15 +116,33 @@ async fn reverse_exchange_server(
                         .lock()
                         .unwrap()
                         .unwrap_or(dec!(100));
-                    Json(serde_json::json!([{
-                        "symbol": symbol,
-                        "positionAmt": size.to_string(),
-                        "entryPrice": entry.to_string(),
-                        "markPrice": mark.to_string(),
-                        "unRealizedProfit": "0",
-                        "liquidationPrice": "0",
-                        "leverage": "5"
-                    }]))
+                    let (long_amt, long_entry, short_amt, short_entry) = if size >= Decimal::ZERO {
+                        (size, entry, Decimal::ZERO, Decimal::ZERO)
+                    } else {
+                        (Decimal::ZERO, Decimal::ZERO, size, entry)
+                    };
+                    Json(serde_json::json!([
+                        {
+                            "symbol": symbol,
+                            "positionSide": "LONG",
+                            "positionAmt": long_amt.to_string(),
+                            "entryPrice": long_entry.to_string(),
+                            "markPrice": mark.to_string(),
+                            "unRealizedProfit": "0",
+                            "liquidationPrice": "0",
+                            "leverage": "5"
+                        },
+                        {
+                            "symbol": symbol,
+                            "positionSide": "SHORT",
+                            "positionAmt": short_amt.to_string(),
+                            "entryPrice": short_entry.to_string(),
+                            "markPrice": mark.to_string(),
+                            "unRealizedProfit": "0",
+                            "liquidationPrice": "0",
+                            "leverage": "5"
+                        }
+                    ]))
                 },
             ),
         )
@@ -261,9 +284,12 @@ async fn reverse_exchange_server(
                     let cid = query["newClientOrderId"].clone();
                     let side = query["side"].clone();
                     let qty: Decimal = query["quantity"].parse().unwrap();
-                    let reduce_only = query
-                        .get("reduceOnly")
-                        .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+                    let position_side = query.get("positionSide").cloned();
+                    let has_reduce_only = query.contains_key("reduceOnly");
+                    let is_closing = matches!(
+                        (side.as_str(), position_side.as_deref()),
+                        ("SELL", Some("LONG")) | ("BUY", Some("SHORT"))
+                    );
                     if order_type == "MARKET" {
                         if let Some(mut custom) = mock.custom_market_post.lock().unwrap().take() {
                             if custom.client_order_id.is_empty() {
@@ -274,13 +300,13 @@ async fn reverse_exchange_server(
                                 Json(serde_json::to_value(custom).unwrap()),
                             );
                         }
-                        if reduce_only && consume_failure(&mock.fail_reduce_market) {
+                        if is_closing && consume_failure(&mock.fail_reduce_market) {
                             return (
                                 axum::http::StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({"code": -2022, "msg": "ReduceOnly Order is rejected."})),
+                                Json(serde_json::json!({"code": -2022, "msg": "Closing Order is rejected."})),
                             );
                         }
-                        if !reduce_only && consume_failure(&mock.fail_non_reduce_market) {
+                        if !is_closing && consume_failure(&mock.fail_non_reduce_market) {
                             return (
                                 axum::http::StatusCode::BAD_REQUEST,
                                 Json(serde_json::json!({"code": -2019, "msg": "Margin is insufficient."})),
@@ -288,8 +314,9 @@ async fn reverse_exchange_server(
                         }
                         mock.market_orders.lock().unwrap().push(MarketOrderLogEntry {
                             side: side.clone(),
+                            position_side: position_side.clone(),
                             quantity: qty,
-                            reduce_only,
+                            has_reduce_only,
                         });
                         {
                             let mut pos = mock.position_amt.lock().unwrap();
@@ -319,6 +346,7 @@ async fn reverse_exchange_server(
                             orig_qty: qty,
                             executed_qty: qty,
                             side,
+                            position_side: position_side.clone().or_else(|| Some("LONG".into())),
                             order_type: "MARKET".into(),
                             time_in_force: "GTC".into(),
                             update_time: Some(Utc::now().timestamp_millis()),
@@ -353,6 +381,7 @@ async fn reverse_exchange_server(
                         orig_qty: qty,
                         executed_qty: Decimal::ZERO,
                         side,
+                        position_side: position_side.or_else(|| Some("LONG".into())),
                         order_type: "LIMIT".into(),
                         time_in_force: "GTX".into(),
                         update_time: None,
@@ -418,6 +447,8 @@ async fn reverse_exchange_server(
                     struct WireBatchOrder {
                         symbol: String,
                         side: String,
+                        #[serde(rename = "positionSide", default)]
+                        position_side: Option<String>,
                         price: Decimal,
                         quantity: Decimal,
                         #[serde(rename = "newClientOrderId")]
@@ -446,6 +477,7 @@ async fn reverse_exchange_server(
                             orig_qty: item.quantity,
                             executed_qty: Decimal::ZERO,
                             side: item.side,
+                            position_side: item.position_side.or_else(|| Some("LONG".into())),
                             order_type: "LIMIT".into(),
                             time_in_force: item.time_in_force,
                             update_time: None,
@@ -699,17 +731,21 @@ async fn live_reverse_chunks_reduce_only_close_flips_direction_opens_and_reconci
     let market_log = mock.market_orders.lock().unwrap().clone();
     assert_eq!(market_log.len(), 4);
     assert_eq!(market_log[0].side, "SELL");
+    assert_eq!(market_log[0].position_side.as_deref(), Some("LONG"));
     assert_eq!(market_log[0].quantity, dec!(2.0));
-    assert!(market_log[0].reduce_only);
+    assert!(!market_log[0].has_reduce_only);
     assert_eq!(market_log[1].side, "SELL");
+    assert_eq!(market_log[1].position_side.as_deref(), Some("LONG"));
     assert_eq!(market_log[1].quantity, dec!(1.0));
-    assert!(market_log[1].reduce_only);
+    assert!(!market_log[1].has_reduce_only);
     assert_eq!(market_log[2].side, "SELL");
+    assert_eq!(market_log[2].position_side.as_deref(), Some("SHORT"));
     assert_eq!(market_log[2].quantity, dec!(2.0));
-    assert!(!market_log[2].reduce_only);
+    assert!(!market_log[2].has_reduce_only);
     assert_eq!(market_log[3].side, "SELL");
+    assert_eq!(market_log[3].position_side.as_deref(), Some("SHORT"));
     assert_eq!(market_log[3].quantity, dec!(1.0));
-    assert!(!market_log[3].reduce_only);
+    assert!(!market_log[3].has_reduce_only);
 
     if let Some(task) = engine.pnl_reconcile_task.take() {
         let _ = task.await;
@@ -996,6 +1032,7 @@ async fn partially_filled_terminal_market_order_without_avg_price_blocks_reconci
         orig_qty: dec!(1.0),
         executed_qty: Decimal::ZERO,
         side: "SELL".into(),
+        position_side: Some("LONG".into()),
         order_type: "MARKET".into(),
         time_in_force: "GTC".into(),
         update_time: Some(Utc::now().timestamp_millis()),
@@ -1036,6 +1073,7 @@ async fn partially_filled_terminal_market_order_without_avg_price_blocks_reconci
             orig_qty: dec!(1.0),
             executed_qty: dec!(0.5),
             side: "SELL".into(),
+            position_side: Some("LONG".into()),
             order_type: "MARKET".into(),
             time_in_force: "GTC".into(),
             update_time: Some(Utc::now().timestamp_millis()),
@@ -1093,6 +1131,7 @@ async fn conflicting_market_order_receipt_and_poll_preserve_durable_order_id() {
             orig_qty: dec!(1.0),
             executed_qty: dec!(1.0),
             side: "BUY".into(),
+            position_side: Some("LONG".into()),
             order_type: "MARKET".into(),
             time_in_force: "GTC".into(),
             update_time: Some(Utc::now().timestamp_millis()),
@@ -1153,6 +1192,7 @@ async fn conflicting_market_order_receipt_and_poll_preserve_durable_order_id() {
         orig_qty: dec!(1.0),
         executed_qty: Decimal::ZERO,
         side: "SELL".into(),
+        position_side: Some("LONG".into()),
         order_type: "MARKET".into(),
         time_in_force: "GTC".into(),
         update_time: Some(Utc::now().timestamp_millis()),
@@ -1167,6 +1207,7 @@ async fn conflicting_market_order_receipt_and_poll_preserve_durable_order_id() {
         orig_qty: dec!(1.0),
         executed_qty: dec!(1.0),
         side: "SELL".into(),
+        position_side: Some("LONG".into()),
         order_type: "MARKET".into(),
         time_in_force: "GTC".into(),
         update_time: Some(Utc::now().timestamp_millis()),

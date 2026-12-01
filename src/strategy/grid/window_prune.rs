@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(PartialEq)]
 pub(super) struct PaperWindowInputs {
+    pub(super) strategy_id: String,
     pub(super) symbol: String,
     grid: crate::config::GridConfig,
     rules: SymbolRules,
@@ -56,14 +57,17 @@ impl GridTradingEngine {
                     .unwrap_or((price, price))
             }
         };
+        let strategy_id = config.resolved_strategy_id();
+        let trade_revision = self.state.db.symbol_trade_revision(&strategy_id);
         Some(PaperWindowInputs {
+            strategy_id,
             symbol: config.exchange.symbol.clone(),
             grid: config.grid,
             rules,
             reference_band: price_band(reference_price),
             maker_band: price_band(last_price),
             position,
-            trade_revision: self.state.db.symbol_trade_revision(&config.exchange.symbol),
+            trade_revision,
             pause_epoch: self.state.pause_epoch(),
         })
     }
@@ -96,7 +100,7 @@ impl GridTradingEngine {
     ) {
         if let Some(inputs) = paper_inputs.filter(|inputs| {
             !placement_failed
-                && inputs.trade_revision == self.state.db.symbol_trade_revision(&inputs.symbol)
+                && inputs.trade_revision == self.state.db.symbol_trade_revision(&inputs.strategy_id)
         }) {
             self.paper_window_cache = Some(PaperWindowCache {
                 inputs,

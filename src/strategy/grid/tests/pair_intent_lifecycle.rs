@@ -146,6 +146,7 @@ async fn accepted_legacy_pair_is_adopted_after_restart_without_resubmission() {
             orig_qty: intent.quantity,
             executed_qty: Decimal::ZERO,
             side: "SELL".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -189,6 +190,7 @@ async fn provisional_pair_uses_intent_metadata_for_normal_and_terminal_recovery(
                     Decimal::ZERO
                 },
                 side: intent.side.as_str().into(),
+                position_side: Some("LONG".into()),
                 order_type: "LIMIT".into(),
                 time_in_force: "GTX".into(),
                 update_time: None,
@@ -254,6 +256,7 @@ async fn bulk_cancel_unknown_pair_preserves_intent_metadata_before_recording_fil
             orig_qty: intent.quantity,
             executed_qty: Decimal::ZERO,
             side: intent.side.as_str().into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -303,6 +306,7 @@ async fn provisional_pair_uses_intent_metadata_before_cancel_retry() {
             orig_qty: intent.quantity,
             executed_qty: Decimal::ZERO,
             side: intent.side.as_str().into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -350,6 +354,7 @@ async fn partially_filled_pair_lookup_refreshes_risk_and_preserves_intent_on_fai
             orig_qty: intent.quantity,
             executed_qty: dec!(0.4),
             side: intent.side.as_str().into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -359,7 +364,7 @@ async fn partially_filled_pair_lookup_refreshes_risk_and_preserves_intent_on_fai
     let mut engine = pair_recovery_engine(&config, db.clone(), url).await;
     engine
         .position_cache
-        .get(&engine.client, "SOLUSDC")
+        .get(&engine.client, "SOLUSDC", "LONG")
         .await
         .unwrap();
     engine.account_cache.get(&engine.client).await.unwrap();
@@ -440,7 +445,7 @@ async fn conflicting_intent_and_remainder_identities_survive_failed_managed_read
                         if stage.load(Ordering::SeqCst) > 0 { return Json(serde_json::json!([])); }
                         Json(serde_json::json!([{"orderId":456,"clientOrderId":client_id,"symbol":"SOLUSDC",
                             "status":"FILLED","price":"101","origQty":"1","executedQty":"0",
-                            "side":"SELL","type":"LIMIT","timeInForce":"GTX"}]))
+                            "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
                     }}
                 }))
                 .route("/fapi/v1/order", get({
@@ -456,7 +461,7 @@ async fn conflicting_intent_and_remainder_identities_survive_failed_managed_read
                             let status = if id == 456 && stage.load(Ordering::SeqCst) == 1 { "FILLED" } else { "CANCELED" };
                             (axum::http::StatusCode::OK, Json(serde_json::json!({"orderId":id,"clientOrderId":client_id,"symbol":"SOLUSDC",
                                 "status":status,"price":"101","origQty":"1","executedQty":"0",
-                                "side":"SELL","type":"LIMIT","timeInForce":"GTX"})))
+                                "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})))
                         }
                     }
                 }));
@@ -542,6 +547,7 @@ async fn filled_pair_with_zero_quantity_preserves_intent_until_cancel_confirmed(
             orig_qty: intent.quantity,
             executed_qty: Decimal::ZERO,
             side: intent.side.as_str().into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,

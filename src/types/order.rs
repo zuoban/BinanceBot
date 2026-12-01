@@ -78,6 +78,15 @@ impl GridDirection {
 
     #[must_use]
     #[inline]
+    pub const fn leg_str(self) -> &'static str {
+        match self {
+            Self::Long => "LONG",
+            Self::Short => "SHORT",
+        }
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn opening_side(self) -> OrderSide {
         match self {
             Self::Long => OrderSide::Buy,
@@ -285,6 +294,30 @@ impl GridOrder {
             && self.symbol == resp.symbol
             && resp.side == self.side.as_str()
             && self.order_id.is_none_or(|id| resp.order_id == id)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn matches_exchange_identity_for_leg(
+        &self,
+        resp: &crate::exchange::BinanceOrderResponse,
+        expected_leg: &str,
+    ) -> bool {
+        self.matches_exchange_identity(resp)
+            && resp
+                .position_side
+                .as_deref()
+                .is_some_and(|ps| ps.eq_ignore_ascii_case(expected_leg))
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn matches_exchange_identity_for_scope(
+        &self,
+        resp: &crate::exchange::BinanceOrderResponse,
+        scope: crate::config::PositionLegScope,
+    ) -> bool {
+        self.matches_exchange_identity(resp) && resp.matches_leg(scope)
     }
 
     #[must_use]

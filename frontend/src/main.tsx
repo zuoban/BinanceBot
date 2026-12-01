@@ -27,6 +27,9 @@ const client = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchO
 const router = createBrowserRouter([{ element: <RouteBoundary component={<Shell />} label="控制台" fallback={<LoadingScreen label="正在加载控制台" />} />, children: [
   { path: '/', element: <RouteBoundary component={<Overview />} label="策略总览" fallback={<OverviewPageLoading />} /> },
   { path: '/backtest', element: <RouteBoundary component={<Backtest />} label="策略回测" /> },
+  { path: '/strategies/new', element: <RouteBoundary component={<PairConfig />} label="新增策略" /> },
+  { path: '/strategies/:id', element: <RouteBoundary component={<PairDetail />} label="策略详情" fallback={<DetailPageLoading />} /> },
+  { path: '/strategies/:id/config', element: <RouteBoundary component={<PairConfig />} label="策略参数" /> },
   { path: '/pairs/new', element: <RouteBoundary component={<PairConfig />} label="新增交易对" /> },
   { path: '/pairs/:symbol', element: <RouteBoundary component={<PairDetail />} label="策略详情" fallback={<DetailPageLoading />} /> },
   { path: '/pairs/:symbol/config', element: <RouteBoundary component={<PairConfig />} label="策略参数" /> },

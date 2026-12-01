@@ -32,12 +32,18 @@ async fn collect_pairs(states: &[Arc<AppState>]) -> Json<ApiResponse<Vec<Trading
     let pairs = futures_util::future::join_all(states.iter().map(|state| async move {
         let config = state.config.read().await;
         TradingPairView {
+            strategy_id: config.resolved_strategy_id(),
+            strategy_type: config.strategy_type(),
+            strategy_name: config.strategy_name.clone(),
+            position_side: Some(config.leg_scope().as_str().to_string()),
             symbol: config.exchange.symbol.clone(),
             scoped: state.pair_scope().is_some(),
             status: *state.status.read().await,
             mode: config.exchange.trading_mode(),
             account_scope: config.exchange.account_scope(),
             grid_config: config.summary(),
+            martingale_config: config.martingale_config().cloned(),
+            trend_config: config.trend_config().cloned(),
         }
     }))
     .await;
@@ -143,6 +149,7 @@ pub(super) async fn get_trades_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<ApiResponse<Vec<TradeRecord>>> {
     let config = state.config.read().await;
+    let strategy_id = config.resolved_strategy_id();
     let symbol = config.exchange.symbol.clone();
     let mode = config.exchange.trading_mode();
     drop(config);
@@ -152,24 +159,29 @@ pub(super) async fn get_trades_handler(
         && state
             .recent_trades_revision
             .load(std::sync::atomic::Ordering::Acquire)
-            == state.db.symbol_trade_revision(&symbol)
+            == state.db.symbol_trade_revision(&strategy_id)
     {
         let recent = state.recent_trades.read().await;
+        let matches_scope = |t: &TradeRecord| {
+            t.symbol == symbol
+                && t.mode == mode
+                && t.strategy_id.as_deref().is_none_or(|id| id == strategy_id)
+        };
         let matched: Vec<TradeRecord> = recent
             .iter()
             .rev()
-            .filter(|t| t.symbol == symbol && t.mode == mode)
+            .filter(|t| matches_scope(t))
             .take(100)
             .cloned()
             .collect();
-        if matched.len() == 100 || recent.iter().all(|t| t.symbol == symbol && t.mode == mode) {
+        if matched.len() == 100 || recent.iter().all(matches_scope) {
             return json_ok(matched);
         }
     }
-    let query_symbol = symbol.clone();
+    let query_strategy_id = strategy_id.clone();
     let trades = match state
         .db
-        .run_blocking(move |db| db.get_recent_trades_for(&query_symbol, mode, 100))
+        .run_blocking(move |db| db.get_recent_trades_for_strategy(&query_strategy_id, mode, 100))
         .await
     {
         Ok(t) => t,
@@ -180,7 +192,11 @@ pub(super) async fn get_trades_handler(
                 .read()
                 .await
                 .iter()
-                .filter(|t| t.symbol == symbol && t.mode == mode)
+                .filter(|t| {
+                    t.symbol == symbol
+                        && t.mode == mode
+                        && t.strategy_id.as_deref().is_none_or(|id| id == strategy_id)
+                })
                 .rev()
                 .take(100)
                 .cloned()

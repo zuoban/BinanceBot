@@ -1,4 +1,4 @@
-use crate::config::TelegramConfig;
+use crate::config::{PositionLegScope, StrategyType, TelegramConfig};
 use crate::types::{
     format_decimal_dp, BotStatus, GridDirection, HourlyTradeStats, OrderSide, PositionInfo,
     TickerInfo, TradeRecord, TradingMode,
@@ -70,12 +70,48 @@ impl TelegramNotifier {
             .await
     }
 
+    pub(crate) async fn send_hedge_mode_alert(
+        &self,
+        config: &TelegramConfig,
+        alert: &HedgeModeAlert,
+    ) -> Result<()> {
+        self.send_message(config, format_hedge_mode_message(alert))
+            .await
+    }
+
+    pub(crate) async fn send_dual_leg_anomaly_alert(
+        &self,
+        config: &TelegramConfig,
+        alert: &DualLegAnomalyAlert,
+    ) -> Result<()> {
+        self.send_message(config, format_dual_leg_anomaly_message(alert))
+            .await
+    }
+
     pub(crate) async fn send_reverse_notification(
         &self,
         config: &TelegramConfig,
         notification: &ReverseNotification,
     ) -> Result<()> {
         self.send_message(config, format_reverse_message(notification))
+            .await
+    }
+
+    pub(crate) async fn send_martingale_round_notification(
+        &self,
+        config: &TelegramConfig,
+        notification: &MartingaleRoundNotification,
+    ) -> Result<()> {
+        self.send_message(config, format_martingale_round_message(notification))
+            .await
+    }
+
+    pub(crate) async fn send_trend_notification(
+        &self,
+        config: &TelegramConfig,
+        notification: &TrendTradeNotification,
+    ) -> Result<()> {
+        self.send_message(config, format_trend_message(notification))
             .await
     }
 
@@ -151,12 +187,158 @@ impl TelegramNotifier {
 
 #[derive(Debug, Default)]
 pub(crate) struct TradeNotificationContext {
+    pub(crate) strategy_type: StrategyType,
     pub(crate) direction: GridDirection,
+    pub(crate) order_role: Option<String>,
     pub(crate) today_count: Option<u64>,
     pub(crate) hour_count: Option<u64>,
     pub(crate) position_amount: Option<Decimal>,
     reference_time: Option<DateTime<Utc>>,
     max_age_secs: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MartingaleRoundOutcome {
+    TakeProfit,
+    TrailingTakeProfit,
+    StopLoss,
+    ManualClose,
+}
+
+impl MartingaleRoundOutcome {
+    #[must_use]
+    pub(crate) const fn label_zh(self) -> &'static str {
+        match self {
+            Self::TakeProfit => "固定止盈结清",
+            Self::TrailingTakeProfit => "追踪止盈结清",
+            Self::StopLoss => "硬止损触发平仓",
+            Self::ManualClose => "手动市价结清",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_stop_loss(self) -> bool {
+        matches!(self, Self::StopLoss)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MartingaleRoundNotification {
+    pub(crate) strategy_id: String,
+    pub(crate) symbol: String,
+    pub(crate) strategy_name: Option<String>,
+    pub(crate) mode: TradingMode,
+    pub(crate) direction: GridDirection,
+    pub(crate) round_id: u64,
+    pub(crate) outcome: MartingaleRoundOutcome,
+    pub(crate) filled_safety_orders: usize,
+    pub(crate) max_safety_orders: usize,
+    pub(crate) net_pnl: Decimal,
+    pub(crate) duration_secs: u64,
+    pub(crate) auto_restart: bool,
+    pub(crate) timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrendEventKind {
+    Entry,
+    SignalExit,
+    TrailingExit,
+    StopLoss,
+    ReverseFlip,
+    ManualClose,
+}
+
+impl TrendEventKind {
+    #[must_use]
+    pub(crate) const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Entry => "信号开仓",
+            Self::SignalExit => "信号平仓",
+            Self::TrailingExit => "移动止盈平仓",
+            Self::StopLoss => "ATR 硬止损触发",
+            Self::ReverseFlip => "双向反手换向",
+            Self::ManualClose => "手动市价平仓",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_stop_loss(self) -> bool {
+        matches!(self, Self::StopLoss)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TrendTradeNotification {
+    pub(crate) strategy_id: String,
+    pub(crate) symbol: String,
+    pub(crate) strategy_name: Option<String>,
+    pub(crate) mode: TradingMode,
+    pub(crate) template_label: &'static str,
+    pub(crate) signal_direction: GridDirection,
+    pub(crate) kind: TrendEventKind,
+    pub(crate) execution_price: Decimal,
+    pub(crate) quantity: Decimal,
+    pub(crate) stop_loss_price: Option<Decimal>,
+    pub(crate) net_pnl: Option<Decimal>,
+    pub(crate) reason: String,
+    pub(crate) timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HedgeModeAlert {
+    pub(crate) strategy_id: String,
+    pub(crate) symbol: String,
+    pub(crate) strategy_type: StrategyType,
+    pub(crate) position_side: PositionLegScope,
+    pub(crate) detail: String,
+    pub(crate) timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DualLegAnomalyAlert {
+    pub(crate) strategy_id: String,
+    pub(crate) symbol: String,
+    pub(crate) strategy_type: StrategyType,
+    pub(crate) long_size: Decimal,
+    pub(crate) short_size: Decimal,
+    pub(crate) timestamp: DateTime<Utc>,
+}
+
+pub(crate) fn format_hedge_mode_plain_parts(alert: &HedgeModeAlert) -> (String, String) {
+    let time = format_beijing_time(alert.timestamp);
+    let title = format!("⚠️ 未开启双向持仓模式｜{}", alert.symbol);
+    let body = format!(
+        "策略：[{} · {}] ({})\n详情：{}\n处理建议：请在币安合约设置中切换为「双向持仓模式（Hedge Mode）」，确认仓位与挂单后再手动恢复策略。\n时间：{time}（北京时间）",
+        alert.strategy_type.label_zh(),
+        alert.position_side.label_zh(),
+        alert.strategy_id,
+        alert.detail
+    );
+    (title, body)
+}
+
+fn format_hedge_mode_message(alert: &HedgeModeAlert) -> String {
+    let (title, body) = format_hedge_mode_plain_parts(alert);
+    format!("<b>{}</b>\n{}", escape_html(&title), escape_html(&body))
+}
+
+pub(crate) fn format_dual_leg_anomaly_plain_parts(alert: &DualLegAnomalyAlert) -> (String, String) {
+    let time = format_beijing_time(alert.timestamp);
+    let title = format!("⚠️ 双向异常持仓｜{}", alert.symbol);
+    let body = format!(
+        "策略：[{}] ({})\n多头腿持仓：{}｜空头腿持仓：{}\n已安全暂停策略，请人工核实交易所实际仓位后再恢复。\n时间：{time}（北京时间）",
+        alert.strategy_type.label_zh(),
+        alert.strategy_id,
+        alert.long_size.normalize(),
+        alert.short_size.normalize()
+    );
+    (title, body)
+}
+
+fn format_dual_leg_anomaly_message(alert: &DualLegAnomalyAlert) -> String {
+    let (title, body) = format_dual_leg_anomaly_plain_parts(alert);
+    format!("<b>{}</b>\n{}", escape_html(&title), escape_html(&body))
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +427,124 @@ pub(crate) fn format_reverse_message(notification: &ReverseNotification) -> Stri
     format!("<b>{}</b>\n{}", escape_html(&title), escape_html(&body))
 }
 
+fn format_duration_zh(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_secs = secs % 60;
+    if hours > 0 {
+        format!("{hours}小时{mins}分{rem_secs}秒")
+    } else if mins > 0 {
+        format!("{mins}分{rem_secs}秒")
+    } else {
+        format!("{rem_secs}秒")
+    }
+}
+
+pub(crate) fn format_martingale_round_plain_parts(
+    notification: &MartingaleRoundNotification,
+) -> (String, String) {
+    let icon = if notification.outcome.is_stop_loss() {
+        "🛑"
+    } else if notification.net_pnl >= Decimal::ZERO {
+        "🎯"
+    } else {
+        "📌"
+    };
+    let quote = crate::types::quote_asset(&notification.symbol).unwrap_or("USDC");
+    let title = format!(
+        "{icon} [马丁 · {}] 轮次 #{} {}｜{}｜{}",
+        notification.direction.label_zh(),
+        notification.round_id,
+        notification.outcome.label_zh(),
+        notification.symbol,
+        mode_label(notification.mode)
+    );
+    let label = notification
+        .strategy_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} ({})", notification.strategy_id))
+        .unwrap_or_else(|| notification.strategy_id.clone());
+    let next_round_note = if notification.outcome.is_stop_loss() {
+        if notification.auto_restart {
+            "触发止损后继续自动开启下一轮"
+        } else {
+            "已按配置触发止损并自动暂停"
+        }
+    } else if notification.auto_restart {
+        "自动准备下一轮"
+    } else {
+        "本轮结束后暂停等待指令"
+    };
+    let time = format_beijing_time(notification.timestamp);
+    let body = format!(
+        "策略：{label}\n成交安全单：{} / {}\n本轮净盈亏：{} {quote}\n本轮耗时：{}\n后续状态：{next_round_note}\n时间：{time}（北京时间）",
+        notification.filled_safety_orders,
+        notification.max_safety_orders,
+        format_decimal_dp(notification.net_pnl, 4, true),
+        format_duration_zh(notification.duration_secs),
+    );
+    (title, body)
+}
+
+pub(crate) fn format_martingale_round_message(
+    notification: &MartingaleRoundNotification,
+) -> String {
+    let (title, body) = format_martingale_round_plain_parts(notification);
+    format!("<b>{}</b>\n{}", escape_html(&title), escape_html(&body))
+}
+
+pub(crate) fn format_trend_plain_parts(notification: &TrendTradeNotification) -> (String, String) {
+    let icon = if notification.kind.is_stop_loss() {
+        "🛑"
+    } else if notification.kind == TrendEventKind::ReverseFlip {
+        "🔄"
+    } else if notification.kind == TrendEventKind::Entry {
+        "📈"
+    } else if notification.net_pnl.is_some_and(|pnl| pnl >= Decimal::ZERO) {
+        "🎯"
+    } else {
+        "📌"
+    };
+    let quote = crate::types::quote_asset(&notification.symbol).unwrap_or("USDC");
+    let title = format!(
+        "{icon} [趋势 · {}] {}｜{}｜{}",
+        notification.signal_direction.label_zh(),
+        notification.kind.label_zh(),
+        notification.symbol,
+        mode_label(notification.mode)
+    );
+    let label = notification
+        .strategy_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} ({})", notification.strategy_id))
+        .unwrap_or_else(|| notification.strategy_id.clone());
+    let sl_text = notification
+        .stop_loss_price
+        .map_or_else(|| "--".to_string(), |p| p.normalize().to_string());
+    let pnl_line = notification
+        .net_pnl
+        .map(|pnl| format!("\n本笔净盈亏：{} {quote}", format_decimal_dp(pnl, 4, true)))
+        .unwrap_or_default();
+    let time = format_beijing_time(notification.timestamp);
+    let body = format!(
+        "策略：{label}\n趋势模板：{}\n成交价 / 数量：{} / {}\n止损保护价：{sl_text}\n触发说明：{}{pnl_line}\n时间：{time}（北京时间）",
+        notification.template_label,
+        notification.execution_price.normalize(),
+        notification.quantity.normalize(),
+        notification.reason,
+    );
+    (title, body)
+}
+
+pub(crate) fn format_trend_message(notification: &TrendTradeNotification) -> String {
+    let (title, body) = format_trend_plain_parts(notification);
+    format!("<b>{}</b>\n{}", escape_html(&title), escape_html(&body))
+}
+
 impl TradeNotificationContext {
     pub(crate) fn for_trade(
         trade: &TradeRecord,
@@ -269,7 +569,9 @@ impl TradeNotificationContext {
             crate::types::max_reconciliation_age_secs(sync_interval_secs)
         };
         Self {
+            strategy_type: StrategyType::Grid,
             direction: GridDirection::Long,
+            order_role: None,
             today_count,
             hour_count,
             position_amount: None,
@@ -280,6 +582,16 @@ impl TradeNotificationContext {
 
     pub(crate) fn with_direction(mut self, direction: GridDirection) -> Self {
         self.direction = direction;
+        self
+    }
+
+    pub(crate) fn with_strategy_context(
+        mut self,
+        strategy_type: StrategyType,
+        order_role: Option<String>,
+    ) -> Self {
+        self.strategy_type = strategy_type;
+        self.order_role = order_role;
         self
     }
 
@@ -398,8 +710,23 @@ pub(crate) fn format_trade_message(
         (true, false) => "\n已实现盈亏：待同步".to_string(),
         (false, _) => String::new(),
     };
+    let strategy_tag = if context.strategy_type == StrategyType::Grid {
+        String::new()
+    } else {
+        format!(
+            "[{} · {}] ",
+            context.strategy_type.label_zh(),
+            context.direction.label_zh()
+        )
+    };
+    let role_line = context
+        .order_role
+        .as_deref()
+        .filter(|_| context.strategy_type != StrategyType::Grid)
+        .map(|role| format!("\n订单角色：{}", escape_html(role)))
+        .unwrap_or_default();
     format!(
-        "<b>{icon} {direction}｜{symbol}｜{average_price}｜{amount} {quote}</b>\n成交笔数：{today}D｜{hour}H\n持仓金额：{position_amount}{pnl_line}",
+        "<b>{icon} {strategy_tag}{direction}｜{symbol}｜{average_price}｜{amount} {quote}</b>\n成交笔数：{today}D｜{hour}H\n持仓金额：{position_amount}{role_line}{pnl_line}",
         direction = trade.side.as_str(),
         symbol = escape_html(&trade.symbol),
         amount = format_decimal_dp(trade.amount_usdc, 2, false),

@@ -46,7 +46,7 @@ async fn paper_removal_rejects_open_positions_and_rebuilds_member() {
 
 fn position_risk(symbol: &str, amount: &str) -> Value {
     json!({
-        "symbol": symbol, "positionSide": "BOTH", "positionAmt": amount,
+        "symbol": symbol, "positionSide": "LONG", "positionAmt": amount,
         "entryPrice": "100", "markPrice": "99", "unRealizedProfit": "0",
         "liquidationPrice": "0", "leverage": "20"
     })
@@ -465,6 +465,9 @@ async fn paper_removal_rejects_durable_saved_position_when_memory_was_flat_and_r
         let (account, mut position) = seed_paper_account_and_position(&state).await;
         position.size = size;
         let fill = crate::types::TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("durable-paper-{size}"),
             client_order_id: format!("gb_b_durable_{size}"),
             symbol: "SOLUSDC".into(),

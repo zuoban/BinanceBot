@@ -5,8 +5,9 @@ use crate::ntfy::NtfyNotifier;
 use crate::strategy::SymbolRules;
 use crate::telegram::TelegramNotifier;
 use crate::types::{
-    AccountInfo, BotControlAction, BotStatus, GridOrder, GridStats, LogEntry, PositionInfo,
-    TickerInfo, TradeRecord,
+    AccountInfo, BotControlAction, BotStatus, GridOrder, GridStats, LogEntry,
+    MartingaleRuntimeSummary, PositionInfo, StrategyRuntimeSnapshot, TickerInfo, TradeRecord,
+    TrendRuntimeSummary,
 };
 use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
@@ -95,6 +96,9 @@ pub struct AppState {
     /// A global configuration transition holds the writer until commit or rollback completes.
     pub(crate) order_submission_lock: Arc<RwLock<()>>,
     pair_scope: Option<String>,
+    strategy_id: String,
+    strategy_type: crate::config::StrategyType,
+    pub(crate) strategy_runtime: RwLock<Option<StrategyRuntimeSnapshot>>,
     pub(crate) snapshot_scope_lock: RwLock<()>,
     snapshot_publish_lock: Mutex<Option<snapshot::LastSnapshotBroadcast>>,
     resync_frame: Mutex<Option<snapshot::ResyncFrame>>,
@@ -184,14 +188,17 @@ impl AppState {
         pair_scope: Option<&str>,
     ) -> BotStatus {
         let symbol = &config.exchange.symbol;
+        let strategy_id = config.resolved_strategy_id();
         let mode = config.exchange.trading_mode();
-        let saved_status = db.load_pair_status(symbol, mode).and_then(|status| {
-            if status.is_some() || pair_scope.is_some() {
-                Ok(status)
-            } else {
-                db.load_bot_status()
-            }
-        });
+        let saved_status = db
+            .load_strategy_status(&strategy_id, symbol, mode)
+            .and_then(|status| {
+                if status.is_some() || pair_scope.is_some() {
+                    Ok(status)
+                } else {
+                    db.load_bot_status()
+                }
+            });
         match saved_status {
             Ok(Some(status)) => status,
             Ok(None) if config.exchange.is_paper() => BotStatus::Running,
@@ -212,6 +219,7 @@ impl AppState {
         pair_scope: Option<&str>,
     ) -> (BotStatus, PositionInfo, AccountInfo, bool) {
         let symbol = &config.exchange.symbol;
+        let strategy_id = config.resolved_strategy_id();
         let mut initial_status = Self::load_initial_bot_status(config, db, pair_scope);
         if !config.exchange.is_paper() {
             // Warm the shared paper ledger while already on a blocking thread so a
@@ -226,19 +234,25 @@ impl AppState {
         }
         let initial_account = AccountInfo::initial_paper(symbol, Some(Utc::now()));
         let mut paper_restore_failed = false;
-        let (initial_position, initial_account) = match db.load_paper_state(symbol) {
-            Ok(Some(saved)) => saved,
-            Ok(None) => (PositionInfo::default(), initial_account),
-            Err(error) => {
-                error!("Could not restore paper account; starting paused: {error}");
-                initial_status = BotStatus::Paused;
-                paper_restore_failed = true;
-                (PositionInfo::default(), initial_account)
-            }
-        };
+        let (initial_position, initial_account) =
+            match db.load_paper_state_for_strategy(&strategy_id, symbol) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => (PositionInfo::default(), initial_account),
+                Err(error) => {
+                    error!("Could not restore paper account; starting paused: {error}");
+                    initial_status = BotStatus::Paused;
+                    paper_restore_failed = true;
+                    (PositionInfo::default(), initial_account)
+                }
+            };
         if !paper_restore_failed {
-            if let Err(err) = db.shared_paper_account(symbol, &initial_position, &initial_account) {
-                error!(%symbol, %err, "Could not restore shared paper account; starting paused");
+            if let Err(err) = db.shared_paper_account_for_strategy(
+                &strategy_id,
+                symbol,
+                &initial_position,
+                &initial_account,
+            ) {
+                error!(%symbol, %strategy_id, %err, "Could not restore shared paper account; starting paused");
                 initial_status = BotStatus::Paused;
                 paper_restore_failed = true;
             }
@@ -253,21 +267,22 @@ impl AppState {
 
     fn restore_initial_trades_and_stats(
         db: &Database,
-        symbol: &str,
+        strategy_id: &str,
         mode: crate::types::TradingMode,
     ) -> (VecDeque<TradeRecord>, GridStats, bool, bool, u64) {
         let mut stats_dirty = false;
         let mut recent_trades_dirty = false;
-        let trades_revision = db.symbol_trade_revision(symbol);
-        let saved_trades = match db.get_recent_trades_for(symbol, mode, RECENT_TRADE_LIMIT) {
-            Ok(trades) => trades,
-            Err(e) => {
-                warn!("Failed to load recent trades: {}", e);
-                recent_trades_dirty = true;
-                Vec::new()
-            }
-        };
-        let scoped_stats = match db.load_scoped_stats(symbol, mode) {
+        let trades_revision = db.symbol_trade_revision(strategy_id);
+        let saved_trades =
+            match db.get_recent_trades_for_strategy(strategy_id, mode, RECENT_TRADE_LIMIT) {
+                Ok(trades) => trades,
+                Err(e) => {
+                    warn!("Failed to load recent trades: {}", e);
+                    recent_trades_dirty = true;
+                    Vec::new()
+                }
+            };
+        let scoped_stats = match db.load_scoped_stats_for_strategy(strategy_id, mode) {
             Ok(stats) => stats,
             Err(e) => {
                 warn!("Failed to load scoped grid stats: {}", e);
@@ -275,7 +290,7 @@ impl AppState {
                 None
             }
         };
-        let pnl_rollup = match db.get_pnl_rollup(symbol, mode) {
+        let pnl_rollup = match db.get_pnl_rollup_for_strategy(strategy_id, mode) {
             Ok(totals) => Some(totals),
             Err(e) => {
                 warn!("Failed to load realized PnL totals: {}", e);
@@ -298,11 +313,12 @@ impl AppState {
         pair_scope: Option<&str>,
     ) -> RestoredPairState {
         let symbol = config.exchange.symbol.clone();
+        let strategy_id = config.resolved_strategy_id();
         let mode = config.exchange.trading_mode();
         let (status, position, account, paper_failed) =
             Self::restore_initial_status_and_paper(config, db, pair_scope);
         let (trades, stats, stats_dirty, trades_dirty, trades_revision) =
-            Self::restore_initial_trades_and_stats(db, &symbol, mode);
+            Self::restore_initial_trades_and_stats(db, &strategy_id, mode);
         RestoredPairState {
             ticker: TickerInfo {
                 symbol,
@@ -330,6 +346,8 @@ impl AppState {
         auth: Arc<AuthContext>,
     ) -> Arc<Self> {
         let r = Self::restore_pair_state(&config, &db, pair_scope.as_deref());
+        let strategy_id = config.resolved_strategy_id();
+        let strategy_type = config.strategy_type();
         Arc::new(Self {
             db,
             config: RwLock::new(config),
@@ -367,6 +385,9 @@ impl AppState {
             trade_commit_lock,
             order_submission_lock: Arc::new(RwLock::new(())),
             pair_scope,
+            strategy_id,
+            strategy_type,
+            strategy_runtime: RwLock::new(None),
             snapshot_scope_lock: RwLock::new(()),
             snapshot_publish_lock: Mutex::new(None),
             resync_frame: Mutex::new(None),
@@ -389,6 +410,37 @@ impl AppState {
 
     pub(crate) fn pair_scope(&self) -> Option<&str> {
         self.pair_scope.as_deref()
+    }
+
+    pub(crate) fn strategy_id(&self) -> &str {
+        &self.strategy_id
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn strategy_type(&self) -> crate::config::StrategyType {
+        self.strategy_type
+    }
+
+    pub(crate) async fn martingale_runtime_summary(&self) -> Option<MartingaleRuntimeSummary> {
+        self.strategy_runtime
+            .read()
+            .await
+            .as_ref()
+            .and_then(|rt| match rt {
+                StrategyRuntimeSnapshot::Martingale(summary) => Some(summary.clone()),
+                StrategyRuntimeSnapshot::Trend(_) => None,
+            })
+    }
+
+    pub(crate) async fn trend_runtime_summary(&self) -> Option<TrendRuntimeSummary> {
+        self.strategy_runtime
+            .read()
+            .await
+            .as_ref()
+            .and_then(|rt| match rt {
+                StrategyRuntimeSnapshot::Trend(summary) => Some(summary.clone()),
+                StrategyRuntimeSnapshot::Martingale(_) => None,
+            })
     }
 
     pub async fn add_log(&self, level: &str, message: impl Into<String>) {
@@ -418,12 +470,18 @@ impl AppState {
         &self.telegram_notifier
     }
 
+    #[cfg(test)]
+    pub(crate) fn override_telegram_notifier(&mut self, notifier: TelegramNotifier) {
+        self.telegram_notifier = notifier;
+    }
+
     pub(crate) fn ntfy_notifier(&self) -> &NtfyNotifier {
         &self.ntfy_notifier
     }
 
-    pub(crate) fn account_view(
+    pub(crate) fn account_view_for_strategy(
         &self,
+        strategy_id: &str,
         symbol: &str,
         mode: crate::types::TradingMode,
         position: &PositionInfo,
@@ -438,10 +496,13 @@ impl AppState {
         {
             return AccountInfo::default();
         }
-        match self.db.shared_paper_account(symbol, position, local) {
+        match self
+            .db
+            .shared_paper_account_for_strategy(strategy_id, symbol, position, local)
+        {
             Ok(account) => account,
             Err(error) => {
-                error!(%symbol, %error, "Could not restore shared paper account");
+                error!(%symbol, %strategy_id, %error, "Could not restore shared paper account");
                 self.paper_restore_failed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 AccountInfo::default()
@@ -449,12 +510,24 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn account_view(
+        &self,
+        symbol: &str,
+        mode: crate::types::TradingMode,
+        position: &PositionInfo,
+        local: &AccountInfo,
+    ) -> AccountInfo {
+        self.account_view_for_strategy(&self.strategy_id, symbol, mode, position, local)
+    }
+
     pub(crate) async fn current_account(&self) -> AccountInfo {
         let _commit = self.trade_commit_lock.lock().await;
         let config = self.config.read().await;
         let position = self.position.read().await;
         let local = self.account.read().await;
-        self.account_view(
+        self.account_view_for_strategy(
+            &config.resolved_strategy_id(),
             &config.exchange.symbol,
             config.exchange.trading_mode(),
             &position,

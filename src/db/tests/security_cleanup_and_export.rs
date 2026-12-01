@@ -133,8 +133,8 @@ fn symbol_cleanup_preserves_unattributed_legacy_stats_but_selected_export_omits_
     let db = Database::open(":memory:").unwrap();
     db.conn.lock().unwrap().execute_batch(
             "INSERT INTO grid_stats VALUES (1, 7, 3, '4', '500', '2026-10-10');
-             INSERT INTO scoped_grid_stats VALUES ('SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
-             INSERT INTO scoped_grid_stats VALUES ('BTCUSDC', 'LIVE', 2, 1, '4', '400', '2026-10-10');"
+             INSERT INTO scoped_grid_stats (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES ('grid_solusdc_long', 'SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
+             INSERT INTO scoped_grid_stats (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES ('grid_btcusdc_long', 'BTCUSDC', 'LIVE', 2, 1, '4', '400', '2026-10-10');"
         ).unwrap();
     assert_eq!(db.clear_trade_history_for_symbol("SOLUSDC").unwrap(), 0);
     assert!(db
@@ -187,6 +187,9 @@ fn cleanup_preserves_frontiers_and_deduplication_across_restarts() {
     let path = dir.join("bot.db");
     let db = Database::open(&path).unwrap();
     let mut trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "cleanup-buy".into(),
         client_order_id: "gb_b_cleanup".into(),
         symbol: "SOLUSDC".into(),
@@ -290,7 +293,7 @@ fn failed_cleanup_rolls_back_history_stats_and_recovery_metadata() {
             "INSERT INTO trades (trade_id, client_order_id, symbol, mode, side, price, quantity,
                  amount_usdc, realized_pnl, commission, is_maker, timestamp, note)
              VALUES ('t1', 'gb_b_1', 'SOLUSDC', 'LIVE', 'BUY', '100', '1', '100', '0', '0', 1, '2026-10-10T00:00:00Z', 'test');
-             INSERT INTO scoped_grid_stats VALUES ('SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
+             INSERT INTO scoped_grid_stats (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES ('grid_solusdc_long', 'SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
              CREATE TRIGGER reject_cleanup BEFORE DELETE ON trades
                  BEGIN SELECT RAISE(ABORT, 'cleanup test failure'); END;"
         ).unwrap();
@@ -325,7 +328,7 @@ fn selected_cleanup_rolls_back_trade_changes_when_snapshot_deletion_fails() {
             "INSERT INTO trades (trade_id, client_order_id, symbol, mode, side, price, quantity,
                  amount_usdc, realized_pnl, commission, is_maker, timestamp, note)
              VALUES ('t1', 'gb_b_1', 'SOLUSDC', 'LIVE', 'BUY', '100', '1', '100', '0', '0', 1, '2026-10-10T00:00:00Z', 'test');
-             INSERT INTO scoped_grid_stats VALUES ('SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
+             INSERT INTO scoped_grid_stats (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES ('grid_solusdc_long', 'SOLUSDC', 'LIVE', 1, 0, '0', '100', '2026-10-10');
              INSERT INTO account_hourly_snapshots (hour, payload) VALUES (1, '[]');
              CREATE TRIGGER reject_snapshot_cleanup BEFORE DELETE ON account_hourly_snapshots
                  BEGIN SELECT RAISE(ABORT, 'snapshot cleanup test failure'); END;"
@@ -370,7 +373,7 @@ fn history_identity_survives_reopen_and_is_removed_from_analysis_export() {
         assert_ne!(first, db.history_account_id(other).unwrap());
         let recovery_identity = [44_u8; 32];
         db.conn.lock().unwrap().execute(
-                "INSERT INTO terminal_order_disagreements VALUES (?1, 'SOLUSDC', 'test', '{}', '{}')",
+                "INSERT INTO terminal_order_disagreements (account_key, expected_symbol, client_order_id, first_json, conflicting_json) VALUES (?1, 'SOLUSDC', 'test', '{}', '{}')",
                 params![recovery_identity.as_slice()],
             ).unwrap();
         let exported = db.export_analysis_snapshot().unwrap();
@@ -428,10 +431,10 @@ fn analysis_export_captures_wal_and_preserves_records_without_credentials() {
                 ).unwrap();
         }
         conn.execute_batch(
-                r#"INSERT INTO managed_orders VALUES ('gb_s_exit', 'SOLUSDC', '{"paired_client_order_id":"gb_b_export_0"}', '2026-09-30');
-                INSERT INTO pair_intents VALUES ('gb_b_export_0', 'SOLUSDC', 'LIVE', '{"price":"118.4"}', '2026-09-30');
-                INSERT INTO remainder_plans VALUES ('gb_s_remainder', 'SOLUSDC', 'LIVE', 1, '{"sources":[]}', '2026-09-30');
-                INSERT INTO scoped_grid_stats VALUES ('SOLUSDC', 'LIVE', 65, 0, '0', '19454.435', '2026-09-30');"#,
+                r#"INSERT INTO managed_orders (client_order_id, symbol, order_json, updated_at) VALUES ('gb_s_exit', 'SOLUSDC', '{"paired_client_order_id":"gb_b_export_0"}', '2026-09-30');
+                INSERT INTO pair_intents (parent_client_order_id, symbol, mode, order_json, created_at) VALUES ('gb_b_export_0', 'SOLUSDC', 'LIVE', '{"price":"118.4"}', '2026-09-30');
+                INSERT INTO remainder_plans (target_client_order_id, symbol, mode, active, plan_json, updated_at) VALUES ('gb_s_remainder', 'SOLUSDC', 'LIVE', 1, '{"sources":[]}', '2026-09-30');
+                INSERT INTO scoped_grid_stats (strategy_id, symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES ('grid_solusdc_long', 'SOLUSDC', 'LIVE', 65, 0, '0', '19454.435', '2026-09-30');"#,
             ).unwrap();
     }
     assert!(
@@ -694,6 +697,9 @@ fn symbol_and_selected_exports_preserve_rollups_drop_triggers_and_saturate_snaps
         ("btc-1", "BTCUSDC", dec!(45.0)),
     ] {
         db.insert_trade(&TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: id.into(),
             client_order_id: format!("gb_s_{id}"),
             symbol: symbol.into(),

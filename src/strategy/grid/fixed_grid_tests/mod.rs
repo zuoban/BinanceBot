@@ -58,6 +58,9 @@ async fn orders(engine: &GridTradingEngine) -> Vec<GridOrder> {
 
 fn journal_trade(id: usize, side: OrderSide, price: Decimal, quantity: Decimal) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: format!("journal-{id}"),
         client_order_id: format!("gb_journal_{id}"),
         symbol: "SOLUSDC".into(),

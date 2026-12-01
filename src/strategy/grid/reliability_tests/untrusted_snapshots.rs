@@ -8,10 +8,10 @@ async fn persistent_duplicate_snapshot_resolves_through_unique_query_and_real_pr
             let lookups = Arc::new(AtomicU8::new(0));
             let first = json!({"orderId":123,"clientOrderId":"gb_query_duplicate","symbol":"SOLUSDC",
                 "status":"NEW","price":if canceled_other {"95"} else {"150"},"origQty":if canceled_other {"2"} else {"3"},
-                "executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                "executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let second = json!({"orderId":if canceled_other {456} else {123},"clientOrderId":"gb_query_duplicate","symbol":"SOLUSDC",
                 "status":"NEW","price":if canceled_other {"150"} else {"120"},"origQty":if canceled_other {"3"} else {"2"},
-                "executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                "executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let snapshot = if reversed {
                 vec![second, first]
             } else {
@@ -31,7 +31,7 @@ async fn persistent_duplicate_snapshot_resolves_through_unique_query_and_real_pr
                             let canceled = query.get("orderId").map(String::as_str) == Some("456");
                             Json(json!({"orderId":if canceled {456} else {123},"clientOrderId":"gb_query_duplicate",
                                 "symbol":"SOLUSDC","status":if canceled {"CANCELED"} else {"NEW"},
-                                "price":if canceled {"150"} else {"95"},"origQty":if canceled {"3"} else {"2"},"executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                                "price":if canceled {"150"} else {"95"},"origQty":if canceled {"3"} else {"2"},"executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                         }
                     }
                 }));
@@ -129,14 +129,14 @@ async fn suspicious_and_ordinary_conflicts_in_same_snapshot_are_all_recorded() {
         let db = database();
         let mut snapshot = vec![
             json!({"orderId":456,"clientOrderId":"gb_batch_known","symbol":"SOLUSDC",
-            "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}),
+            "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}),
             json!({"orderId":11,"clientOrderId":"gb_batch_suspicious","symbol":"SOLUSDC",
             "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-            "side":if invalid {"INVALID"} else {"BUY"},"type":"LIMIT","timeInForce":"GTX"}),
+            "side":if invalid {"INVALID"} else {"BUY"},"positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}),
         ];
         if !invalid {
             snapshot.push(json!({"orderId":12,"clientOrderId":"gb_batch_suspicious","symbol":"SOLUSDC",
-                "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}));
+                "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}));
         }
         let app = Router::new().route(
             "/fapi/v1/openOrders",
@@ -211,7 +211,7 @@ async fn untrusted_invalid_side_can_resolve_to_uniquely_confirmed_sell() {
                 if stage.load(Ordering::SeqCst) != 0 { return Json(json!([])); }
                 Json(json!([{"orderId":123,"clientOrderId":"gb_invalid_side","symbol":"SOLUSDC",
                     "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-                    "side":"INVALID","type":"LIMIT","timeInForce":"GTX"}]))
+                    "side":"INVALID","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
             }}
         }))
         .route("/fapi/v1/order", get({
@@ -222,7 +222,7 @@ async fn untrusted_invalid_side_can_resolve_to_uniquely_confirmed_sell() {
                     if query.contains_key("origClientOrderId") { client_lookups.fetch_add(1, Ordering::SeqCst); }
                     Json(json!({"orderId":123,"clientOrderId":"gb_invalid_side","symbol":"SOLUSDC",
                         "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-                        "side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                        "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                 }
             }
         }));
@@ -259,14 +259,14 @@ async fn provisional_reservation_grows_without_changing_managed_metadata() {
             Json(json!([
                 {"orderId":11,"clientOrderId":"gb_growing","symbol":"SOLUSDC","status":"NEW",
                     "price":if later {"120"} else {"100"},"origQty":if later {"4"} else {"1"},
-                    "executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
+                    "executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
                 {"orderId":12,"clientOrderId":"gb_growing","symbol":"SOLUSDC","status":"NEW",
                     "price":if later {"130"} else {"101"},"origQty":if later {"5"} else {"2"},
-                    "executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
+                    "executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
                 {"orderId":123,"clientOrderId":"gb_preserved","symbol":"SOLUSDC","status":"NEW",
-                    "price":"140","origQty":"6","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
+                    "price":"140","origQty":"6","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
                 {"orderId":456,"clientOrderId":"gb_preserved","symbol":"SOLUSDC","status":"NEW",
-                    "price":"150","origQty":"7","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}
+                    "price":"150","origQty":"7","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}
             ]))
         }}
     }));
@@ -330,14 +330,14 @@ async fn untrusted_snapshot_identities_survive_restart_and_missing_snapshot() {
             let lookups = Arc::new(AtomicU8::new(0));
             let good = json!({"orderId":123,"clientOrderId":"gb_untrusted_snapshot","symbol":"SOLUSDC",
                 "status":"NEW","price":"100","origQty":"2","executedQty":"0",
-                "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let bad = json!({"orderId":123,"clientOrderId":"gb_untrusted_snapshot",
                 "symbol":if case == "symbol" {"BTCUSDC"} else {"SOLUSDC"},
                 "status":if case == "status" {"PARTIALLY_FILLED"} else {"NEW"},
                 "price":if case == "price" {"110"} else {"100"},
                 "origQty":if case == "quantity" {"3"} else {"2"},
                 "executedQty":if case == "status" {"1"} else {"0"},
-                "side":if case == "side" {"INVALID"} else {"BUY"},"type":"LIMIT","timeInForce":"GTX"});
+                "side":if case == "side" {"INVALID"} else {"BUY"},"positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let snapshot = if case == "symbol" || case == "side" {
                 vec![bad]
             } else if reversed {
@@ -435,7 +435,7 @@ async fn unknown_duplicate_reservation_is_conservative_and_independent_of_input_
         let records: Vec<_> = [(123, "90", "1"), (123, "100", "2"), (123, "110", "3"), (456, "105", "4")]
             .into_iter().map(|(id, price, quantity)| json!({"orderId":id,"clientOrderId":"gb_reservation_order",
                 "symbol":"SOLUSDC","status":"NEW","price":price,"origQty":quantity,"executedQty":"0",
-                "side":"BUY","type":"LIMIT","timeInForce":"GTX"})).collect();
+                "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})).collect();
         let snapshot: Vec<_> = indices
             .into_iter()
             .map(|index| records[index].clone())
@@ -478,10 +478,10 @@ async fn conflicting_duplicate_snapshot_does_not_adopt_unknown_order() {
         let db = database();
         let first = json!({"orderId":123,"clientOrderId":"gb_duplicate_unknown","symbol":"SOLUSDC",
             "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-            "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+            "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
         let second = json!({"orderId":456,"clientOrderId":"gb_duplicate_unknown","symbol":"SOLUSDC",
             "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-            "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+            "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
         let snapshot = if reversed {
             vec![second, first]
         } else {

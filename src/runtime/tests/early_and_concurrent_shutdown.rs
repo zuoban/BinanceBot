@@ -511,7 +511,7 @@ async fn shutdown_during_membership_commit_finishes_command_and_preserves_restar
         assert!(handle
             .commands
             .try_send(RuntimeCommand::Remove {
-                symbol: "BTCUSDT".into(),
+                id_or_symbol: "BTCUSDT".into(),
                 reply: queued_reply,
             })
             .is_ok());

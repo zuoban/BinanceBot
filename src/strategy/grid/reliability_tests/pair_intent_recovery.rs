@@ -39,12 +39,12 @@ async fn pair_order_forward_fill_transition_settles_but_regressions_remain_block
                             "symbol":"SOLUSDC","status":status,"price":"101",
                             "avgPrice":if case == "avg_price_change" {if first {"100"} else {"200"}} else {"101"},
                             "origQty":"2","executedQty":executed,"updateTime":time,
-                            "side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                            "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                     }
                 }
             }))
             .route("/fapi/v2/positionRisk", get(|| async {
-                Json(json!([{"symbol":"SOLUSDC","positionAmt":"0","entryPrice":"0","markPrice":"100",
+                Json(json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"0","entryPrice":"0","markPrice":"100",
                     "unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}]))
             }))
             .route("/fapi/v2/account", get(|| async {
@@ -77,6 +77,9 @@ async fn pair_order_forward_fill_transition_settles_but_regressions_remain_block
             merge_sources: Vec::new(),
         };
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "grid:gb_pair_forward_parent".into(),
             client_order_id: "gb_pair_forward_parent".into(),
             symbol: "SOLUSDC".into(),
@@ -241,7 +244,7 @@ async fn pair_terminal_verification_remains_blocked_on_conflicting_results_or_la
                             "origQty":"2","executedQty":if initial_client && case == "first_filled" {"2"}
                                 else if (inconsistent_order && case == "executed_qty") || (initial_client && case == "first_qty") {"1"} else {"0"},
                             "updateTime":if (inconsistent_order && case == "update_time") || (initial_client && case == "first_update_time") {1000} else {2000},
-                            "side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                            "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                     }
                 }
             }));
@@ -266,6 +269,9 @@ async fn pair_terminal_verification_remains_blocked_on_conflicting_results_or_la
             merge_sources: Vec::new(),
         };
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "grid:gb_pair_disagreement_parent".into(),
             client_order_id: "gb_pair_disagreement_parent".into(),
             symbol: "SOLUSDC".into(),
@@ -399,7 +405,7 @@ async fn pair_terminal_fallback_persists_new_identity_before_unique_verification
                         let wrong_side = case == "wrong_client_side" && client_query && client_count > 0;
                         Json(json!({"orderId":if wrong_id {789} else {id},"clientOrderId":"gb_pair_fallback",
                             "symbol":"SOLUSDC","status":"CANCELED","price":"101","origQty":"2","executedQty":"0",
-                            "side":if wrong_side {"BUY"} else {"SELL"},"type":"LIMIT","timeInForce":"GTX"}))
+                            "side":if wrong_side {"BUY"} else {"SELL"},"positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                     }
                 }
             }));
@@ -424,6 +430,9 @@ async fn pair_terminal_fallback_persists_new_identity_before_unique_verification
             merge_sources: Vec::new(),
         };
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "grid:gb_pair_fallback_parent".into(),
             client_order_id: "gb_pair_fallback_parent".into(),
             symbol: "SOLUSDC".into(),
@@ -526,7 +535,7 @@ async fn pair_intent_rejects_different_id_on_second_lookup() {
             let first = stage.load(Ordering::SeqCst) == 0;
             Json(json!({"orderId":if first {123} else {456},"clientOrderId":"gb_pair_twice","symbol":"SOLUSDC",
                 "status":if first {"FILLED"} else {"CANCELED"},"price":"101","origQty":"2","executedQty":"0",
-                "side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
         }}
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -550,6 +559,9 @@ async fn pair_intent_rejects_different_id_on_second_lookup() {
         merge_sources: Vec::new(),
     };
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "grid:gb_pair_twice_parent".into(),
         client_order_id: "gb_pair_twice_parent".into(),
         symbol: "SOLUSDC".into(),

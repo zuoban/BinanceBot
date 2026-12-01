@@ -7,13 +7,13 @@ async fn duplicate_snapshot_details_must_agree_before_reconciliation() {
             let db = database();
             let good = json!({"orderId":123,"clientOrderId":"gb_duplicate_details","symbol":"SOLUSDC",
                 "status":"NEW","price":"100","origQty":"2","executedQty":"0",
-                "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let bad = json!({"orderId":123,"clientOrderId":"gb_duplicate_details","symbol":"SOLUSDC",
                 "status":if mismatch == "status" {"PARTIALLY_FILLED"} else {"NEW"},
                 "price":if mismatch == "price" {"101"} else {"100"},
                 "origQty":if mismatch == "orig_qty" {"3"} else {"2"},
                 "executedQty":if mismatch == "status" || mismatch == "executed_qty" {"1"} else {"0"},
-                "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
             let snapshot = if reversed {
                 vec![bad, good]
             } else {
@@ -25,7 +25,7 @@ async fn duplicate_snapshot_details_must_agree_before_reconciliation() {
                     async move { Json(snapshot) }
                 }))
                 .route("/fapi/v2/positionRisk", get(|| async {
-                    Json(json!([{"symbol":"SOLUSDC","positionAmt":"2","entryPrice":"100","markPrice":"100",
+                    Json(json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"2","entryPrice":"100","markPrice":"100",
                         "unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}]))
                 }))
                 .route("/fapi/v2/account", get(|| async {
@@ -99,11 +99,11 @@ async fn failed_managed_write_is_durably_recovered_when_next_snapshot_conflicts(
             let mut orders = Vec::new();
             if stage.load(Ordering::SeqCst) == 0 {
                 orders.push(json!({"orderId":99,"clientOrderId":"gb_memory_only","symbol":"SOLUSDC",
-                    "status":"NEW","price":"95","origQty":"2","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}));
+                    "status":"NEW","price":"95","origQty":"2","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}));
             } else {
                 for id in [11, 12] {
                     orders.push(json!({"orderId":id,"clientOrderId":"gb_memory_conflict","symbol":"SOLUSDC",
-                        "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}));
+                        "status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}));
                 }
             }
             Json(orders)
@@ -165,8 +165,8 @@ async fn managed_placeholder_does_not_hide_confirmed_memory_identity_on_restart(
     let app = Router::new()
         .route("/fapi/v1/openOrders", get(|| async {
             Json(json!([
-                {"orderId":11,"clientOrderId":"gb_placeholder_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
-                {"orderId":12,"clientOrderId":"gb_placeholder_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}
+                {"orderId":11,"clientOrderId":"gb_placeholder_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
+                {"orderId":12,"clientOrderId":"gb_placeholder_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}
             ]))
         }))
         .route("/fapi/v1/order", get(|| async {
@@ -232,8 +232,8 @@ async fn memory_order_cannot_overwrite_existing_managed_identity_on_insert_if_ab
         let db = database();
         let app = Router::new().route("/fapi/v1/openOrders", get(|| async {
             Json(json!([
-                {"orderId":11,"clientOrderId":"gb_collision_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
-                {"orderId":12,"clientOrderId":"gb_collision_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}
+                {"orderId":11,"clientOrderId":"gb_collision_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
+                {"orderId":12,"clientOrderId":"gb_collision_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}
             ]))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -334,7 +334,7 @@ async fn second_lookup_partial_fill_survives_retry_and_restart() {
                             "status":status,"price":"101","avgPrice":"100","origQty":"2",
                             "executedQty":if partial {"0.5"} else {"0"},
                             "updateTime":if partial {2000} else if status == "NEW" {1000} else {3000},
-                            "side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                            "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                     }
                 }
             }));
@@ -359,6 +359,9 @@ async fn second_lookup_partial_fill_survives_retry_and_restart() {
             merge_sources: Vec::new(),
         };
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "grid:gb_second_partial_parent".into(),
             client_order_id: "gb_second_partial_parent".into(),
             symbol: "SOLUSDC".into(),
@@ -517,7 +520,7 @@ async fn partial_client_response_survives_failed_id_lookup_and_restart() {
                     (StatusCode::OK, Json(json!({"orderId":id,"clientOrderId":"gb_partial_interrupted",
                         "symbol":"SOLUSDC","status":if partial {"PARTIALLY_FILLED"} else {"CANCELED"},
                         "price":"101","avgPrice":"100","origQty":"2","executedQty":if partial {"0.5"} else {"0"},
-                        "updateTime":if partial {1000} else {2000},"side":"SELL","type":"LIMIT","timeInForce":"GTX"})))
+                        "updateTime":if partial {1000} else {2000},"side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})))
                 }
             }
         }));
@@ -542,6 +545,9 @@ async fn partial_client_response_survives_failed_id_lookup_and_restart() {
             merge_sources: Vec::new(),
         };
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: "grid:gb_partial_interrupted_parent".into(),
             client_order_id: "gb_partial_interrupted_parent".into(),
             symbol: "SOLUSDC".into(),
@@ -679,7 +685,7 @@ async fn repeated_lookup_of_same_observed_id_preserves_disagreeing_terminal_resp
                     Json(json!({"orderId":456,"clientOrderId":"gb_repeated_observed_id","symbol":"SOLUSDC",
                         "status":"CANCELED","price":"100","avgPrice":"100","origQty":"2",
                         "executedQty":if count.is_multiple_of(2) {"0"} else {"0.5"},
-                        "updateTime":1000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                        "updateTime":1000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                 }
             }
         }));

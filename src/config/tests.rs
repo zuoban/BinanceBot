@@ -656,3 +656,275 @@ fn ntfy_config_validates_server_url_topic_optional_token_and_legacy_defaults() {
         );
     }
 }
+
+#[test]
+fn strategy_instance_config_round_trips_and_generates_unique_ids() {
+    let id1 = super::new_strategy_id();
+    let id2 = super::new_strategy_id();
+    assert_ne!(id1, id2);
+    assert!(id1.starts_with("st_"));
+    assert!(super::validate_strategy_id(&id1).is_ok());
+    assert!(super::validate_strategy_id("").is_err());
+    assert!(super::validate_strategy_id("grid:SOLUSDC:long").is_err());
+    assert!(super::validate_strategy_id("../bad").is_err());
+
+    let mut config = AppConfig::default();
+    config.exchange.symbol = "SOLUSDC".into();
+    config.strategies = vec![super::StrategyInstanceConfig::new_grid(
+        id1.clone(),
+        "SOLUSDC".into(),
+        Some("SOL 主力网格".into()),
+        config.grid,
+    )];
+    let json = serde_json::to_value(&config).unwrap();
+    let decoded: AppConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.strategies.len(), 1);
+    assert_eq!(decoded.strategies[0].id, id1);
+    assert_eq!(decoded.strategies[0].name.as_deref(), Some("SOL 主力网格"));
+    assert_eq!(
+        decoded.strategies[0].strategy.strategy_type(),
+        super::StrategyType::Grid
+    );
+    assert!(decoded.validate().is_ok());
+    let expanded = decoded.strategy_configs().unwrap();
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded[0].resolved_strategy_id(), id1);
+    assert_eq!(expanded[0].strategy_name.as_deref(), Some("SOL 主力网格"));
+}
+
+#[test]
+fn martingale_config_validates_ladder_bounds_sl_trailing_and_rsi() {
+    let valid = super::MartingaleConfig::default();
+    assert!(valid.validate().is_ok());
+
+    let mut invalid_orders = valid.clone();
+    invalid_orders.max_safety_orders = 16;
+    assert!(invalid_orders.validate().is_err());
+
+    let mut invalid_window = valid.clone();
+    invalid_window.active_safety_window = invalid_window.max_safety_orders + 1;
+    assert!(invalid_window.validate().is_err());
+
+    let mut excessive_dev = valid.clone();
+    excessive_dev.direction = crate::types::GridDirection::Long;
+    excessive_dev.max_safety_orders = 10;
+    excessive_dev.price_deviation_pct = dec!(10);
+    excessive_dev.step_scale = dec!(1.2);
+    assert!(excessive_dev.validate().is_err());
+
+    let mut bad_sl = valid.clone();
+    // default 1.5% with 1.2x over 5 orders -> D_N = 11.1624%
+    bad_sl.stop_loss_pct = Some(dec!(11.0));
+    assert!(bad_sl.validate().is_err());
+
+    let mut bad_trailing = valid.clone();
+    bad_trailing.trailing_tp_callback_pct = Some(bad_trailing.take_profit_pct);
+    assert!(bad_trailing.validate().is_err());
+
+    let mut bad_rsi = valid.clone();
+    bad_rsi.entry_rsi = Some(super::RsiFilterConfig {
+        interval: "15m".into(),
+        period: 1,
+        threshold: dec!(35),
+    });
+    assert!(bad_rsi.validate().is_err());
+
+    let mut bad_ema = valid.clone();
+    bad_ema.trend_ema_filter = Some(super::TrendEmaFilterConfig {
+        interval: "1h".into(),
+        period: 4,
+    });
+    assert!(bad_ema.validate().is_err());
+
+    let mut bad_ema_interval = valid.clone();
+    bad_ema_interval.trend_ema_filter = Some(super::TrendEmaFilterConfig {
+        interval: "7m".into(),
+        period: 50,
+    });
+    assert!(bad_ema_interval.validate().is_err());
+
+    let mut bad_cooldown = valid.clone();
+    bad_cooldown.stop_loss_cooldown_bars = 201;
+    assert!(bad_cooldown.validate().is_err());
+}
+
+#[test]
+fn same_symbol_grid_long_and_martingale_short_coexist_cleanly() {
+    let mut grid_long = AppConfig::default();
+    grid_long.exchange.symbol = "BTCUSDC".into();
+    grid_long.grid.direction = crate::types::GridDirection::Long;
+
+    let mg_short = super::MartingaleConfig {
+        direction: crate::types::GridDirection::Short,
+        ..Default::default()
+    };
+
+    let mut root = AppConfig::default();
+    root.exchange.symbol = "BTCUSDC".into();
+    root.strategies = vec![
+        super::StrategyInstanceConfig::new_grid(
+            super::new_strategy_id(),
+            "BTCUSDC".into(),
+            Some("BTC 多头网格".into()),
+            grid_long.grid,
+        ),
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: Some("BTC 空头马丁".into()),
+            strategy: super::StrategyConfig::Martingale(mg_short),
+        },
+    ];
+    assert!(root.validate().is_ok());
+    let expanded = root.strategy_configs().unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].strategy_type(), super::StrategyType::Grid);
+    assert_eq!(expanded[1].strategy_type(), super::StrategyType::Martingale);
+}
+
+#[test]
+fn trend_config_validates_templates_sizing_bounds_and_risk_guards() {
+    let valid = super::TrendConfig::default();
+    assert!(valid.validate().is_ok());
+
+    let mut bad_interval = valid.clone();
+    bad_interval.kline_interval = "2m".into();
+    assert!(bad_interval.validate().is_err());
+
+    let mut bad_atr = valid.clone();
+    bad_atr.atr_period = 1;
+    assert!(bad_atr.validate().is_err());
+
+    let mut bad_ema = valid.clone();
+    bad_ema.template = super::TrendTemplateConfig::DualEma {
+        fast_period: 20,
+        slow_period: 20,
+        min_spread_pct: dec!(0.1),
+        cooldown_bars: 1,
+    };
+    assert!(bad_ema.validate().is_err());
+
+    let mut bad_spread = valid.clone();
+    bad_spread.template = super::TrendTemplateConfig::DualEma {
+        fast_period: 12,
+        slow_period: 26,
+        min_spread_pct: dec!(11),
+        cooldown_bars: 1,
+    };
+    assert!(bad_spread.validate().is_err());
+
+    let mut bad_supertrend = valid.clone();
+    bad_supertrend.template = super::TrendTemplateConfig::Supertrend {
+        atr_period: 10,
+        multiplier: dec!(0.2),
+        stop_mode: super::SupertrendStopMode::TighterOfBoth,
+    };
+    assert!(bad_supertrend.validate().is_err());
+
+    let mut bad_risk_sizing = valid.clone();
+    bad_risk_sizing.sizing = super::TrendSizingMode::FixedRiskAtr {
+        risk_usdc: Decimal::ZERO,
+        atr_period: 14,
+        stop_atr_mult: dec!(2.5),
+        max_position_usdc: dec!(1000),
+    };
+    assert!(bad_risk_sizing.validate().is_err());
+
+    let mut bad_debounce = valid.clone();
+    bad_debounce.sl_update_debounce_pct = dec!(11);
+    assert!(bad_debounce.validate().is_err());
+
+    let mut bad_adx_period = valid.clone();
+    bad_adx_period.adx_filter = Some(super::AdxFilterConfig {
+        period: 1,
+        min_adx: dec!(20),
+    });
+    assert!(bad_adx_period.validate().is_err());
+
+    let mut bad_adx_min = valid.clone();
+    bad_adx_min.adx_filter = Some(super::AdxFilterConfig {
+        period: 14,
+        min_adx: dec!(101),
+    });
+    assert!(bad_adx_min.validate().is_err());
+}
+
+#[test]
+fn profitability_filter_fields_deserialize_with_backward_compatible_defaults() {
+    let mg: super::MartingaleConfig = serde_json::from_str(r#"{"direction":"LONG"}"#).unwrap();
+    assert_eq!(mg.trend_ema_filter, None);
+    assert_eq!(mg.stop_loss_cooldown_bars, 0);
+    assert!(mg.validate().is_ok());
+
+    let tr: super::TrendConfig = serde_json::from_str(r#"{"direction":"BOTH"}"#).unwrap();
+    assert_eq!(tr.adx_filter, None);
+    assert!(tr.validate().is_ok());
+}
+
+#[test]
+fn trend_both_leg_conflicts_exclusively_with_long_short_and_both() {
+    let trend_both = super::TrendConfig {
+        direction: super::TrendDirectionMode::Both,
+        ..Default::default()
+    };
+    let trend_long = super::TrendConfig {
+        direction: super::TrendDirectionMode::Long,
+        ..Default::default()
+    };
+    let trend_short = super::TrendConfig {
+        direction: super::TrendDirectionMode::Short,
+        ..Default::default()
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.exchange.symbol = "BTCUSDC".into();
+    cfg.strategies = vec![
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: Some("CTA 双向".into()),
+            strategy: super::StrategyConfig::Trend(trend_both.clone()),
+        },
+        super::StrategyInstanceConfig::new_grid(
+            super::new_strategy_id(),
+            "BTCUSDC".into(),
+            Some("BTC 多头网格".into()),
+            cfg.grid,
+        ),
+    ];
+    assert!(cfg.validate().is_err(), "Both vs Long must conflict");
+
+    // Long Trend + Short Grid on same symbol is allowed cleanly.
+    cfg.strategies = vec![
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: Some("CTA 多".into()),
+            strategy: super::StrategyConfig::Trend(trend_long),
+        },
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: Some("CTA 空".into()),
+            strategy: super::StrategyConfig::Trend(trend_short),
+        },
+    ];
+    assert!(cfg.validate().is_ok());
+
+    // Two Both strategies on same symbol conflict.
+    cfg.strategies = vec![
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: None,
+            strategy: super::StrategyConfig::Trend(trend_both.clone()),
+        },
+        super::StrategyInstanceConfig {
+            id: super::new_strategy_id(),
+            symbol: "BTCUSDC".into(),
+            name: None,
+            strategy: super::StrategyConfig::Trend(trend_both),
+        },
+    ];
+    assert!(cfg.validate().is_err());
+}

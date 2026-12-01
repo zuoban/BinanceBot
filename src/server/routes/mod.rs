@@ -39,9 +39,10 @@ use auth::{
 };
 use backtest::{run_backtest_handler, BacktestService};
 use config_probes::{
-    add_pair_handler, get_config_handler, get_global_config_handler, get_server_config_handler,
-    post_config_handler, post_global_config_handler, post_managed_config_handler,
-    post_server_config_handler, remove_pair_handler,
+    add_pair_handler, add_strategy_handler, get_config_handler, get_global_config_handler,
+    get_server_config_handler, post_config_handler, post_global_config_handler,
+    post_managed_config_handler, post_server_config_handler, remove_pair_handler,
+    remove_strategy_handler,
 };
 use control::post_control_handler;
 use database::{
@@ -122,9 +123,18 @@ async fn get_metrics_handler() -> Response {
 pub fn create_router(state: Arc<AppState>) -> Router {
     let accounts = AccountHub::new(AccountSource::Fixed(Arc::new(vec![state.clone()])));
     let pairs = Router::new()
+        .route("/api/strategies", get(get_single_pair_handler))
         .route("/api/pairs", get(get_single_pair_handler))
         .route("/api/overview", get(get_single_overview_handler))
         .route("/api/accounts", get(get_accounts_handler))
+        .route(
+            "/api/strategies/:id/database/export",
+            get(single_pair_export_handler),
+        )
+        .route(
+            "/api/strategies/:id/trades/clear",
+            post(single_pair_clear_handler),
+        )
         .route(
             "/api/pairs/:symbol/database/export",
             get(single_pair_export_handler),
@@ -254,10 +264,8 @@ pub fn create_multi_router(states: Vec<Arc<AppState>>) -> Router {
     let mut router = create_base_router(primary.clone(), false);
     let states = Arc::new(states);
     let accounts = AccountHub::new(AccountSource::Fixed(states.clone()));
+    let mut seen_pair_symbols = std::collections::HashSet::new();
     for state in states.iter() {
-        let Some(symbol) = state.pair_scope() else {
-            continue;
-        };
         let scoped = pair_routes()
             .route_layer(middleware::from_fn_with_state(
                 state.auth.clone(),
@@ -265,9 +273,15 @@ pub fn create_multi_router(states: Vec<Arc<AppState>>) -> Router {
             ))
             .route("/ws", get(ws_handler))
             .with_state(state.clone());
-        router = router.nest(&format!("/api/pairs/{}", symbol), scoped);
+        if let Some(symbol) = state.pair_scope() {
+            if seen_pair_symbols.insert(symbol.to_string()) {
+                router = router.nest(&format!("/api/pairs/{}", symbol), scoped.clone());
+            }
+        }
+        router = router.nest(&format!("/api/strategies/{}", state.strategy_id()), scoped);
     }
     let global = Router::new()
+        .route("/api/strategies", get(get_pairs_handler))
         .route("/api/pairs", get(get_pairs_handler))
         .route("/api/overview", get(get_overview_handler))
         .route("/api/accounts", get(get_accounts_handler))
@@ -290,6 +304,23 @@ pub fn create_multi_router(states: Vec<Arc<AppState>>) -> Router {
 pub fn create_managed_router(handle: RuntimeHandle) -> Router {
     let auth = handle.auth.clone();
     let protected = exchange_routes(handle.rate_limiter.clone())
+        .route(
+            "/api/strategies",
+            get(get_managed_pairs_handler).post(add_strategy_handler),
+        )
+        .route("/api/strategies/:id", delete(remove_strategy_handler))
+        .route(
+            "/api/strategies/:id/database/export",
+            get(dispatch_managed_database_pair),
+        )
+        .route(
+            "/api/strategies/:id/trades/clear",
+            post(dispatch_managed_database_pair),
+        )
+        .route(
+            "/api/strategies/:id/:resource",
+            get(dispatch_pair).post(dispatch_pair),
+        )
         .route(
             "/api/pairs",
             get(get_managed_pairs_handler).post(add_pair_handler),
@@ -334,6 +365,7 @@ pub fn create_managed_router(handle: RuntimeHandle) -> Router {
             require_auth_middleware,
         ))
         .route("/ws", get(dispatch_pair))
+        .route("/api/strategies/:id/ws", get(dispatch_pair))
         .route("/api/pairs/:symbol/ws", get(dispatch_pair))
         .route("/api/accounts/ws", get(accounts_ws_handler))
         .layer(Extension(AccountHub::new(AccountSource::Managed(
@@ -355,15 +387,25 @@ async fn dispatch_pair(
     State(handle): State<RuntimeHandle>,
     mut req: axum::extract::Request,
 ) -> Response {
-    let (symbol, uri) = {
+    enum Lookup {
+        StrategyId(String),
+        PairOrStrategy(String),
+        Default,
+    }
+    let (lookup, uri) = {
         let path = req.uri().path();
-        let (symbol, resource) = if let Some(scoped) = path.strip_prefix("/api/pairs/") {
+        let (lookup, resource) = if let Some(scoped) = path.strip_prefix("/api/strategies/") {
+            let Some((strategy_id, resource)) = scoped.split_once('/') else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            (Lookup::StrategyId(strategy_id.to_string()), resource)
+        } else if let Some(scoped) = path.strip_prefix("/api/pairs/") {
             let Some((symbol, resource)) = scoped.split_once('/') else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            (Some(symbol), resource)
+            (Lookup::PairOrStrategy(symbol.to_string()), resource)
         } else {
-            (None, path.strip_prefix("/api/").unwrap_or("ws"))
+            (Lookup::Default, path.strip_prefix("/api/").unwrap_or("ws"))
         };
         let target = format!("/{resource}");
         let uri_str = if let Some(q) = req.uri().query() {
@@ -374,20 +416,44 @@ async fn dispatch_pair(
         let Ok(uri) = uri_str.parse() else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        (symbol, uri)
+        (lookup, uri)
     };
     let state = {
         let states = handle.states.read().await;
-        match symbol {
-            Some(symbol) => states
+        match lookup {
+            Lookup::StrategyId(strategy_id) => states
                 .iter()
-                .find(|state| state.pair_scope() == Some(symbol)),
-            None => states
+                .find(|state| state.strategy_id() == strategy_id)
+                .cloned(),
+            Lookup::PairOrStrategy(key) => {
+                if let Some(exact) = states.iter().find(|state| state.strategy_id() == key) {
+                    Some(exact.clone())
+                } else {
+                    let matches: Vec<&Arc<AppState>> = states
+                        .iter()
+                        .filter(|state| state.pair_scope() == Some(key.as_str()))
+                        .collect();
+                    match matches.as_slice() {
+                        [only] => Some((*only).clone()),
+                        [] => None,
+                        _ => {
+                            return (
+                                StatusCode::CONFLICT,
+                                json_err::<()>(
+                                    "该交易对存在多个策略，请使用 /api/strategies/:id 访问",
+                                ),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+            }
+            Lookup::Default => states
                 .iter()
                 .find(|state| !state.is_retired())
-                .or_else(|| states.first()),
+                .or_else(|| states.first())
+                .cloned(),
         }
-        .cloned()
     };
     let Some(state) = state else {
         return StatusCode::NOT_FOUND.into_response();

@@ -22,30 +22,15 @@ impl GridTradingEngine {
         std::result::Result<BinanceOrderResponse, ExchangeError>,
         Option<crate::server::state::PendingFillReconciliation>,
     ) {
-        let expected_client_id = request.client_order_id;
-        let expected_symbol = request.symbol;
-        let expected_side = request.side;
-        let result = self.client.place_order(request).await;
-        let mut fill_guard = if result.as_ref().is_ok_and(|response| {
-            response.executed_qty > Decimal::ZERO
-                || unresolved_filled_quantity(response)
-                || invalid_snapshot_price(response)
-                || response.client_order_id != expected_client_id
-                || response.symbol != expected_symbol
-                || response.side != expected_side
-        }) || result
-            .as_ref()
-            .is_err_and(|error| error.execution_status_unknown())
-        {
-            Some(self.state.publish_fill_reconciliation())
-        } else {
-            None
-        };
-        exchange_guard.complete();
-        if let Some(guard) = &mut fill_guard {
-            guard.acquire().await;
-        }
-        (result, fill_guard)
+        self.core
+            .submit_limit_order(
+                &self.client,
+                exchange_guard,
+                request,
+                invalid_snapshot_price,
+                unresolved_filled_quantity,
+            )
+            .await
     }
 
     async fn persist_accepted_live_order(
@@ -53,13 +38,16 @@ impl GridTradingEngine {
         order: &mut GridOrder,
         resp: &BinanceOrderResponse,
     ) -> bool {
-        if !order.matches_exchange_identity(resp) || invalid_snapshot_price(resp) {
+        let leg_scope = self.current_leg_scope().await;
+        if !order.matches_exchange_identity_for_scope(resp, leg_scope)
+            || invalid_snapshot_price(resp)
+        {
             error!(
-                "Accepted order {} failed identity or price validation (orderId={}, symbol={}, side={}, price={})",
-                order.client_order_id, resp.order_id, resp.symbol, resp.side, resp.price
+                "Accepted order {} failed identity or price validation (orderId={}, symbol={}, side={}, positionSide={:?}, price={})",
+                order.client_order_id, resp.order_id, resp.symbol, resp.side, resp.position_side, resp.price
             );
             self.block_reconciliation_and_invalidate_caches().await;
-            if !order.matches_exchange_identity(resp) {
+            if !order.matches_exchange_identity_for_scope(resp, leg_scope) {
                 self.track_identity_conflict(order, resp);
             }
             self.state
@@ -201,13 +189,16 @@ impl GridTradingEngine {
             .await
         {
             Ok(found) => {
-                if !order.matches_exchange_identity(&found) || invalid_snapshot_price(&found) {
+                let leg_scope = self.current_leg_scope().await;
+                if !order.matches_exchange_identity_for_scope(&found, leg_scope)
+                    || invalid_snapshot_price(&found)
+                {
                     error!(
-                        "Recovered order {} failed identity or price validation (orderId={}, symbol={}, side={}, price={})",
-                        client_order_id, found.order_id, found.symbol, found.side, found.price
+                        "Recovered order {} failed identity or price validation (orderId={}, symbol={}, side={}, positionSide={:?}, price={})",
+                        client_order_id, found.order_id, found.symbol, found.side, found.position_side, found.price
                     );
                     self.block_reconciliation_and_invalidate_caches().await;
-                    if !order.matches_exchange_identity(&found) {
+                    if !order.matches_exchange_identity_for_scope(&found, leg_scope) {
                         self.track_identity_conflict(&order, &found);
                     }
                     let order_symbol = order.symbol.clone();
@@ -381,11 +372,12 @@ impl GridTradingEngine {
                 NewOrderRequest {
                     symbol: submission.symbol,
                     side: submission.side.as_str(),
+                    position_side: submission.config.grid.direction.leg_str(),
                     price: submission.formatted_price,
                     quantity: submission.formatted_qty,
                     client_order_id: &submission.client_order_id,
                     post_only: true,
-                    reduce_only: submission.side == submission.config.grid.direction.closing_side(),
+                    is_closing: submission.side == submission.config.grid.direction.closing_side(),
                 },
             )
             .await;
@@ -444,11 +436,12 @@ impl GridTradingEngine {
                     NewOrderRequest {
                         symbol,
                         side: side.as_str(),
+                        position_side: config.grid.direction.leg_str(),
                         price: fmt_price,
                         quantity: fmt_qty,
                         client_order_id: &client_order_id,
                         post_only: true,
-                        reduce_only: side == closing_side,
+                        is_closing: side == closing_side,
                     },
                 )
                 .await;
@@ -531,6 +524,7 @@ impl GridTradingEngine {
             })
             .collect();
         let symbol = config.exchange.symbol.as_str();
+        let position_side = config.grid.direction.leg_str();
         let closing_side = config.grid.direction.closing_side();
         let requests: Vec<NewOrderRequest<'_>> = orders
             .iter()
@@ -538,11 +532,12 @@ impl GridTradingEngine {
             .map(|(order, (price, qty))| NewOrderRequest {
                 symbol,
                 side: order.side.as_str(),
+                position_side,
                 price,
                 quantity: qty,
                 client_order_id: &order.client_order_id,
                 post_only: true,
-                reduce_only: order.side == closing_side,
+                is_closing: order.side == closing_side,
             })
             .collect();
 
@@ -567,6 +562,10 @@ impl GridTradingEngine {
                             || resp.client_order_id != expected.client_order_id
                             || resp.symbol != expected.symbol
                             || resp.side != expected.side.as_str()
+                            || !resp
+                                .position_side
+                                .as_deref()
+                                .is_some_and(|ps| ps.eq_ignore_ascii_case(position_side))
                 )
             }),
             Err(err) => err.execution_status_unknown(),
@@ -657,7 +656,9 @@ impl GridTradingEngine {
                     }
                 }
                 BinanceBatchOrderItem::Order(resp) => {
-                    if !order.matches_exchange_identity(&resp) || invalid_snapshot_price(&resp) {
+                    if !order.matches_exchange_identity_for_leg(&resp, position_side)
+                        || invalid_snapshot_price(&resp)
+                    {
                         any_failed = true;
                         let _ = self.persist_accepted_live_order(&mut order, &resp).await;
                     } else if resp.executed_qty <= Decimal::ZERO && resp.is_unfilled_terminal() {

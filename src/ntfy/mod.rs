@@ -1,8 +1,10 @@
-use crate::config::NtfyConfig;
+use crate::config::{NtfyConfig, StrategyType};
 use crate::telegram::daily_snapshot::format_daily_snapshot_plain_body;
 use crate::telegram::{
-    format_beijing_time, format_optional_money, format_reverse_plain_parts, ReverseNotification,
-    TradeNotificationContext,
+    format_beijing_time, format_dual_leg_anomaly_plain_parts, format_hedge_mode_plain_parts,
+    format_martingale_round_plain_parts, format_optional_money, format_reverse_plain_parts,
+    format_trend_plain_parts, DualLegAnomalyAlert, HedgeModeAlert, MartingaleRoundNotification,
+    ReverseNotification, TradeNotificationContext, TrendTradeNotification,
 };
 use crate::types::{format_decimal_dp, OrderSide, TradeRecord};
 use anyhow::{anyhow, Result};
@@ -72,6 +74,26 @@ impl NtfyNotifier {
             .await
     }
 
+    pub(crate) async fn send_hedge_mode_alert(
+        &self,
+        config: &NtfyConfig,
+        alert: &HedgeModeAlert,
+    ) -> Result<()> {
+        let (title, message) = format_ntfy_hedge_mode_message(alert);
+        self.send_message(config, title, message, HIGH_PRIORITY)
+            .await
+    }
+
+    pub(crate) async fn send_dual_leg_anomaly_alert(
+        &self,
+        config: &NtfyConfig,
+        alert: &DualLegAnomalyAlert,
+    ) -> Result<()> {
+        let (title, message) = format_ntfy_dual_leg_anomaly_message(alert);
+        self.send_message(config, title, message, HIGH_PRIORITY)
+            .await
+    }
+
     pub(crate) async fn send_reverse_notification(
         &self,
         config: &NtfyConfig,
@@ -79,6 +101,34 @@ impl NtfyNotifier {
     ) -> Result<()> {
         let (title, message) = format_ntfy_reverse_message(notification);
         let priority = if notification.failure_reason.is_some() {
+            HIGH_PRIORITY
+        } else {
+            DEFAULT_PRIORITY
+        };
+        self.send_message(config, title, message, priority).await
+    }
+
+    pub(crate) async fn send_martingale_round_notification(
+        &self,
+        config: &NtfyConfig,
+        notification: &MartingaleRoundNotification,
+    ) -> Result<()> {
+        let (title, message) = format_ntfy_martingale_round_message(notification);
+        let priority = if notification.outcome.is_stop_loss() {
+            HIGH_PRIORITY
+        } else {
+            DEFAULT_PRIORITY
+        };
+        self.send_message(config, title, message, priority).await
+    }
+
+    pub(crate) async fn send_trend_notification(
+        &self,
+        config: &NtfyConfig,
+        notification: &TrendTradeNotification,
+    ) -> Result<()> {
+        let (title, message) = format_ntfy_trend_message(notification);
+        let priority = if notification.kind.is_stop_loss() {
             HIGH_PRIORITY
         } else {
             DEFAULT_PRIORITY
@@ -220,14 +270,29 @@ pub(crate) fn format_ntfy_trade_message(
         (true, false) => "\n已实现盈亏：待同步".to_string(),
         (false, _) => String::new(),
     };
+    let strategy_tag = if context.strategy_type == StrategyType::Grid {
+        String::new()
+    } else {
+        format!(
+            "[{} · {}] ",
+            context.strategy_type.label_zh(),
+            context.direction.label_zh()
+        )
+    };
+    let role_line = context
+        .order_role
+        .as_deref()
+        .filter(|_| context.strategy_type != StrategyType::Grid)
+        .map(|role| format!("\n订单角色：{role}"))
+        .unwrap_or_default();
     let title = format!(
-        "{icon} {direction}｜{symbol}｜{average_price}｜{amount} {quote}",
+        "{icon} {strategy_tag}{direction}｜{symbol}｜{average_price}｜{amount} {quote}",
         direction = trade.side.as_str(),
         symbol = trade.symbol,
         amount = format_decimal_dp(trade.amount_usdc, 2, false),
     );
     let message = format!(
-        "成交笔数：{today}D｜{hour}H\n持仓金额：{position_amount}{pnl_line}",
+        "成交笔数：{today}D｜{hour}H\n持仓金额：{position_amount}{role_line}{pnl_line}",
         today = count(context.today_count),
         hour = count(context.hour_count),
         position_amount = money(context.position_amount),
@@ -248,6 +313,26 @@ pub(crate) fn format_ntfy_global_risk_message(
 
 pub(crate) fn format_ntfy_reverse_message(notification: &ReverseNotification) -> (String, String) {
     format_reverse_plain_parts(notification)
+}
+
+pub(crate) fn format_ntfy_martingale_round_message(
+    notification: &MartingaleRoundNotification,
+) -> (String, String) {
+    format_martingale_round_plain_parts(notification)
+}
+
+pub(crate) fn format_ntfy_trend_message(notification: &TrendTradeNotification) -> (String, String) {
+    format_trend_plain_parts(notification)
+}
+
+pub(crate) fn format_ntfy_hedge_mode_message(alert: &HedgeModeAlert) -> (String, String) {
+    format_hedge_mode_plain_parts(alert)
+}
+
+pub(crate) fn format_ntfy_dual_leg_anomaly_message(
+    alert: &DualLegAnomalyAlert,
+) -> (String, String) {
+    format_dual_leg_anomaly_plain_parts(alert)
 }
 
 pub(crate) fn format_ntfy_daily_snapshot_message(

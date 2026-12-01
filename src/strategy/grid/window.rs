@@ -20,32 +20,32 @@ impl GridTradingEngine {
         &self,
         config: &crate::config::AppConfig,
     ) -> Result<LastFillSnapshot> {
-        let symbol = &config.exchange.symbol;
+        let strategy_id = config.resolved_strategy_id();
         let mode = config.exchange.trading_mode();
         // Capture before the read so a concurrent fill or history clear invalidates
         // this context even when it commits while the blocking query is pending.
-        let revision = self.state.db.symbol_trade_revision(symbol);
+        let revision = self.state.db.symbol_trade_revision(&strategy_id);
         if let Some((_, _, cached)) = self
             .last_fill_cache
             .lock_unpoisoned()
             .as_ref()
-            .filter(|(s, m, snap)| s == symbol && *m == mode && snap.revision == revision)
+            .filter(|(s, m, snap)| s == &strategy_id && *m == mode && snap.revision == revision)
         {
             return Ok(*cached);
         }
         let commit_token = self.state.db.trade_commit_stable_token();
-        let query_symbol = symbol.clone();
+        let query_strategy_id = strategy_id.clone();
         let fill = self
             .state
             .db
-            .run_blocking(move |db| db.last_fill_for(&query_symbol, mode))
+            .run_blocking(move |db| db.last_fill_for_strategy(&query_strategy_id, mode))
             .await?;
         let snapshot = LastFillSnapshot { revision, fill };
         if commit_token.is_some()
             && self.state.db.trade_commit_stable_token() == commit_token
-            && self.state.db.symbol_trade_revision(symbol) == revision
+            && self.state.db.symbol_trade_revision(&strategy_id) == revision
         {
-            *self.last_fill_cache.lock_unpoisoned() = Some((symbol.clone(), mode, snapshot));
+            *self.last_fill_cache.lock_unpoisoned() = Some((strategy_id, mode, snapshot));
         }
         Ok(snapshot)
     }
@@ -145,15 +145,11 @@ impl GridTradingEngine {
             return false;
         }
         let trimmed = self.trim_closing_orders_to_position().await;
-        if trimmed
+        !(trimmed
             && !config.exchange.is_paper()
             && self
                 .has_pending_live_pair_intents(&config.exchange.symbol)
-                .await
-        {
-            return false;
-        }
-        true
+                .await)
     }
 
     async fn replenish_missing_window_orders(

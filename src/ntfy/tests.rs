@@ -9,6 +9,9 @@ use rust_decimal_macros::dec;
 
 fn sample_trade(side: OrderSide) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "1".into(),
         client_order_id: "order-1".into(),
         symbol: "SOLUSDC".into(),
@@ -308,6 +311,157 @@ async fn send_message_supports_optional_bearer_auth_and_validates_inputs_and_res
     let (auth_ok, risk_body) = seen_rx.recv().await.unwrap();
     assert_eq!(auth_ok, "Bearer tk_valid_token");
     assert_eq!(risk_body["priority"], 4);
+
+    let hedge = crate::telegram::HedgeModeAlert {
+        strategy_id: "st_sol01".into(),
+        symbol: "SOLUSDC".into(),
+        strategy_type: crate::config::StrategyType::Grid,
+        position_side: crate::config::PositionLegScope::Short,
+        detail: "检测到单向持仓模式".into(),
+        timestamp: Utc::now(),
+    };
+    notifier
+        .send_hedge_mode_alert(
+            &NtfyConfig {
+                enabled: true,
+                server_url: server_url.clone(),
+                topic: "auth_topic".into(),
+                token: "tk_valid_token".into(),
+            },
+            &hedge,
+        )
+        .await
+        .unwrap();
+    let (_, hedge_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(hedge_body["priority"], 4);
+    assert!(hedge_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("未开启双向持仓模式｜SOLUSDC"));
+
+    let anomaly = crate::telegram::DualLegAnomalyAlert {
+        strategy_id: "st_btc01".into(),
+        symbol: "BTCUSDC".into(),
+        strategy_type: crate::config::StrategyType::Grid,
+        long_size: dec!(1.2),
+        short_size: dec!(-0.4),
+        timestamp: Utc::now(),
+    };
+    notifier
+        .send_dual_leg_anomaly_alert(
+            &NtfyConfig {
+                enabled: true,
+                server_url: server_url.clone(),
+                topic: "auth_topic".into(),
+                token: "tk_valid_token".into(),
+            },
+            &anomaly,
+        )
+        .await
+        .unwrap();
+    let (_, anomaly_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(anomaly_body["priority"], 4);
+    assert!(anomaly_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("双向异常持仓｜BTCUSDC"));
+
+    // Martingale round notification: StopLoss -> priority 4, TakeProfit -> priority 3
+    let sl_round = crate::telegram::MartingaleRoundNotification {
+        strategy_id: "st_mg01".into(),
+        symbol: "BTCUSDC".into(),
+        strategy_name: None,
+        mode: TradingMode::Live,
+        direction: GridDirection::Long,
+        round_id: 2,
+        outcome: crate::telegram::MartingaleRoundOutcome::StopLoss,
+        filled_safety_orders: 5,
+        max_safety_orders: 5,
+        net_pnl: dec!(-42.5),
+        duration_secs: 600,
+        auto_restart: false,
+        timestamp: Utc::now(),
+    };
+    let ntfy_ok = NtfyConfig {
+        enabled: true,
+        server_url: server_url.clone(),
+        topic: "auth_topic".into(),
+        token: "tk_valid_token".into(),
+    };
+    notifier
+        .send_martingale_round_notification(&ntfy_ok, &sl_round)
+        .await
+        .unwrap();
+    let (_, sl_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(sl_body["priority"], 4);
+    assert!(sl_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("轮次 #2 硬止损触发平仓｜BTCUSDC｜实盘"));
+    assert!(sl_body["message"]
+        .as_str()
+        .unwrap()
+        .contains("已按配置触发止损并自动暂停"));
+
+    let mut tp_round = sl_round.clone();
+    tp_round.outcome = crate::telegram::MartingaleRoundOutcome::TakeProfit;
+    tp_round.net_pnl = dec!(12.34);
+    tp_round.auto_restart = true;
+    notifier
+        .send_martingale_round_notification(&ntfy_ok, &tp_round)
+        .await
+        .unwrap();
+    let (_, tp_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(tp_body["priority"], 3);
+    assert!(tp_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("轮次 #2 固定止盈结清｜BTCUSDC｜实盘"));
+    assert!(tp_body["message"]
+        .as_str()
+        .unwrap()
+        .contains("自动准备下一轮"));
+
+    // CTA Trend notification: StopLoss -> priority 4, Entry -> priority 3
+    let trend_sl = crate::telegram::TrendTradeNotification {
+        strategy_id: "st_tr01".into(),
+        symbol: "ETHUSDC".into(),
+        strategy_name: None,
+        mode: TradingMode::Live,
+        template_label: "唐奇安突破",
+        signal_direction: GridDirection::Long,
+        kind: crate::telegram::TrendEventKind::StopLoss,
+        execution_price: dec!(2500),
+        quantity: dec!(0.5),
+        stop_loss_price: Some(dec!(2450)),
+        net_pnl: Some(dec!(-25)),
+        reason: "ATR 硬止损".into(),
+        timestamp: Utc::now(),
+    };
+    notifier
+        .send_trend_notification(&ntfy_ok, &trend_sl)
+        .await
+        .unwrap();
+    let (_, tr_sl_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(tr_sl_body["priority"], 4);
+    assert!(tr_sl_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("[趋势 · 做多] ATR 硬止损触发｜ETHUSDC｜实盘"));
+
+    let mut trend_entry = trend_sl.clone();
+    trend_entry.kind = crate::telegram::TrendEventKind::Entry;
+    trend_entry.net_pnl = None;
+    notifier
+        .send_trend_notification(&ntfy_ok, &trend_entry)
+        .await
+        .unwrap();
+    let (_, tr_entry_body) = seen_rx.recv().await.unwrap();
+    assert_eq!(tr_entry_body["priority"], 3);
+    assert!(tr_entry_body["title"]
+        .as_str()
+        .unwrap()
+        .contains("[趋势 · 做多] 信号开仓｜ETHUSDC｜实盘"));
 
     // Gateway HTML, oversized, wrong topic, and missing id are all rejected cleanly
     for (topic, expected) in [

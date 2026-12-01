@@ -26,6 +26,9 @@ fn hourly_trade_stats_cover_beijing_today_and_isolate_scope() {
         .all(|b| b.buy_count == 0 && b.sell_count == 0));
 
     let mut trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: String::new(),
         client_order_id: String::new(),
         symbol: "SOLUSDC".into(),
@@ -170,6 +173,9 @@ fn last_fill_uses_execution_time_scope_and_stable_ties() {
     let db = Database::open(":memory:").unwrap();
     let now = Utc::now();
     let mut trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "latest-buy".into(),
         client_order_id: "gb_latest_buy".into(),
         symbol: "SOLUSDC".into(),
@@ -235,6 +241,9 @@ fn last_fill_uses_execution_time_scope_and_stable_ties() {
 fn test_db_trade_lifecycle() {
     let db = Database::open(":memory:").unwrap();
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "trade_1".to_string(),
         client_order_id: "order_1".to_string(),
         symbol: "SOLUSDC".to_string(),
@@ -265,6 +274,9 @@ fn test_db_trade_lifecycle() {
 fn trade_and_stats_commit_together_and_duplicates_do_not_recount() {
     let db = Database::open(":memory:").unwrap();
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "atomic_trade".into(),
         client_order_id: "gb_b_atomic".into(),
         symbol: "SOLUSDC".into(),
@@ -363,6 +375,9 @@ fn pair_intent_and_fill_commit_atomically() {
         merge_sources: Vec::new(),
     };
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "grid:gb_b_parent".into(),
         client_order_id: parent.client_order_id.clone(),
         symbol: "SOLUSDC".into(),
@@ -433,6 +448,9 @@ fn trading_modes_have_separate_history_and_totals() {
         ("live", TradingMode::Live, dec!(-4)),
     ] {
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: id.into(),
             client_order_id: format!("gb_b_{id}"),
             symbol: "SOLUSDC".into(),
@@ -640,6 +658,9 @@ fn subsecond_fills_sort_chronologically_for_last_fill_and_cleared_frontiers() {
     let db = Database::open(":memory:").unwrap();
     let parse_ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
     let make_trade = |id: &str, side: OrderSide, price: Decimal, ts: &str| TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("cid-{id}"),
         symbol: "SOLUSDC".into(),
@@ -760,6 +781,9 @@ fn pnl_rollups_upgrade_existing_table_and_preserve_non_quote_counts() {
     );
 
     let mut bnb_trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "bnb-1".into(),
         client_order_id: "cid-bnb-1".into(),
         symbol: "SOLUSDC".into(),

@@ -101,8 +101,14 @@ fn format_daily_position_lines(
         } else {
             "空"
         };
+        let strategy_prefix = match item.strategy_type {
+            Some(ty) if ty != crate::config::StrategyType::Grid => {
+                format!("[{}] ", ty.label_zh())
+            }
+            _ => String::new(),
+        };
         lines.push(format!(
-            "  - {symbol}（{side} {qty}）：{amount}｜浮盈 {unrealized}",
+            "  - {strategy_prefix}{symbol}（{side} {qty}）：{amount}｜浮盈 {unrealized}",
             symbol = escape(&item.symbol),
             qty = item.size.abs().normalize(),
             amount = format_optional_money(item.position_amount, asset.as_ref(), false),

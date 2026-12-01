@@ -1,16 +1,16 @@
 import { Suspense, lazy, useContext, useMemo, useRef, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Alert, Button, Card, Col, Descriptions, Row, Statistic, Tabs } from 'antd';
+import { Alert, Button, Card, Col, Descriptions, Progress, Row, Statistic, Tabs, Tag } from 'antd';
 import { SettingOutlined } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
-import { api, pairPath, pairRoute } from '../lib/api';
+import { api, pairPath, pairRoute, strategyKey, strategyRoute } from '../lib/api';
 import { usePairSnapshot, usePairs } from '../lib/queries';
 import { subSignedDecimals } from '../lib/decimal';
-import { beijingClockFormat, cnyText, isValidEpochMs, number, positivePrice, quantity, ratioText, trimFractionZeros } from '../lib/format';
+import { beijingClockFormat, cnyText, isValidEpochMs, martingalePhaseLabel, number, positivePrice, quantity, ratioText, trendPositionStateLabel, trendTemplateLabel, trimFractionZeros } from '../lib/format';
 import { entryPriceText, quoteAsset, todayTradeCounts } from '../lib/portfolio';
 import { AccountsContext } from '../lib/session';
 import type { AccountObservation, Log, Pair, Snapshot, Trade } from '../lib/types';
-import { ControlResultBanner, DirectionTag, DirectionText, FreshnessText, ModeTag, PageBreadcrumb, PageTitle, Pnl, SignalChip, StatusTag } from '../components/Common';
+import { ControlResultBanner, DirectionTag, DirectionText, FreshnessText, ModeTag, PageBreadcrumb, PageTitle, Pnl, SignalChip, StatusTag, StrategyTypeTag } from '../components/Common';
 import { ErrorNotice } from '../components/ErrorNotice';
 import { PairControls, useControls } from '../components/Controls';
 import { DepthChart, HourlyChart } from '../components/Charts';
@@ -81,14 +81,15 @@ export function resolveLogs(snapshot: Snapshot | undefined, fetched: Log[] | und
 }
 function usePairTabHistory(pair: Pair | undefined, tab: (typeof detailTabs)[number], snapshot: Snapshot | undefined, snapshotUpdatedAt = 0) {
   const activeMode = snapshot?.mode ?? pair?.mode;
+  const cacheKey = pair ? strategyKey(pair) : undefined;
   const tradesQuery = useQuery({
-    queryKey: ['snapshot', pair?.symbol, pair?.scoped, 'trades', activeMode],
+    queryKey: ['snapshot', cacheKey, pair?.scoped, 'trades', activeMode],
     queryFn: ({ signal }) => { if (!pair) throw new Error('该交易对不存在或已移除'); return api<Trade[]>(pairPath(pair, 'trades'), { signal }); },
     enabled: !!pair && tab === 'trades',
     refetchInterval: 5_000,
   });
   const logsQuery = useQuery({
-    queryKey: ['snapshot', pair?.symbol, pair?.scoped, 'logs', activeMode],
+    queryKey: ['snapshot', cacheKey, pair?.scoped, 'logs', activeMode],
     queryFn: ({ signal }) => { if (!pair) throw new Error('该交易对不存在或已移除'); return api<Log[]>(pairPath(pair, 'logs'), { signal }); },
     enabled: !!pair && tab === 'logs',
     refetchInterval: 5_000,
@@ -198,28 +199,32 @@ function buildDetailAccountEntries(s: Snapshot | undefined, pair: Pair | undefin
   if (snapshotStale) {
     return [{ mode: s.mode, snapshot: s, account_observation_stale: true, generated_at_ms: generatedAtMs, received_at_ms: receivedAtMs }];
   }
-  const ownLive = liveAccounts.find(e => e.snapshot.symbol === pair.symbol);
+  const ownKey = strategyKey(pair);
+  const matchesOwn = (entry: AccountObservation) => entry.snapshot.strategy_id ? entry.snapshot.strategy_id === pair.strategy_id : entry.snapshot.symbol === pair.symbol;
+  const ownLive = liveAccounts.find(matchesOwn);
   const epochAligned = !ownLive || (ownLive.mode === s.mode && sameScope(ownLive.snapshot.account_scope, s.account_scope));
   const siblings = epochAligned
-    ? liveAccounts.filter(entry => entry.snapshot.symbol !== pair.symbol && entry.mode === s.mode && sameScope(entry.snapshot.account_scope, s.account_scope))
+    ? liveAccounts.filter(entry => !matchesOwn(entry) && entry.mode === s.mode && sameScope(entry.snapshot.account_scope, s.account_scope))
     : [];
   const targetAsset = s.account.asset || quoteAsset(pair.symbol);
-  const siblingSymbols = new Set(siblings.map(entry => entry.snapshot.symbol));
+  const siblingKeys = new Set(siblings.map(entry => entry.snapshot.strategy_id || entry.snapshot.symbol));
   const pairsEpochStale = pair.mode !== s.mode || (pair.account_scope !== undefined && !sameScope(pair.account_scope, s.account_scope));
   const missingPaperSibling = s.mode === 'PAPER' && (pairsEpochStale || Boolean(pairs?.some(p =>
-    p.symbol !== pair.symbol
+    strategyKey(p) !== ownKey
     && p.mode === 'PAPER'
     && quoteAsset(p.symbol) === targetAsset
     && (p.account_scope === undefined || sameScope(p.account_scope, s.account_scope))
-    && !siblingSymbols.has(p.symbol),
+    && !siblingKeys.has(strategyKey(p)),
   )));
   return [...siblings, { snapshot: s, mode: s.mode, account_observation_stale: missingPaperSibling, generated_at_ms: generatedAtMs, received_at_ms: receivedAtMs }];
 }
 
 export default function PairDetail() {
-  const { symbol } = useParams(), navigate = useNavigate(), liveAccounts = useContext(AccountsContext);
-  const pairs = usePairs(), pair = pairs.data?.find(p => p.symbol === symbol);
-  const query = usePairSnapshot(pair), controls = useControls(symbol ?? '');
+  const { id, symbol: routeSymbol } = useParams(), navigate = useNavigate(), liveAccounts = useContext(AccountsContext);
+  const param = id ?? routeSymbol;
+  const pairs = usePairs(), pair = pairs.data?.find(p => (p.strategy_id && p.strategy_id === param) || p.symbol === param);
+  const symbol = pair?.symbol ?? param, key = pair ? strategyKey(pair) : (param ?? '');
+  const query = usePairSnapshot(pair), controls = useControls(key);
   const s = query.data, asset = quoteAsset(symbol ?? '', s?.account.asset), stale = query.stale || !!query.error;
   const dayNow = useBeijingDay(s?.generated_at, query.dataUpdatedAt);
   const [tab, setTab] = useUrlParam('tab', 'monitor', detailTabs);
@@ -239,15 +244,42 @@ export default function PairDetail() {
   const netPnlText = s?.stats.pending_pnl_trades === 0 && nonQuoteCommissionTrades > 0
     ? '含非计价币手续费'
     : `扣费后 ${number(netPnl)}`;
-  const currentPair = pair && s ? { ...pair, status: s.status, grid_config: s.grid_config, mode: s.mode, ...(s.account_scope !== undefined && { account_scope: s.account_scope }) } : pair;
+  const currentPair = pair && s ? {
+    ...pair,
+    ...(s.strategy_id !== undefined && { strategy_id: s.strategy_id }),
+    ...(s.strategy_type !== undefined && { strategy_type: s.strategy_type }),
+    ...(s.strategy_name !== undefined && { strategy_name: s.strategy_name }),
+    status: s.status,
+    grid_config: s.grid_config,
+    ...(s.martingale_config !== undefined && { martingale_config: s.martingale_config }),
+    ...(s.trend_config !== undefined && { trend_config: s.trend_config }),
+    mode: s.mode,
+    ...(s.account_scope !== undefined && { account_scope: s.account_scope }),
+  } : pair;
+  const strategyType = currentPair?.strategy_type ?? s?.strategy_type;
+  const strategyName = currentPair?.strategy_name ?? s?.strategy_name;
+  const tState = s?.trend_state;
+  const tConfig = s?.trend_config;
+  const activeDirection = (
+    strategyType === 'martingale'
+      ? (s?.martingale_config?.direction ?? currentPair?.martingale_config?.direction)
+      : strategyType === 'trend'
+        ? (tConfig?.direction ?? currentPair?.trend_config?.direction)
+        : undefined
+  ) ?? currentPair?.grid_config.direction ?? 'LONG';
+  const mState = s?.martingale_state;
+  const mConfig = s?.martingale_config;
+  const safetyPct = mState && mState.max_safety_orders > 0
+    ? Math.round((mState.filled_safety_orders / mState.max_safety_orders) * 100)
+    : 0;
   return <div>
     <PageBreadcrumb items={[{ label: '策略总览', to: '/' }, { label: symbol ?? '策略详情' }]} />
-    <PageTitle title={symbol ?? '策略详情'} description="行情、网格与成交，随策略实时更新"
-      extra={<div className="detail-actions">{currentPair && <PairControls pair={currentPair} stale={stale} />}<Button icon={<SettingOutlined />} disabled={!symbol} onClick={() => { if (symbol) navigate(pairRoute(symbol, true)); }}>策略参数</Button></div>} />
+    <PageTitle title={symbol ?? '策略详情'} description={strategyName ? `${strategyName} · 行情、策略状态与成交，随策略实时更新` : '行情、策略状态与成交，随策略实时更新'}
+      extra={<div className="detail-actions">{currentPair && <PairControls pair={currentPair} stale={stale} />}<Button icon={<SettingOutlined />} disabled={!symbol} onClick={() => { if (pair) navigate(strategyRoute(pair, true)); else if (symbol) navigate(pairRoute(symbol, true)); }}>策略参数</Button></div>} />
     <ErrorNotice error={pairs.error || query.error} retry={() => { if (pairs.error) void pairs.refetch(); if (pair) void query.refetch(); }} />
     {pairs.data && !pair && !pairs.isFetching && <Alert type="warning" title="该交易对不存在或已移除" />}
-    {symbol && <ControlResultBanner symbol={symbol} results={controls.results} clearResult={controls.clearResult} variant="alert" />}
-    {pair && <div className="detail-status signal-strip"><StatusTag status={currentPair!.status} /><DirectionTag direction={currentPair!.grid_config.direction} /><ModeTag mode={currentPair!.mode} /><SignalChip tier={query.live ? 'calm' : 'yellow'}>{query.live ? '实时连接' : 'HTTP 自动刷新'}</SignalChip><span className="muted freshness" title={query.dataUpdatedAt > 0 && isValidEpochMs(query.dataUpdatedAt) ? `最近同步 ${beijingClockFormat.format(query.dataUpdatedAt)}` : undefined}>{query.dataUpdatedAt ? <FreshnessText updatedAt={query.dataUpdatedAt} prefix="更新于 " /> : '等待首次快照'}</span></div>}
+    {key && <ControlResultBanner symbol={key} results={controls.results} clearResult={controls.clearResult} variant="alert" />}
+    {pair && <div className="detail-status signal-strip"><StrategyTypeTag type={strategyType} /><DirectionTag direction={activeDirection} /><StatusTag status={currentPair!.status} /><ModeTag mode={currentPair!.mode} /><SignalChip tier={query.live ? 'calm' : 'yellow'}>{query.live ? '实时连接' : 'HTTP 自动刷新'}</SignalChip><span className="muted freshness" title={query.dataUpdatedAt > 0 && isValidEpochMs(query.dataUpdatedAt) ? `最近同步 ${beijingClockFormat.format(query.dataUpdatedAt)}` : undefined}>{query.dataUpdatedAt ? <FreshnessText updatedAt={query.dataUpdatedAt} prefix="更新于 " /> : '等待首次快照'}</span></div>}
     {stale && !query.error && s && <Alert type="warning" showIcon title="快照暂未更新，数值可能已过期；仍可撤单并暂停。" />}
     {!s && (pairs.isPending || (!pair && pairs.isFetching) || (pair && query.isPending)) && <DetailLoading />}
     {s && <>
@@ -265,14 +297,76 @@ export default function PairDetail() {
             <div><span>卖出</span><strong>{today?.sell ?? '--'} <small>笔</small></strong></div>
             <div><span>已实现盈亏 / {asset}</span><strong><Pnl value={todayPnl} compact /></strong>{today && s.hourly_trade_stats!.pending_pnl_count > 0 && <small className="pending-pnl-warn">盈亏待同步</small>}</div>
           </div><HourlyChart snapshot={s} receivedAt={query.dataUpdatedAt} /></Card></Col>
-            <Col xs={24} xl={10}><Card title="实时网格深度" extra={<span className="muted">价格 / {asset} · 数量</span>}><DepthChart snapshot={s} /></Card></Col></Row>
+            <Col xs={24} xl={10}>
+              {strategyType === 'martingale' && mState ? (
+                <Card
+                  title={`马丁轮次进度 · #${mState.round_id}`}
+                  extra={<Tag color={mState.phase === 'trailing_take_profit' ? 'gold' : mState.phase === 'active_round' ? 'green' : 'blue'}>{martingalePhaseLabel[mState.phase] ?? mState.phase}</Tag>}
+                >
+                  {mState.pending_next_round_config && (
+                    <Alert type="info" showIcon style={{ marginBottom: 12 }} title="已保存新梯队配置，将在本轮平仓后、下一轮开启时生效" />
+                  )}
+                  <div className="martingale-progress-block">
+                    <div className="martingale-progress-head">
+                      <span>安全单成交进度</span>
+                      <strong>{mState.filled_safety_orders} / {mState.max_safety_orders}</strong>
+                    </div>
+                    <Progress percent={safetyPct} showInfo={false} status={mState.phase === 'trailing_take_profit' ? 'active' : 'normal'} />
+                  </div>
+                  <Descriptions size="small" column={2} items={[
+                    { key: 'base_price', label: '首单成交价', children: mState.base_entry_price ? positivePrice(mState.base_entry_price) : '--' },
+                    { key: 'avg_price', label: '轮次均价', children: mState.avg_entry_price ? positivePrice(mState.avg_entry_price) : '--' },
+                    { key: 'tp_price', label: '止盈目标价', children: mState.take_profit_price ? positivePrice(mState.take_profit_price) : '--' },
+                    { key: 'sl_price', label: '硬止损价', children: mState.stop_loss_price ? `${positivePrice(mState.stop_loss_price)}${mState.stop_order_algo_id ? ` (Algo #${mState.stop_order_algo_id})` : ''}` : '未启用' },
+                    ...(mState.trailing_peak_price ? [{ key: 'trailing', label: '追踪峰值价', children: positivePrice(mState.trailing_peak_price) }] : []),
+                    ...(mConfig?.entry_rsi ? [{ key: 'rsi', label: `RSI(${mConfig.entry_rsi.interval}/${mConfig.entry_rsi.period})`, children: mState.last_rsi ? `${trimFractionZeros(mState.last_rsi)} (阈值 ${mConfig.direction === 'LONG' ? '≤' : '≥'} ${trimFractionZeros(mConfig.entry_rsi.threshold)})` : '等待K线' }] : []),
+                    ...(mConfig?.trend_ema_filter ? [{ key: 'trend_ema', label: `趋势 EMA(${mConfig.trend_ema_filter.interval}/${mConfig.trend_ema_filter.period})`, children: mState.last_trend_ema ? positivePrice(mState.last_trend_ema) : '等待K线' }] : []),
+                    ...((mConfig?.stop_loss_cooldown_bars ?? 0) > 0 || (mState.cooldown_remaining_bars ?? 0) > 0 ? [{ key: 'sl_cooldown', label: '止损冷却剩余', children: `${mState.cooldown_remaining_bars ?? 0} 根 K 线` }] : []),
+                  ]} />
+                </Card>
+              ) : strategyType === 'trend' && tState ? (
+                <Card
+                  title={`CTA 趋势状态 · ${trendTemplateLabel(tConfig?.template.template)}${tConfig ? ` (${tConfig.kline_interval})` : ''}`}
+                  extra={<Tag color={tState.position_state === 'long' ? 'green' : tState.position_state === 'short' ? 'orange' : 'blue'}>{trendPositionStateLabel[tState.position_state] ?? tState.position_state}</Tag>}
+                >
+                  {tState.awaiting_post_resume_bar && (
+                    <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="防追高冷却中：等待恢复后首根 K 线收线确认后再评估新开仓信号" />
+                  )}
+                  {tState.last_signal && (
+                    <Alert type="info" showIcon style={{ marginBottom: 12 }} title={`最近信号：${tState.last_signal}`} />
+                  )}
+                  <Descriptions size="small" column={2} items={[
+                    { key: 'entry_price', label: '入场均价', children: tState.entry_price ? positivePrice(tState.entry_price) : '--' },
+                    { key: 'stop_loss', label: '初始硬止损', children: tState.stop_loss_price ? `${positivePrice(tState.stop_loss_price)}${tState.stop_order_algo_id ? ` (Algo #${tState.stop_order_algo_id})` : ''}` : '未设置' },
+                    { key: 'trailing_sl', label: '移动止损价', children: tState.trailing_stop_price ? positivePrice(tState.trailing_stop_price) : '未激活' },
+                    { key: 'extreme', label: '浮盈极值价', children: tState.trailing_extreme_price ? positivePrice(tState.trailing_extreme_price) : '--' },
+                    { key: 'atr', label: '最新 ATR', children: tState.latest_atr ? trimFractionZeros(tState.latest_atr) : '--' },
+                    ...(tConfig?.adx_filter || tState.latest_adx ? [{ key: 'adx', label: tConfig?.adx_filter ? `ADX(${tConfig.adx_filter.period}) 强度` : '最新 ADX', children: tState.latest_adx ? `${trimFractionZeros(tState.latest_adx)}${tConfig?.adx_filter ? ` (阈值 ≥ ${trimFractionZeros(tConfig.adx_filter.min_adx)})` : ''}` : '等待K线' }] : []),
+                    { key: 'cooldown', label: '信号冷却剩余', children: `${tState.cooldown_remaining} 根 K 线` },
+                    ...(tState.latest_donchian_high || tState.latest_donchian_low ? [{ key: 'donchian', label: '唐奇安上下轨', children: `${tState.latest_donchian_high ? positivePrice(tState.latest_donchian_high) : '--'} / ${tState.latest_donchian_low ? positivePrice(tState.latest_donchian_low) : '--'}` }] : []),
+                    ...(tState.latest_fast_ema || tState.latest_slow_ema ? [{ key: 'ema', label: '快 / 慢 EMA', children: `${tState.latest_fast_ema ? positivePrice(tState.latest_fast_ema) : '--'} / ${tState.latest_slow_ema ? positivePrice(tState.latest_slow_ema) : '--'}` }] : []),
+                    ...(tState.latest_supertrend ? [{ key: 'st', label: 'Supertrend', children: `${positivePrice(tState.latest_supertrend)} (${tState.latest_supertrend_dir ?? '--'})` }] : []),
+                  ]} />
+                </Card>
+              ) : (
+                <Card title="实时网格深度" extra={<span className="muted">价格 / {asset} · 数量</span>}><DepthChart snapshot={s} /></Card>
+              )}
+            </Col></Row>
           <Card title="仓位与策略明细" className="detail-card"><Descriptions column={{ xs: 1, sm: 2, lg: 3 }} items={[
-            { key: 'direction', label: '方向', children: <DirectionText direction={s.grid_config.direction} /> },
+            { key: 'direction', label: '方向', children: <DirectionText direction={strategyType === 'martingale' && mConfig ? mConfig.direction : strategyType === 'trend' && tConfig ? tConfig.direction : s.grid_config.direction} /> },
             { key: 'entry', label: '持仓均价', children: entryPriceText(s.position) },
             { key: 'liquidation', label: '预估强平价', children: positivePrice(s.position.liquidation_price) },
             { key: 'leverage', label: '杠杆', children: `${s.position.leverage}×` },
-            { key: 'interval', label: '网格间距', children: `${trimFractionZeros(s.grid_config.grid_interval)} ${asset}` },
-            { key: 'amount', label: '每格金额', children: `${trimFractionZeros(s.grid_config.order_amount_usdc)} ${asset}` },
+            ...(strategyType === 'martingale' && mConfig ? [
+              { key: 'base_order', label: '首单 / 安全单', children: `${trimFractionZeros(mConfig.base_order_usdc)} / ${trimFractionZeros(mConfig.safety_order_usdc)} ${asset}` },
+              { key: 'ladder', label: '梯队规则', children: `${trimFractionZeros(mConfig.price_deviation_pct)}% · ${trimFractionZeros(mConfig.step_scale)}x 间距 / ${trimFractionZeros(mConfig.volume_scale)}x 金额` },
+            ] : strategyType === 'trend' && tConfig ? [
+              { key: 'template', label: '趋势模板 / 周期', children: `${trendTemplateLabel(tConfig.template.template)} (${tConfig.kline_interval})` },
+              { key: 'sizing', label: '单笔定仓规则', children: tConfig.sizing.mode === 'fixed_notional' ? `固定 ${trimFractionZeros(tConfig.sizing.order_usdc)} ${asset}` : `ATR 风险 ${trimFractionZeros(tConfig.sizing.risk_usdc)} ${asset} (上限 ${trimFractionZeros(tConfig.sizing.max_position_usdc)})` },
+            ] : [
+              { key: 'interval', label: '网格间距', children: `${trimFractionZeros(s.grid_config.grid_interval)} ${asset}` },
+              { key: 'amount', label: '每格金额', children: `${trimFractionZeros(s.grid_config.order_amount_usdc)} ${asset}` },
+            ]),
             { key: 'commission', label: '累计手续费', children: nonQuoteCommissionTrades > 0 ? `${number(s.stats.total_commission, 4)} ${asset}（另 ${nonQuoteCommissionTrades} 笔其他币种）` : number(s.stats.total_commission, 4) },
             { key: 'cycles', label: '历史配对循环', children: s.stats.completed_cycles },
             { key: 'trades', label: '累计成交', children: s.stats.total_trades },
@@ -281,9 +375,9 @@ export default function PairDetail() {
             { key: 'available', label: '可用比例（按钱包余额）', children: ratioText(account?.ratio) },
           ]} /></Card>
         </> : null },
-        { key: 'orders', label: `挂单 (${s.active_orders.length})`, children: tab === 'orders' ? <Card><LazyTabTable label="挂单列表" activeTab={tab}><OrdersTable key={symbol} orders={s.active_orders} mark={s.ticker.mark_price} /></LazyTabTable></Card> : null },
-        { key: 'trades', label: '成交历史', children: tab === 'trades' ? <Card title="最近成交" extra={pair ? <HistoryActions key={pair.symbol} symbol={pair.symbol} /> : null}><Alert type="info" title={`此处展示当前模式的最近成交；导出和清理作用于 ${symbol ?? ''} 的全部模式。`} /><LazyTabTable label="成交历史" activeTab={tab}><TradesTable key={symbol} trades={trades} /></LazyTabTable></Card> : null },
-        { key: 'logs', label: '运行日志', children: tab === 'logs' ? <Card><LazyTabTable label="运行日志" activeTab={tab}><LogsTable key={symbol} logs={logs} /></LazyTabTable></Card> : null },
+        { key: 'orders', label: `挂单 (${s.active_orders.length})`, children: tab === 'orders' ? <Card><LazyTabTable label="挂单列表" activeTab={tab}><OrdersTable key={key} orders={s.active_orders} mark={s.ticker.mark_price} /></LazyTabTable></Card> : null },
+        { key: 'trades', label: '成交历史', children: tab === 'trades' ? <Card title="最近成交" extra={pair ? <HistoryActions key={key} symbol={pair.symbol} strategyId={pair.strategy_id} cacheKey={key} /> : null}><Alert type="info" title={`此处展示当前模式的最近成交；导出和清理作用于 ${symbol ?? ''} 的全部模式。`} /><LazyTabTable label="成交历史" activeTab={tab}><TradesTable key={key} trades={trades} /></LazyTabTable></Card> : null },
+        { key: 'logs', label: '运行日志', children: tab === 'logs' ? <Card><LazyTabTable label="运行日志" activeTab={tab}><LogsTable key={key} logs={logs} /></LazyTabTable></Card> : null },
       ]} />
     </>}
   </div>;

@@ -70,9 +70,9 @@ impl RuntimeHandle {
         let mut stops = self.early_stops.lock().await;
         for state in states {
             if state.is_retired()
-                || removing
-                    .as_deref()
-                    .is_some_and(|symbol| state.pair_scope() == Some(symbol))
+                || removing.as_deref().is_some_and(|key| {
+                    state.strategy_id() == key || state.pair_scope() == Some(key)
+                })
                 || stops
                     .iter()
                     .any(|(existing, _)| Arc::ptr_eq(existing, &state))
@@ -253,12 +253,12 @@ impl RuntimeHandle {
         anyhow::anyhow!("全局配置更新失败，已恢复原配置: {}", error)
     }
 
-    async fn send_command(
+    async fn send_command<T>(
         &self,
-        build: impl FnOnce(oneshot::Sender<Result<(), String>>) -> RuntimeCommand,
+        build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> RuntimeCommand,
         shutting_down_msg: &'static str,
         incomplete_msg: &'static str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<T> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(build(reply))
@@ -270,25 +270,48 @@ impl RuntimeHandle {
             .map_err(anyhow::Error::msg)
     }
 
-    pub(crate) async fn add_pair(&self, config: AppConfig) -> anyhow::Result<()> {
+    pub(crate) async fn add_strategy(&self, config: AppConfig) -> anyhow::Result<String> {
         self.send_command(
             |reply| RuntimeCommand::Add {
                 config: Box::new(config),
+                force_fresh_id: true,
                 reply,
             },
-            "程序正在退出，无法添加交易对",
-            "添加交易对未完成",
+            "程序正在退出，无法添加策略",
+            "添加策略未完成",
+        )
+        .await
+    }
+
+    pub(crate) async fn add_pair(&self, config: AppConfig) -> anyhow::Result<()> {
+        let _: String = self
+            .send_command(
+                |reply| RuntimeCommand::Add {
+                    config: Box::new(config),
+                    force_fresh_id: false,
+                    reply,
+                },
+                "程序正在退出，无法添加交易对",
+                "添加交易对未完成",
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_strategy(&self, id_or_symbol: String) -> anyhow::Result<()> {
+        self.send_command(
+            |reply| RuntimeCommand::Remove {
+                id_or_symbol,
+                reply,
+            },
+            "程序正在退出，无法移除策略",
+            "移除策略未完成",
         )
         .await
     }
 
     pub(crate) async fn remove_pair(&self, symbol: String) -> anyhow::Result<()> {
-        self.send_command(
-            |reply| RuntimeCommand::Remove { symbol, reply },
-            "程序正在退出，无法移除交易对",
-            "移除交易对未完成",
-        )
-        .await
+        self.remove_strategy(symbol).await
     }
 }
 

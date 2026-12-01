@@ -59,6 +59,7 @@ impl GridTradingEngine {
     fn collect_active_identity_observations(
         &self,
         scan: &SnapshotConflictScan<'_>,
+        leg_scope: crate::config::PositionLegScope,
         managed_slice: &[GridOrder],
         active: &HashMap<String, GridOrder>,
     ) -> Vec<(GridOrder, ObservedOrderIdentity)> {
@@ -83,7 +84,8 @@ impl GridTradingEngine {
                 && expected.side == current.side
                 && scan.restored_ids.contains(&current.client_order_id)
                 && scan.live_orders.iter().any(|found| {
-                    current.matches_exchange_identity(found) && !unresolved_filled_quantity(found)
+                    current.matches_exchange_identity_for_scope(found, leg_scope)
+                        && !unresolved_filled_quantity(found)
                 })
             {
                 continue;
@@ -154,6 +156,7 @@ impl GridTradingEngine {
     async fn scan_snapshot_conflicts<'a>(
         &self,
         scan: &SnapshotConflictScan<'a>,
+        leg_scope: crate::config::PositionLegScope,
         managed: &Result<Vec<GridOrder>>,
     ) -> DetectedSnapshotConflicts<'a> {
         // Inspect duplicate client IDs before building a map: collecting
@@ -187,7 +190,7 @@ impl GridTradingEngine {
             .cloned()
             .collect();
         let active_identity_observations =
-            self.collect_active_identity_observations(scan, managed_slice, &active);
+            self.collect_active_identity_observations(scan, leg_scope, managed_slice, &active);
         let (restore_orders, active_to_persist) =
             if !duplicates.is_empty() || !active_identity_observations.is_empty() {
                 Self::collect_snapshot_conflict_retention(
@@ -211,6 +214,7 @@ impl GridTradingEngine {
     fn snapshot_conflicts_require_block(
         &self,
         account_key: [u8; 32],
+        leg_scope: crate::config::PositionLegScope,
         restored_ids: &HashSet<String>,
         managed_failed: bool,
         detected: &DetectedSnapshotConflicts<'_>,
@@ -240,7 +244,8 @@ impl GridTradingEngine {
                         .get_conflict(account_key, id)
                         .is_some_and(|expected| {
                             expected.order_id.is_some()
-                                && expected.matches_exchange_identity(orders[0])
+                                && expected
+                                    .matches_exchange_identity_for_scope(orders[0], leg_scope)
                         })
                 {
                     return false;
@@ -371,10 +376,26 @@ impl GridTradingEngine {
         let saved_active = if active_to_persist.is_empty() {
             true
         } else {
+            let strategy_id = self.state.strategy_id().to_string();
+            let leg = self
+                .state
+                .config
+                .read()
+                .await
+                .grid
+                .direction
+                .leg_str()
+                .to_string();
             match self
                 .state
                 .db
-                .run_blocking(move |db| db.save_managed_orders_if_absent(&active_to_persist))
+                .run_blocking(move |db| {
+                    db.save_managed_orders_if_absent_for_strategy(
+                        &strategy_id,
+                        Some(&leg),
+                        &active_to_persist,
+                    )
+                })
                 .await
             {
                 Ok(()) => true,
@@ -427,16 +448,20 @@ impl GridTradingEngine {
         &mut self,
         scan: SnapshotConflictScan<'_>,
     ) -> Option<Option<Vec<GridOrder>>> {
+        let leg_scope = self.current_leg_scope().await;
         let managed = self.load_managed_orders(scan.symbol).await;
         if let Err(error) = &managed {
             error!("Could not verify snapshot order identities: {}", error);
         }
-        let detected = self.scan_snapshot_conflicts(&scan, &managed).await;
+        let detected = self
+            .scan_snapshot_conflicts(&scan, leg_scope, &managed)
+            .await;
         if detected.duplicates.is_empty() && detected.active_identity_observations.is_empty() {
             return Some(managed.ok());
         }
         let block = self.snapshot_conflicts_require_block(
             scan.account_key,
+            leg_scope,
             scan.restored_ids,
             managed.is_err(),
             &detected,

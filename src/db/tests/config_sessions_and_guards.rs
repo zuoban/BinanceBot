@@ -491,6 +491,9 @@ fn paper_ledger_accepts_first_mark_valuation_with_earlier_mark_timestamp() {
     };
     let initial_acc = AccountInfo::initial_paper("SOLUSDC", Some(initial_now));
     let fill = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "paper-open".into(),
         client_order_id: "cid-paper-open".into(),
         symbol: "SOLUSDC".into(),

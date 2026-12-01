@@ -34,6 +34,7 @@ async fn persisted_pause_actions_preserve_queued_resume_epoch() {
                 orig_qty: dec!(1),
                 executed_qty: dec!(0),
                 side: "BUY".into(),
+                position_side: Some("LONG".into()),
                 order_type: "LIMIT".into(),
                 time_in_force: "GTX".into(),
                 update_time: None,
@@ -254,7 +255,7 @@ async fn immediate_partial_submission_updates_position_before_publishing_remaind
     let mut engine = engine(db.clone(), &url).await;
     engine
         .position_cache
-        .get(&engine.client, "SOLUSDC")
+        .get(&engine.client, "SOLUSDC", "LONG")
         .await
         .unwrap();
     engine.account_cache.get(&engine.client).await.unwrap();
@@ -408,12 +409,15 @@ async fn closed_submission_gates_do_not_block_protective_opening_cancellation_or
                     continue;
                 }
                 let fake = Exchange::default();
+                fake.position_short
+                    .store(direction == GridDirection::Short, Ordering::SeqCst);
                 let db = database();
                 let (mut opening, mut accepted) = managed_price_fixture();
                 opening.side = direction.opening_side();
                 opening.quantity = dec!(1);
                 opening.amount_usdc = opening.price;
                 accepted.side = opening.side.as_str().into();
+                accepted.position_side = Some(direction.leg_str().into());
                 accepted.orig_qty = opening.quantity;
                 db.save_managed_order(&opening).unwrap();
                 fake.orders

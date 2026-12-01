@@ -24,15 +24,24 @@ use serde::Serialize;
 
 mod cli;
 mod data;
+pub(crate) mod martingale;
 mod sim;
 mod sim_window;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trend;
 
 pub use cli::{run_cli, BacktestArgs, DirectionArg};
 pub(crate) use data::{
     estimate_kline_count, fetch_klines_from_url_bounded, validate_kline_interval,
     MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
+};
+pub(crate) use martingale::{
+    run_martingale_with_curve, sweep_martingale, MartingaleBacktestParams, MartingaleSweepInput,
+    MartingaleSweepRow,
+};
+pub(crate) use trend::{
+    run_trend_with_curve, sweep_trend, TrendBacktestParams, TrendSweepInput, TrendSweepRow,
 };
 
 #[cfg(test)]
@@ -114,6 +123,14 @@ pub(crate) struct BacktestReport {
     pub(crate) final_price: Decimal,
     pub(crate) paused_at_ms: Option<i64>,
     pub(crate) pause_reason: Option<String>,
+    pub(crate) win_rate: Decimal,
+    pub(crate) profit_factor: Option<Decimal>,
+    pub(crate) rounds_or_trades: u64,
+    pub(crate) stop_loss_hits: u64,
+    pub(crate) total_maker_fees: Decimal,
+    pub(crate) total_taker_fees: Decimal,
+    pub(crate) buy_hold_return_pct: Decimal,
+    pub(crate) buy_hold_max_drawdown_pct: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -136,29 +153,15 @@ pub(crate) struct BacktestRunOutput {
     pub(crate) curve: Vec<BacktestCurvePoint>,
 }
 
-fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Result<()> {
-    let grid = &params.grid;
+pub(crate) fn validate_candles_basic(candles: &[Candle], rules: &SymbolRules) -> Result<()> {
     ensure!(!candles.is_empty(), "没有可回放的行情数据");
-    grid.validate()?;
-    if params.maker_fee_rate < Decimal::ZERO || params.maker_fee_rate >= Decimal::ONE {
-        bail!("maker_fee_rate 必须在 [0, 1) 范围内");
-    }
-    ensure!(params.capital > Decimal::ZERO, "参考资金必须大于 0");
-    ensure!(
-        params
-            .exit_floor_spacings
-            .is_none_or(|spacings| spacings >= Decimal::ZERO),
-        "平仓价下限不能为负"
-    );
-    params.rules.validate_grid_interval(grid.grid_interval)?;
     for pair in candles.windows(2) {
         ensure!(pair[0].time_ms <= pair[1].time_ms, "行情时间必须按升序排列");
     }
-    let rules = &params.rules;
     for candle in candles {
         ensure!(
             candle.high <= rules.max_price && candle.low >= rules.min_price,
-            "行情价格 {}–{} 超出交易规则的价格范围 {}–{}，网格档位会被全部过滤；请用 --symbol 读取交易所规则",
+            "行情价格 {}–{} 超出交易规则的价格范围 {}–{}，挂单档位会被全部过滤；请用 --symbol 读取交易所规则",
             candle.low,
             candle.high,
             rules.min_price,
@@ -172,6 +175,86 @@ fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Resu
             candle.time_ms
         );
     }
+    Ok(())
+}
+
+pub(crate) fn compute_buy_hold_benchmark(candles: &[Candle]) -> (Decimal, Decimal) {
+    let Some(first) = candles.first() else {
+        return (Decimal::ZERO, Decimal::ZERO);
+    };
+    let Some(last) = candles.last() else {
+        return (Decimal::ZERO, Decimal::ZERO);
+    };
+    if first.open <= Decimal::ZERO {
+        return (Decimal::ZERO, Decimal::ZERO);
+    }
+    let hundred = Decimal::ONE_HUNDRED;
+    let return_pct = (last.close - first.open)
+        .checked_div(first.open)
+        .map(|v| v.saturating_mul(hundred))
+        .unwrap_or(Decimal::ZERO)
+        .round_dp(2);
+    let mut peak = first.open;
+    let mut max_dd_pct = Decimal::ZERO;
+    for candle in candles {
+        for p in candle.path() {
+            if p > peak {
+                peak = p;
+            }
+            if peak > Decimal::ZERO {
+                let dd_pct = (peak - p)
+                    .checked_div(peak)
+                    .map(|v| v.saturating_mul(hundred))
+                    .unwrap_or(Decimal::ZERO);
+                if dd_pct > max_dd_pct {
+                    max_dd_pct = dd_pct;
+                }
+            }
+        }
+    }
+    (return_pct, max_dd_pct.round_dp(2))
+}
+
+pub(crate) fn compute_trade_metrics(
+    wins: u64,
+    total: u64,
+    gross_profit: Decimal,
+    gross_loss: Decimal,
+) -> (Decimal, Option<Decimal>) {
+    let win_rate = if total == 0 {
+        Decimal::ZERO
+    } else {
+        Decimal::from(wins)
+            .checked_div(Decimal::from(total))
+            .map(|r| r.saturating_mul(Decimal::ONE_HUNDRED))
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(2)
+    };
+    let profit_factor = if gross_loss > Decimal::ZERO {
+        gross_profit
+            .checked_div(gross_loss)
+            .map(|pf| pf.round_dp(2))
+    } else {
+        None
+    };
+    (win_rate, profit_factor)
+}
+
+fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Result<()> {
+    let grid = &params.grid;
+    validate_candles_basic(candles, &params.rules)?;
+    grid.validate()?;
+    if params.maker_fee_rate < Decimal::ZERO || params.maker_fee_rate >= Decimal::ONE {
+        bail!("maker_fee_rate 必须在 [0, 1) 范围内");
+    }
+    ensure!(params.capital > Decimal::ZERO, "参考资金必须大于 0");
+    ensure!(
+        params
+            .exit_floor_spacings
+            .is_none_or(|spacings| spacings >= Decimal::ZERO),
+        "平仓价下限不能为负"
+    );
+    params.rules.validate_grid_interval(grid.grid_interval)?;
     Ok(())
 }
 
@@ -309,7 +392,14 @@ fn run_internal(
         }
     }
 
-    let report = build_backtest_report(params, candles.len(), notional_sum, sim);
+    let (buy_hold_return_pct, buy_hold_max_drawdown_pct) = compute_buy_hold_benchmark(candles);
+    let report = build_backtest_report(
+        params,
+        candles.len(),
+        notional_sum,
+        sim,
+        (buy_hold_return_pct, buy_hold_max_drawdown_pct),
+    );
     let curve = match (raw_curve, max_curve_points) {
         (Some(points), Some(max_points)) => {
             downsample_curve(points, max_points, report.paused_at_ms)
@@ -329,6 +419,7 @@ fn build_backtest_report(
     candles_len: usize,
     notional_sum: Decimal,
     sim: Sim<'_>,
+    buy_hold: (Decimal, Decimal),
 ) -> BacktestReport {
     let net_realized = sim
         .realized
@@ -356,13 +447,20 @@ fn build_backtest_report(
         .checked_div(Decimal::from(candles_len))
         .unwrap_or(Decimal::MAX)
         .round_dp(2);
+    let (win_rate, profit_factor) = compute_trade_metrics(
+        sim.winning_trades,
+        sim.closing_trades,
+        sim.gross_profit,
+        sim.gross_loss,
+    );
+    let maker_fees = sim.fees.round_dp(4);
     BacktestReport {
         candles: candles_len,
         fills: sim.fills,
         buys: sim.buys,
         sells: sim.sells,
         realized_pnl: sim.realized.round_dp(4),
-        fees: sim.fees.round_dp(4),
+        fees: maker_fees,
         funding: sim.funding.round_dp(4),
         net_realized: net_realized.round_dp(4),
         unrealized_pnl: unrealized.round_dp(4),
@@ -377,6 +475,14 @@ fn build_backtest_report(
         final_price: sim.market,
         paused_at_ms: sim.paused.as_ref().map(|(time, _)| *time),
         pause_reason: sim.paused.map(|(_, reason)| reason),
+        win_rate,
+        profit_factor,
+        rounds_or_trades: sim.closing_trades,
+        stop_loss_hits: 0,
+        total_maker_fees: maker_fees,
+        total_taker_fees: Decimal::ZERO,
+        buy_hold_return_pct: buy_hold.0,
+        buy_hold_max_drawdown_pct: buy_hold.1,
     }
 }
 

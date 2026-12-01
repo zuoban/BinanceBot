@@ -20,6 +20,9 @@ pub(super) fn fixture() -> Arc<AppState> {
 
 pub(super) fn trade(id: &str, symbol: &str, mode: TradingMode, time: DateTime<Utc>) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("gb_b_{id}"),
         symbol: symbol.into(),
@@ -247,17 +250,11 @@ async fn failed_chart_reads_back_off_and_recover_without_caching_the_error_forev
     let now = test_time();
     let editor = rusqlite::Connection::open(&path).unwrap();
     editor
-        .execute(
-            "ALTER TABLE trade_hourly_rollups RENAME TO unavailable_trade_hourly_rollups",
-            [],
-        )
+        .execute("ALTER TABLE trades RENAME TO unavailable_trades", [])
         .unwrap();
     assert!(state.snapshot_at(now).await.hourly_trade_stats.is_none());
     editor
-        .execute(
-            "ALTER TABLE unavailable_trade_hourly_rollups RENAME TO trade_hourly_rollups",
-            [],
-        )
+        .execute("ALTER TABLE unavailable_trades RENAME TO trades", [])
         .unwrap();
     for offset in [800, 1600, 2400, 3200, 4000] {
         assert!(state

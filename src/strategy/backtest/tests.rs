@@ -854,3 +854,318 @@ async fn estimate_kline_count_and_bounded_fetch_enforce_candle_limits() {
     assert!(err.to_string().contains("K 线数量超过上限 (4)"));
     server.abort();
 }
+
+fn martingale_params(
+    configure: impl FnOnce(&mut crate::config::MartingaleConfig),
+) -> MartingaleBacktestParams {
+    let mut cfg = crate::config::MartingaleConfig {
+        base_order_usdc: dec!(100),
+        safety_order_usdc: dec!(100),
+        max_safety_orders: 3,
+        price_deviation_pct: dec!(2),
+        step_scale: dec!(1),
+        volume_scale: dec!(2),
+        active_safety_window: 3,
+        take_profit_pct: dec!(1.5),
+        trailing_tp_callback_pct: None,
+        stop_loss_pct: Some(dec!(12)),
+        auto_restart: true,
+        stop_after_stop_loss: true,
+        entry_rsi: None,
+        trend_ema_filter: None,
+        stop_loss_cooldown_bars: 0,
+        base_order_type: crate::config::MartingaleBaseOrderType::Market,
+        post_only_safety: true,
+        max_position_usdc: None,
+        min_liquidation_distance_pct: None,
+        direction: GridDirection::Long,
+    };
+    configure(&mut cfg);
+    MartingaleBacktestParams {
+        config: cfg,
+        rules: SymbolRules::default(),
+        maker_fee_rate: dec!(0.0002),
+        taker_fee_rate: dec!(0.0005),
+        slippage_bps: dec!(2),
+        funding_rate_8h: Decimal::ZERO,
+        capital: dec!(1000),
+    }
+}
+
+#[test]
+fn martingale_backtest_replays_safety_fills_tp_buy_hold_and_sweep() {
+    // 100 base -> dips to 98 (SO1) & 96 (SO2) -> rebounds to 101 TP -> auto_restart next round.
+    let candles = vec![
+        Candle {
+            time_ms: 0,
+            open: dec!(100),
+            high: dec!(100),
+            low: dec!(100),
+            close: dec!(100),
+        },
+        Candle {
+            time_ms: 60_000,
+            open: dec!(100),
+            high: dec!(100),
+            low: dec!(95.5),
+            close: dec!(96),
+        },
+        Candle {
+            time_ms: 120_000,
+            open: dec!(96),
+            high: dec!(101.5),
+            low: dec!(96),
+            close: dec!(101),
+        },
+    ];
+    let p = martingale_params(|_| {});
+    let out = run_martingale_with_curve(&p, &candles, 50).unwrap();
+    assert!(out.report.rounds_or_trades >= 1);
+    assert!(out.report.realized_pnl > Decimal::ZERO);
+    assert!(out.report.total_maker_fees > Decimal::ZERO);
+    assert!(out.report.total_taker_fees > Decimal::ZERO);
+    assert_eq!(out.report.win_rate, dec!(100));
+    assert_eq!(out.report.buy_hold_return_pct, dec!(1));
+    assert!(out.report.buy_hold_max_drawdown_pct > Decimal::ZERO);
+
+    // Sweep generates valid matrix rows and enforces combination limit.
+    let rows = sweep_martingale(
+        &p,
+        &MartingaleSweepInput {
+            price_deviation_pct: vec![dec!(1.5), dec!(2)],
+            step_scale: vec![dec!(1)],
+            volume_scale: vec![dec!(1.5)],
+            take_profit_pct: vec![dec!(1), dec!(1.5)],
+        },
+        &candles,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 4);
+
+    let too_many = sweep_martingale(
+        &p,
+        &MartingaleSweepInput {
+            price_deviation_pct: vec![dec!(1), dec!(1.5), dec!(2), dec!(2.5), dec!(3)],
+            step_scale: vec![dec!(1), dec!(1.2), dec!(1.5)],
+            volume_scale: vec![dec!(1), dec!(1.5)],
+            take_profit_pct: vec![dec!(1), dec!(1.5)],
+        },
+        &candles,
+    );
+    assert!(too_many.is_err());
+}
+
+#[test]
+fn martingale_backtest_stop_loss_and_rsi_filter_work() {
+    // Hard stop loss hits at 88 when stop_loss_pct=12% from base 100.
+    let sl_candles = ticks(&[dec!(100), dec!(98), dec!(96), dec!(87)]);
+    let sl_p = martingale_params(|c| {
+        c.stop_after_stop_loss = true;
+    });
+    let sl_out = run_martingale_with_curve(&sl_p, &sl_candles, 50).unwrap();
+    assert_eq!(sl_out.report.stop_loss_hits, 1);
+    assert!(sl_out.report.paused_at_ms.is_some());
+    assert!(sl_out.report.realized_pnl < Decimal::ZERO);
+
+    // Monotonic rally keeps RSI high so entry_rsi <= 30 blocks opening any round.
+    let rally: Vec<Candle> = (0..25)
+        .map(|i| Candle::tick(i as i64 * 60_000, dec!(100) + Decimal::from(i)))
+        .collect();
+    let rsi_p = martingale_params(|c| {
+        c.entry_rsi = Some(crate::config::RsiFilterConfig {
+            interval: "1m".into(),
+            period: 5,
+            threshold: dec!(30),
+        });
+    });
+    let rsi_out = run_martingale_with_curve(&rsi_p, &rally, 50).unwrap();
+    assert_eq!(rsi_out.report.fills, 0);
+}
+
+#[test]
+fn trend_backtest_replays_donchian_dual_ema_supertrend_buy_hold_and_sweep() {
+    use crate::config::{TrendConfig, TrendDirectionMode, TrendSizingMode, TrendTemplateConfig};
+
+    // 1. Donchian breakout & exit + Buy&Hold + sweep
+    let donchian_candles: Vec<Candle> = [
+        dec!(100),
+        dec!(101),
+        dec!(100),
+        dec!(105),
+        dec!(108),
+        dec!(110),
+        dec!(102),
+        dec!(97),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &px)| Candle {
+        time_ms: i as i64 * 60_000,
+        open: px,
+        high: px + dec!(1),
+        low: px - dec!(1),
+        close: px,
+    })
+    .collect();
+
+    let base = TrendBacktestParams {
+        config: TrendConfig {
+            direction: TrendDirectionMode::Both,
+            kline_interval: "1m".into(),
+            template: TrendTemplateConfig::Donchian {
+                entry_period: 2,
+                exit_period: 2,
+                filter_ema_period: None,
+            },
+            sizing: TrendSizingMode::FixedNotional {
+                order_usdc: dec!(200),
+            },
+            atr_period: 2,
+            stop_atr_mult: Some(dec!(2)),
+            trailing_activation_pct: Some(dec!(2)),
+            trailing_callback_pct: Some(dec!(2)),
+            trailing_atr_mult: None,
+            sl_update_debounce_pct: dec!(0.2),
+            max_position_usdc: Some(dec!(1000)),
+            min_liquidation_distance_pct: None,
+            adx_filter: None,
+        },
+        rules: SymbolRules::default(),
+        taker_fee_rate: dec!(0.0005),
+        slippage_bps: dec!(2),
+        funding_rate_8h: Decimal::ZERO,
+        capital: dec!(1000),
+    };
+    let out = run_trend_with_curve(&base, &donchian_candles, 50).unwrap();
+    assert!(out.report.fills >= 2);
+    assert!(out.report.total_taker_fees > Decimal::ZERO);
+    assert_eq!(out.report.total_maker_fees, Decimal::ZERO);
+    assert_eq!(out.report.buy_hold_return_pct, dec!(-3));
+
+    // DualEma and Supertrend also run cleanly over a trend->reversal wave.
+    let wave_candles: Vec<Candle> = (0..18)
+        .map(|i| {
+            let px = if i < 6 {
+                dec!(100) - Decimal::from(i)
+            } else if i < 12 {
+                dec!(95) + Decimal::from((i - 5) * 4)
+            } else {
+                dec!(119) - Decimal::from((i - 11) * 4)
+            };
+            Candle {
+                time_ms: i as i64 * 60_000,
+                open: px,
+                high: px + dec!(1),
+                low: px - dec!(1),
+                close: px,
+            }
+        })
+        .collect();
+
+    let mut ema_p = base.clone();
+    ema_p.config.template = TrendTemplateConfig::DualEma {
+        fast_period: 2,
+        slow_period: 5,
+        min_spread_pct: dec!(0.1),
+        cooldown_bars: 1,
+    };
+    let ema_out = run_trend_with_curve(&ema_p, &wave_candles, 50).unwrap();
+    assert!(ema_out.report.fills >= 2);
+
+    let mut st_p = base.clone();
+    st_p.config.template = TrendTemplateConfig::Supertrend {
+        atr_period: 3,
+        multiplier: dec!(1.5),
+        stop_mode: crate::config::SupertrendStopMode::TighterOfBoth,
+    };
+    let st_out = run_trend_with_curve(&st_p, &wave_candles, 50).unwrap();
+    assert!(st_out.report.fills >= 2);
+
+    // Sweep generates sorted rows and rejects > 24 combinations.
+    let sweep_rows = sweep_trend(
+        &base,
+        &TrendSweepInput {
+            primary_periods: vec![2, 3],
+            secondary_params: vec![dec!(2)],
+            stop_atr_mults: vec![dec!(2), dec!(2.5)],
+            trailing_atr_mults: vec![],
+        },
+        &wave_candles,
+    )
+    .unwrap();
+    assert_eq!(sweep_rows.len(), 4);
+    assert!(sweep_rows[0].report.net_total >= sweep_rows[3].report.net_total);
+
+    let too_many = sweep_trend(
+        &base,
+        &TrendSweepInput {
+            primary_periods: vec![2, 3, 4, 5, 6],
+            secondary_params: vec![dec!(2), dec!(3), dec!(4)],
+            stop_atr_mults: vec![dec!(2), dec!(2.5)],
+            trailing_atr_mults: vec![],
+        },
+        &wave_candles,
+    );
+    assert!(too_many.is_err());
+}
+
+#[test]
+fn martingale_backtest_trend_ema_filter_and_stop_loss_cooldown() {
+    // 1. 15m downtrend candles with 1h EMA(5): EMA warms up during decline and stays above price -> 0 fills.
+    let mut candles_15m = Vec::new();
+    for i in 0..48 {
+        let px = dec!(200) - Decimal::from(i);
+        candles_15m.push(Candle::tick(i as i64 * 900_000, px));
+    }
+    let ema_p = martingale_params(|c| {
+        c.trend_ema_filter = Some(crate::config::TrendEmaFilterConfig {
+            interval: "1h".into(),
+            period: 5,
+        });
+    });
+    let downtrend_out = run_martingale_with_curve(&ema_p, &candles_15m, 50).unwrap();
+    assert_eq!(downtrend_out.report.fills, 0);
+
+    // Reversal above 1h EMA(5) permits opening once closed 1h EMA < price.
+    for i in 48..72 {
+        let px = dec!(152) + Decimal::from((i - 47) * 4);
+        candles_15m.push(Candle::tick(i as i64 * 900_000, px));
+    }
+    let recovery_out = run_martingale_with_curve(&ema_p, &candles_15m, 50).unwrap();
+    assert!(recovery_out.report.buys >= 1);
+
+    // 2. Post-SL cooldown delays re-entry by N closed bars when stop_after_stop_loss = false.
+    let sl_candles = vec![
+        Candle::tick(0, dec!(100)),
+        Candle {
+            time_ms: 60_000,
+            open: dec!(100),
+            high: dec!(100),
+            low: dec!(85),
+            close: dec!(86), // SL triggers on bar 1 (base 100 -> SL 88)
+        },
+        Candle::tick(120_000, dec!(86)), // cooldown bar 1 (2 -> 1)
+        Candle::tick(180_000, dec!(86)), // cooldown bar 2 (1 -> 0) -> opens round 2 at close
+    ];
+    let cd_p = martingale_params(|c| {
+        c.stop_after_stop_loss = false;
+        c.stop_loss_cooldown_bars = 2;
+        c.stop_loss_pct = Some(dec!(12));
+    });
+    let no_cd_p = martingale_params(|c| {
+        c.stop_after_stop_loss = false;
+        c.stop_loss_cooldown_bars = 0;
+        c.stop_loss_pct = Some(dec!(12));
+    });
+    let with_cd = run_martingale_with_curve(&cd_p, &sl_candles, 50).unwrap();
+    let without_cd = run_martingale_with_curve(&no_cd_p, &sl_candles, 50).unwrap();
+    // Without cooldown: round 2 opens right after SL on bar 1 close; with cooldown=2 it skips bar 1 close & bar 2 close and opens on bar 3 close.
+    // Even clearer: over 2 candles ([bar 0, bar 1 SL]), with cooldown=2 buys only round 1, without cooldown buys round 2 too!
+    let with_cd_short = run_martingale_with_curve(&cd_p, &sl_candles[..3], 50).unwrap();
+    let without_cd_short = run_martingale_with_curve(&no_cd_p, &sl_candles[..3], 50).unwrap();
+    assert_eq!(with_cd_short.report.stop_loss_hits, 1);
+    assert!(with_cd_short.report.final_position.is_zero());
+    assert!(!without_cd_short.report.final_position.is_zero());
+    assert!(!with_cd.report.final_position.is_zero());
+    assert!(!without_cd.report.final_position.is_zero());
+}

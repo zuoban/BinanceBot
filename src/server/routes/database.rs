@@ -60,23 +60,37 @@ struct DatabaseClearResponse {
 
 pub(super) async fn single_pair_export_handler(
     State(state): State<Arc<AppState>>,
-    Path(symbol): Path<String>,
+    Path(id_or_symbol): Path<String>,
 ) -> Response {
-    if state.config.read().await.exchange.symbol != symbol {
+    let (strategy_id, symbol) = {
+        let config = state.config.read().await;
+        (
+            config.resolved_strategy_id(),
+            config.exchange.symbol.clone(),
+        )
+    };
+    if strategy_id != id_or_symbol && symbol != id_or_symbol {
         return StatusCode::NOT_FOUND.into_response();
     }
-    export_symbol(&state, symbol).await
+    export_strategy(&state, strategy_id, symbol).await
 }
 
 pub(super) async fn single_pair_clear_handler(
     State(state): State<Arc<AppState>>,
-    Path(symbol): Path<String>,
+    Path(id_or_symbol): Path<String>,
     payload: Json<ClearTradeHistoryRequest>,
 ) -> Response {
-    if state.config.read().await.exchange.symbol != symbol {
+    let (strategy_id, symbol) = {
+        let config = state.config.read().await;
+        (
+            config.resolved_strategy_id(),
+            config.exchange.symbol.clone(),
+        )
+    };
+    if strategy_id != id_or_symbol && symbol != id_or_symbol {
         return StatusCode::NOT_FOUND.into_response();
     }
-    clear_symbol(&state, symbol, payload.0, None)
+    clear_strategy(&state, strategy_id, symbol, payload.0, None)
         .await
         .into_response()
 }
@@ -93,15 +107,23 @@ pub(super) async fn dispatch_managed_database_pair(
 }
 
 pub(super) async fn scoped_export_handler(State(state): State<Arc<AppState>>) -> Response {
-    let symbol = state.config.read().await.exchange.symbol.clone();
-    export_symbol(&state, symbol).await
+    let (strategy_id, symbol) = {
+        let config = state.config.read().await;
+        (
+            config.resolved_strategy_id(),
+            config.exchange.symbol.clone(),
+        )
+    };
+    export_strategy(&state, strategy_id, symbol).await
 }
 
-async fn export_symbol(state: &AppState, symbol: String) -> Response {
+async fn export_strategy(state: &AppState, strategy_id: String, symbol: String) -> Response {
     database_export_response(
         state
             .db
-            .run_blocking(move |db| db.export_analysis_snapshot_file_for_symbol(&symbol))
+            .run_blocking(move |db| {
+                db.export_analysis_snapshot_file_for_strategy(&strategy_id, &symbol)
+            })
             .await,
     )
 }
@@ -111,9 +133,16 @@ pub(super) async fn scoped_clear_handler(
     membership: Option<Extension<MembershipGuard>>,
     Json(payload): Json<ClearTradeHistoryRequest>,
 ) -> (StatusCode, Json<ApiResponse<ClearTradeHistoryResponse>>) {
-    let symbol = state.config.read().await.exchange.symbol.clone();
-    clear_symbol(
+    let (strategy_id, symbol) = {
+        let config = state.config.read().await;
+        (
+            config.resolved_strategy_id(),
+            config.exchange.symbol.clone(),
+        )
+    };
+    clear_strategy(
         &state,
+        strategy_id,
         symbol,
         payload,
         membership.map(|Extension(guard)| guard),
@@ -121,8 +150,9 @@ pub(super) async fn scoped_clear_handler(
     .await
 }
 
-async fn clear_symbol(
+async fn clear_strategy(
     state: &Arc<AppState>,
+    strategy_id: String,
     symbol: String,
     payload: ClearTradeHistoryRequest,
     membership_guard: Option<MembershipGuard>,
@@ -130,11 +160,11 @@ async fn clear_symbol(
     if !payload.confirm {
         return status_err(
             StatusCode::BAD_REQUEST,
-            "请确认清理当前币种所有模式的成交历史",
+            "请确认清理当前策略所有模式的成交历史",
         );
     }
     match state
-        .clear_symbol_trade_history(symbol, membership_guard)
+        .clear_strategy_trade_history(strategy_id, symbol, membership_guard)
         .await
     {
         Ok((deleted_trades, snapshot)) => (

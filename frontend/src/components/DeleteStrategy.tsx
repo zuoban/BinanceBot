@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { App, Input } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
-import { api, ApiError, errorMessage } from '../lib/api';
+import { api, ApiError, errorMessage, strategyKey } from '../lib/api';
 import { useAsyncLock, useMountedRef } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { invalidateStrategyQueries } from '../lib/queries';
@@ -36,11 +36,20 @@ export function useDeleteStrategy(resetKey?: unknown) {
       if (!accepted || !mounted.current) return false;
       // Engine shutdown can take 30 seconds, with additional time for failure recovery and persistence.
       deleteStarted = true;
-      await api(`/api/pairs/${encodeURIComponent(pair.symbol)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }), timeoutMs: 90_000 });
+      const deleteUrl = pair.strategy_id
+        ? `/api/strategies/${encodeURIComponent(pair.strategy_id)}`
+        : `/api/pairs/${encodeURIComponent(pair.symbol)}`;
+      const key = strategyKey(pair);
+      await api(deleteUrl, { method: 'DELETE', body: JSON.stringify({ confirm: true }), timeoutMs: 90_000 });
       message.success('策略已删除，历史记录保留');
-      controls.clearResult(pair.symbol);
-      client.removeQueries({ queryKey: ['snapshot', pair.symbol] });
-      client.removeQueries({ queryKey: ['config', pair.symbol] });
+      controls.clearResult(key);
+      if (key !== pair.symbol) controls.clearResult(pair.symbol);
+      client.removeQueries({ queryKey: ['snapshot', key] });
+      client.removeQueries({ queryKey: ['config', key] });
+      if (key !== pair.symbol) {
+        client.removeQueries({ queryKey: ['snapshot', pair.symbol] });
+        client.removeQueries({ queryKey: ['config', pair.symbol] });
+      }
       void invalidateStrategyQueries(client, { accounts: true, history: 'reset' });
       return true;
     } catch (error) {

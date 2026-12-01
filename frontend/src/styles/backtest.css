@@ -3,8 +3,21 @@
   container: backtest-page / inline-size;
   max-width: 1240px;
 }
+.backtest-header-actions {
+  justify-content: flex-end;
+}
 .backtest-import-select {
   min-width: 210px;
+}
+.backtest-preset-modal {
+  display: grid;
+  gap: 12px;
+}
+.backtest-preset-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }
 .backtest-disclaimer {
   margin-bottom: var(--space-5);
@@ -192,6 +205,10 @@
   .backtest-preset-btn {
     min-height: var(--control-touch);
     padding: 4px 14px;
+  }
+  .backtest-header-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
   .backtest-import-select {
     width: 100%;

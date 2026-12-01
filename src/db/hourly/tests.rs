@@ -12,6 +12,9 @@ fn timestamp(value: &str) -> DateTime<Utc> {
 
 fn trade(id: &str, at: DateTime<Utc>, verified: bool) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("order-{id}"),
         symbol: "SOLUSDC".into(),

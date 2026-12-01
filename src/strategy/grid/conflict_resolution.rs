@@ -11,11 +11,13 @@ impl GridTradingEngine {
         conflicts: &[GridOrder],
         live_orders: &[BinanceOrderResponse],
     ) -> bool {
+        let leg_scope = self.current_leg_scope().await;
         let mut discovered = false;
         for expected in conflicts {
             for found in live_orders {
                 if found.client_order_id == expected.client_order_id
-                    && (expected.order_id.is_none() || !expected.matches_exchange_identity(found))
+                    && (expected.order_id.is_none()
+                        || !expected.matches_exchange_identity_for_scope(found, leg_scope))
                 {
                     self.track_identity_conflict(expected, found);
                     discovered = true;
@@ -58,13 +60,14 @@ impl GridTradingEngine {
         {
             return None;
         }
+        let leg_scope = self.current_leg_scope().await;
         let compatible = self
             .state
             .active_orders
             .read()
             .await
             .get(&expected.client_order_id)
-            .is_none_or(|order| order.matches_exchange_identity(&verified));
+            .is_none_or(|order| order.matches_exchange_identity_for_scope(&verified, leg_scope));
         if !compatible {
             self.report_reconciliation_state(true).await;
             return None;
@@ -100,8 +103,9 @@ impl GridTradingEngine {
             self.report_reconciliation_state(true).await;
             return None;
         };
+        let leg_scope = self.current_leg_scope().await;
         let unknown_id = expected.order_id.is_none();
-        let identity_matches = expected.matches_exchange_identity(&found);
+        let identity_matches = expected.matches_exchange_identity_for_scope(&found, leg_scope);
         if unknown_id || !identity_matches {
             self.track_identity_conflict(expected, &found);
             if !self
@@ -139,6 +143,7 @@ impl GridTradingEngine {
 
     fn apply_verified_conflict_to_snapshot(
         expected: &GridOrder,
+        leg_scope: crate::config::PositionLegScope,
         verified: VerifiedConflictObservations,
         live_orders: &mut Vec<BinanceOrderResponse>,
         corrected_terminal: &mut HashMap<String, BinanceOrderResponse>,
@@ -170,7 +175,7 @@ impl GridTradingEngine {
             .fold((false, true), |(_, consistent), order| {
                 (
                     true,
-                    consistent && expected.matches_exchange_identity(order),
+                    consistent && expected.matches_exchange_identity_for_scope(order, leg_scope),
                 )
             });
         matching.then_some(seen)
@@ -210,8 +215,10 @@ impl GridTradingEngine {
             self.report_reconciliation_state(true).await;
             return None;
         }
+        let leg_scope = self.current_leg_scope().await;
         let Some(seen) = Self::apply_verified_conflict_to_snapshot(
             &expected,
+            leg_scope,
             verified,
             live_orders,
             corrected_terminal,

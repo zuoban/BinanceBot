@@ -236,7 +236,7 @@ async fn malformed_open_price_blocks_without_replacing_durable_order_and_recover
                 Json(json!([{"orderId":123,"clientOrderId":"gb_price_update",
                     "symbol":"SOLUSDC","status":"NEW",
                     "price":if corrected.load(Ordering::SeqCst) {"102.375"} else {"not-a-price"},
-                    "origQty":"1.25","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"}]))
+                    "origQty":"1.25","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
             }
         }
     }));

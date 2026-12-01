@@ -64,6 +64,9 @@ fn consume_failure(counter: &AtomicUsize) -> bool {
 
 async fn pair_exchange_server(fake: PairExchange) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
+            .route("/fapi/v1/positionSide/dual", get(|| async {
+                Json(serde_json::json!({"dualSidePosition": true}))
+            }))
             .route("/fapi/v1/time", get(|| async {
                 Json(serde_json::json!({"serverTime": Utc::now().timestamp_millis()}))
             }))
@@ -78,7 +81,10 @@ async fn pair_exchange_server(fake: PairExchange) -> (String, tokio::task::JoinH
                 if consume_failure(&fake.fail_position) {
                     return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
                 }
-                (axum::http::StatusCode::OK, Json(serde_json::json!([{"symbol":"SOLUSDC","positionAmt":"0","entryPrice":"0","markPrice":"100","unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}])))
+                (axum::http::StatusCode::OK, Json(serde_json::json!([
+                    {"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"0","entryPrice":"0","markPrice":"100","unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"},
+                    {"symbol":"SOLUSDC","positionSide":"SHORT","positionAmt":"0","entryPrice":"0","markPrice":"100","unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}
+                ])))
             }))
             .route("/fapi/v2/account", get(|| async {
                 Json(serde_json::json!({"totalWalletBalance":"10000","totalMarginBalance":"10000","totalUnrealizedProfit":"0","availableBalance":"10000","assets":[{"asset":"USDC","walletBalance":"10000","marginBalance":"10000","availableBalance":"10000","unrealizedProfit":"0"}]}))
@@ -165,6 +171,7 @@ async fn pair_exchange_server(fake: PairExchange) -> (String, tokio::task::JoinH
                         orig_qty: query["quantity"].parse().unwrap(),
                         executed_qty: dec!(0),
                         side: query["side"].clone(),
+                        position_side: query.get("positionSide").cloned().or_else(|| Some("LONG".into())),
                         order_type: "LIMIT".into(),
                         time_in_force: "GTX".into(),
                         update_time: None,
@@ -225,6 +232,8 @@ async fn pair_exchange_server(fake: PairExchange) -> (String, tokio::task::JoinH
                     struct WireBatchOrder {
                         symbol: String,
                         side: String,
+                        #[serde(rename = "positionSide", default)]
+                        position_side: Option<String>,
                         price: Decimal,
                         quantity: Decimal,
                         #[serde(rename = "newClientOrderId")]
@@ -255,6 +264,7 @@ async fn pair_exchange_server(fake: PairExchange) -> (String, tokio::task::JoinH
                             orig_qty: item.quantity,
                             executed_qty: dec!(0),
                             side: item.side,
+                            position_side: item.position_side.or_else(|| Some("LONG".into())),
                             order_type: "LIMIT".into(),
                             time_in_force: item.time_in_force,
                             update_time: None,
@@ -305,6 +315,9 @@ fn pending_pair_fixture() -> (AppConfig, Arc<Database>, GridOrder) {
     };
     let intent = new_pair_intent(&parent, OrderSide::Sell, dec!(101), dec!(1));
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: format!("grid:{}", parent.client_order_id),
         client_order_id: parent.client_order_id,
         symbol: parent.symbol,

@@ -9,7 +9,7 @@ use crate::types::*;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -56,6 +56,7 @@ mod snapshot_identities;
 mod window;
 mod window_prune;
 
+use crate::strategy::core::{ExecutionContext, HedgeModeCheckResult, LegSyncFailure};
 use account_sync::build_sync_timer;
 #[cfg(test)]
 use account_sync::live_sync_freshness;
@@ -80,6 +81,7 @@ const TIME_SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const USER_DATA_COALESCE_DELAY: Duration = Duration::from_millis(50);
 
 pub struct GridTradingEngine {
+    core: ExecutionContext,
     state: Arc<AppState>,
     client: Arc<BinanceFuturesClient>,
     account_cache: Arc<AccountCache>,
@@ -156,7 +158,14 @@ impl GridTradingEngine {
             .try_read()
             .map(|c| c.exchange.sync_interval_secs.max(1))
             .unwrap_or(5);
+        let core = ExecutionContext::new(
+            state.clone(),
+            account_cache.clone(),
+            position_cache.clone(),
+            market_cache.clone(),
+        );
         Self {
+            core,
             state,
             client,
             account_cache,
@@ -209,6 +218,10 @@ impl GridTradingEngine {
     #[cfg(test)]
     pub(crate) fn set_user_data_rx(&mut self, rx: watch::Receiver<u64>) {
         self.user_data_rx = Some(rx);
+    }
+
+    pub(super) async fn current_leg_scope(&self) -> crate::config::PositionLegScope {
+        self.state.config.read().await.leg_scope()
     }
 
     pub(super) async fn pause_trading(&self) {
@@ -305,12 +318,24 @@ impl GridTradingEngine {
 
         Box::pin(self.seed_initial_market_snapshot(&symbol, is_paper)).await?;
 
-        // Reconcile restored orders only after the exchange prerequisites are ready.
-        if !is_paper && (!self.sync_account_and_position().await || !self.sync_live_orders().await)
-        {
-            return Err(anyhow!(
-                "Could not reconcile Binance account and managed orders at startup"
-            ));
+        // Verify Hedge Mode & reconcile restored orders after the exchange prerequisites are ready.
+        if !is_paper {
+            match self.core.verify_hedge_mode(&self.client, true, true).await {
+                HedgeModeCheckResult::Verified => {}
+                HedgeModeCheckResult::NotHedgeMode => {
+                    return Err(anyhow!(crate::exchange::model::HEDGE_MODE_REQUIRED_ERROR));
+                }
+                HedgeModeCheckResult::Unavailable(detail) => {
+                    return Err(anyhow!(
+                        "Could not verify Binance hedge position mode: {detail}"
+                    ));
+                }
+            }
+            if !self.sync_account_and_position().await || !self.sync_live_orders().await {
+                return Err(anyhow!(
+                    "Could not reconcile Binance account and managed orders at startup"
+                ));
+            }
         }
 
         Ok(())

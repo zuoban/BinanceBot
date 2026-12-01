@@ -156,6 +156,9 @@ pub(super) fn fixture_with_unresponsive_engine(
                         BotControlAction::Reverse { reply, .. } => {
                             let _ = reply.send(Ok(()));
                         }
+                        BotControlAction::CloseRound { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
                         BotControlAction::GlobalRiskCancel => {}
                     }
                 }

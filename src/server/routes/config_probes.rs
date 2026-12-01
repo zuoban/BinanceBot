@@ -4,8 +4,8 @@ use crate::runtime::RuntimeHandle;
 use crate::server::state::AppState;
 use crate::strategy::SymbolRules;
 use crate::types::{
-    BotControlAction, UpdateConfigPayload, UpdateGlobalConfigPayload, WebConfigView,
-    WebGlobalConfigView,
+    BotControlAction, CreatedStrategyView, UpdateConfigPayload, UpdateGlobalConfigPayload,
+    WebConfigView, WebGlobalConfigView,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -14,19 +14,84 @@ use std::future::Future;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+async fn build_new_strategy_config(
+    handle: &RuntimeHandle,
+    payload: UpdateConfigPayload,
+) -> anyhow::Result<AppConfig> {
+    anyhow::ensure!(
+        !payload.has_global_updates(),
+        "连接和通知设置请在全局设置中保存"
+    );
+    let saved = handle.db.load_saved_config().await?;
+    let mut defaults = AppConfig::default();
+    crate::config::GlobalConfig::from_app(&saved).apply_to(&mut defaults);
+    match payload
+        .strategy_type
+        .unwrap_or(crate::config::StrategyType::Grid)
+    {
+        crate::config::StrategyType::Grid => {}
+        crate::config::StrategyType::Martingale => {
+            let martingale = payload
+                .martingale_config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("创建马丁格尔策略时必须提供 martingale_config"))?;
+            defaults.grid.direction = martingale.direction;
+            defaults.strategy = Some(crate::config::StrategyConfig::Martingale(martingale));
+        }
+        crate::config::StrategyType::Trend => {
+            let trend = payload
+                .trend_config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("创建 CTA 趋势策略时必须提供 trend_config"))?;
+            defaults.grid.direction = trend.direction.default_grid_direction();
+            defaults.strategy = Some(crate::config::StrategyConfig::Trend(trend));
+        }
+    }
+    apply_config_payload(defaults, payload)
+}
+
+pub(super) async fn add_strategy_handler(
+    State(handle): State<RuntimeHandle>,
+    Json(payload): Json<UpdateConfigPayload>,
+) -> Json<ApiResponse<CreatedStrategyView>> {
+    let result = async {
+        let config = build_new_strategy_config(&handle, payload).await?;
+        let symbol = config.exchange.symbol.clone();
+        let strategy_type = config.strategy_type();
+        let strategy_id = handle.add_strategy(config).await?;
+        Ok::<_, anyhow::Error>(CreatedStrategyView {
+            strategy_id,
+            symbol,
+            strategy_type,
+        })
+    }
+    .await;
+    match result {
+        Ok(created) => json_ok_msg(created, "策略已添加并保存，保持暂停；检查配置后手动恢复"),
+        Err(error) => json_err(error.to_string()),
+    }
+}
+
+pub(super) async fn remove_strategy_handler(
+    State(handle): State<RuntimeHandle>,
+    Path(id_or_symbol): Path<String>,
+    Json(payload): Json<ClearTradeHistoryRequest>,
+) -> Json<ApiResponse<String>> {
+    if !payload.confirm {
+        return json_err("请确认移除策略；移除前须平仓，历史记录会保留");
+    }
+    match handle.remove_strategy(id_or_symbol.clone()).await {
+        Ok(()) => json_ok_msg(id_or_symbol, "策略已移除，历史记录保留"),
+        Err(error) => json_err(error.to_string()),
+    }
+}
+
 pub(super) async fn add_pair_handler(
     State(handle): State<RuntimeHandle>,
     Json(payload): Json<UpdateConfigPayload>,
 ) -> Json<ApiResponse<String>> {
     let result = async {
-        anyhow::ensure!(
-            !payload.has_global_updates(),
-            "连接和通知设置请在全局设置中保存"
-        );
-        let saved = handle.db.load_saved_config().await?;
-        let mut defaults = AppConfig::default();
-        crate::config::GlobalConfig::from_app(&saved).apply_to(&mut defaults);
-        let config = apply_config_payload(defaults, payload)?;
+        let config = build_new_strategy_config(&handle, payload).await?;
         let symbol = config.exchange.symbol.clone();
         handle.add_pair(config).await?;
         Ok::<_, anyhow::Error>(symbol)
@@ -251,8 +316,11 @@ pub(super) async fn get_config_handler(
 pub(super) fn pair_config_version(config: &AppConfig, instance: u128) -> String {
     crate::db::config_version(&(
         instance,
+        &config.strategy_id,
+        &config.strategy_name,
         &config.exchange,
         &config.grid,
+        &config.strategy,
         &config.telegram,
         &config.ntfy,
         config.global_max_position_notional,
@@ -293,6 +361,9 @@ fn web_config_view(config: &AppConfig, instance: u128, rules: &SymbolRules) -> W
 
     WebConfigView {
         config_version: pair_config_version(config, instance),
+        strategy_id: config.resolved_strategy_id(),
+        strategy_type: config.strategy_type(),
+        strategy_name: config.strategy_name.clone(),
         symbol: config.exchange.symbol.clone(),
         direction: config.grid.direction,
         grid_interval: config.grid.grid_interval,
@@ -317,7 +388,9 @@ fn web_config_view(config: &AppConfig, instance: u128, rules: &SymbolRules) -> W
         max_position_usdc: config.grid.max_position_usdc,
         pause_on_max_position: config.grid.pause_on_max_position,
         cancel_opening_on_max_position: config.grid.cancel_opening_on_max_position,
-        min_liquidation_distance_pct: config.grid.min_liquidation_distance_pct,
+        min_liquidation_distance_pct: config.summary().min_liquidation_distance_pct,
+        martingale_config: config.martingale_config().cloned(),
+        trend_config: config.trend_config().cloned(),
         tick_size: positive_rule(rules.tick_size),
         step_size: positive_rule(rules.step_size),
         min_qty: positive_rule(rules.min_qty),
@@ -337,27 +410,94 @@ pub(super) fn apply_config_payload(
         !payload.is_testnet.unwrap_or(false),
         "测试网模式已移除，运行模式由 API Key 决定"
     );
+    if let Some(strategy_type) = payload.strategy_type {
+        anyhow::ensure!(
+            strategy_type == current_config.strategy_type(),
+            "当前阶段暂不支持修改已有策略类型"
+        );
+    }
+    if let Some(strategy_name) = payload.strategy_name {
+        current_config.strategy_name = crate::config::normalized_strategy_name(Some(strategy_name));
+    }
     current_config.exchange.symbol = payload.symbol.trim().to_uppercase();
-    if let Some(direction) = payload.direction {
-        current_config.grid.direction = direction;
+    match current_config.strategy_type() {
+        crate::config::StrategyType::Grid => {
+            anyhow::ensure!(
+                payload.martingale_config.is_none() && payload.trend_config.is_none(),
+                "网格策略不支持修改其他策略配置字段"
+            );
+            if let Some(direction) = payload.direction {
+                current_config.grid.direction = direction;
+            }
+            current_config.grid.grid_interval = payload.grid_interval;
+            current_config.grid.order_amount_usdc = payload.order_amount_usdc;
+            current_config.grid.buy_window = payload.buy_window;
+            current_config.grid.sell_window = payload.sell_window;
+            if let Some(post_only) = payload.post_only {
+                current_config.grid.post_only = post_only;
+            }
+            current_config.grid.min_price = payload.min_price;
+            current_config.grid.max_price = payload.max_price;
+            current_config.grid.max_position_usdc = payload.max_position_usdc;
+            if let Some(enabled) = payload.pause_on_max_position {
+                current_config.grid.pause_on_max_position = enabled;
+            }
+            if let Some(enabled) = payload.cancel_opening_on_max_position {
+                current_config.grid.cancel_opening_on_max_position = enabled;
+            }
+            current_config.grid.min_liquidation_distance_pct = payload.min_liquidation_distance_pct;
+            if current_config.strategy.is_some() {
+                current_config.strategy =
+                    Some(crate::config::StrategyConfig::Grid(current_config.grid));
+            }
+        }
+        crate::config::StrategyType::Martingale => {
+            anyhow::ensure!(
+                payload.trend_config.is_none(),
+                "马丁格尔策略不支持修改 CTA 趋势配置字段"
+            );
+            let mut martingale = payload
+                .martingale_config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("马丁格尔策略必须提供 martingale_config"))?;
+            if let Some(existing) = current_config.martingale_config() {
+                anyhow::ensure!(
+                    martingale.direction == existing.direction,
+                    "马丁格尔策略不允许直接切换做多/做空方向，请新建对应方向策略"
+                );
+            }
+            if payload.min_liquidation_distance_pct.is_some()
+                && martingale.min_liquidation_distance_pct.is_none()
+            {
+                martingale.min_liquidation_distance_pct = payload.min_liquidation_distance_pct;
+            }
+            current_config.grid.direction = martingale.direction;
+            current_config.strategy = Some(crate::config::StrategyConfig::Martingale(martingale));
+        }
+        crate::config::StrategyType::Trend => {
+            anyhow::ensure!(
+                payload.martingale_config.is_none(),
+                "CTA 趋势策略不支持修改马丁格尔配置字段"
+            );
+            let mut trend = payload
+                .trend_config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("CTA 趋势策略必须提供 trend_config"))?;
+            if let Some(existing) = current_config.trend_config() {
+                anyhow::ensure!(
+                    trend.direction == existing.direction,
+                    "CTA 趋势策略不支持直接切换仓位方向模式，请新建对应方向策略"
+                );
+            }
+            if payload.min_liquidation_distance_pct.is_some()
+                && trend.min_liquidation_distance_pct.is_none()
+            {
+                trend.min_liquidation_distance_pct = payload.min_liquidation_distance_pct;
+            }
+            current_config.grid.direction = trend.direction.default_grid_direction();
+            current_config.strategy = Some(crate::config::StrategyConfig::Trend(trend));
+        }
     }
-    current_config.grid.grid_interval = payload.grid_interval;
-    current_config.grid.order_amount_usdc = payload.order_amount_usdc;
-    current_config.grid.buy_window = payload.buy_window;
-    current_config.grid.sell_window = payload.sell_window;
-    if let Some(post_only) = payload.post_only {
-        current_config.grid.post_only = post_only;
-    }
-    current_config.grid.min_price = payload.min_price;
-    current_config.grid.max_price = payload.max_price;
-    current_config.grid.max_position_usdc = payload.max_position_usdc;
-    if let Some(enabled) = payload.pause_on_max_position {
-        current_config.grid.pause_on_max_position = enabled;
-    }
-    if let Some(enabled) = payload.cancel_opening_on_max_position {
-        current_config.grid.cancel_opening_on_max_position = enabled;
-    }
-    current_config.grid.min_liquidation_distance_pct = payload.min_liquidation_distance_pct;
 
     let mut global = crate::config::GlobalConfig::from_app(&current_config);
     let global_update = UpdateGlobalConfigPayload {

@@ -46,6 +46,7 @@ impl Database {
     ) -> Result<()> {
         self.save_initial_order_response_rows(
             account,
+            "",
             symbol,
             &[],
             false,
@@ -55,9 +56,10 @@ impl Database {
         )
     }
 
-    pub(crate) fn save_initial_order_response_snapshot(
+    pub(crate) fn save_initial_order_response_snapshot_for_strategy(
         &self,
         account: [u8; 32],
+        strategy_id: &str,
         symbol: &str,
         observations: &[(
             String,
@@ -69,6 +71,7 @@ impl Database {
     ) -> Result<()> {
         self.save_initial_order_response_rows(
             account,
+            strategy_id,
             symbol,
             identities,
             true,
@@ -81,6 +84,7 @@ impl Database {
     fn save_initial_order_response_rows<'a>(
         &self,
         account: [u8; 32],
+        strategy_id: &str,
         symbol: &str,
         identities: &[(GridOrder, crate::types::ObservedOrderIdentity)],
         deduplicate_snapshot: bool,
@@ -95,7 +99,7 @@ impl Database {
     ) -> Result<()> {
         let mut conn = self.lock_connection("save_initial_order_responses");
         let tx = super::immediate_tx(&mut conn)?;
-        Self::save_identity_observation_rows(&tx, account, identities)?;
+        Self::save_identity_observation_rows(&tx, account, strategy_id, identities)?;
         let observations: Vec<_> = observations
             .into_iter()
             .map(|(client_id, obs_id, batch_id, resp)| {
@@ -109,11 +113,17 @@ impl Database {
             })
             .collect::<Result<_>>()?;
         let duplicate_snapshot = deduplicate_snapshot
-            && is_duplicate_response_snapshot(&tx, account, symbol, &observations)?;
+            && is_duplicate_response_snapshot(&tx, account, strategy_id, symbol, &observations)?;
         let duplicate_query = deduplicate_snapshot
-            && is_duplicate_single_response_query(&tx, account, symbol, &observations)?;
+            && is_duplicate_single_response_query(
+                &tx,
+                account,
+                strategy_id,
+                symbol,
+                &observations,
+            )?;
         if !duplicate_snapshot && !duplicate_query {
-            insert_initial_order_response_rows(&tx, account, symbol, &observations)?;
+            insert_initial_order_response_rows(&tx, account, strategy_id, symbol, &observations)?;
         }
         tx.commit()?;
         Ok(())
@@ -127,23 +137,45 @@ impl Database {
         client_order_id: &str,
     ) -> Result<Vec<crate::exchange::BinanceOrderResponse>> {
         Ok(self
-            .load_initial_order_response_timeline(account, symbol, client_order_id)?
+            .load_initial_order_response_timeline_for_strategy(
+                account,
+                "",
+                symbol,
+                client_order_id,
+            )?
             .into_iter()
             .map(|(_, response)| response)
             .collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_initial_order_response_timeline(
         &self,
         account: [u8; 32],
         symbol: &str,
         client_order_id: &str,
     ) -> Result<Vec<(String, crate::exchange::BinanceOrderResponse)>> {
+        self.load_initial_order_response_timeline_for_strategy(account, "", symbol, client_order_id)
+    }
+
+    pub(crate) fn load_initial_order_response_timeline_for_strategy(
+        &self,
+        account: [u8; 32],
+        strategy_id: &str,
+        symbol: &str,
+        client_order_id: &str,
+    ) -> Result<Vec<(String, crate::exchange::BinanceOrderResponse)>> {
         let conn = self.lock_read_connection("load_initial_order_responses");
-        let mut statement = conn.prepare_cached("SELECT batch_id, response_json FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3 ORDER BY rowid")?;
-        let rows = statement.query_map(params![&account[..], symbol, client_order_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let mut statement = conn.prepare_cached(
+            "SELECT batch_id, response_json FROM initial_order_responses
+             WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3
+               AND (?4 = '' OR strategy_id = ?4 OR strategy_id = '')
+             ORDER BY rowid",
+        )?;
+        let rows = statement.query_map(
+            params![&account[..], symbol, client_order_id, strategy_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
         let mut responses = Vec::new();
         for row in rows {
             let (batch_id, json) = row?;
@@ -152,9 +184,10 @@ impl Database {
         Ok(responses)
     }
 
-    pub(crate) fn delete_order_evidence_groups(
+    pub(crate) fn delete_order_evidence_groups_for_strategy(
         &self,
         account: [u8; 32],
+        strategy_id: &str,
         symbol: &str,
         client_ids: &[String],
     ) -> Result<()> {
@@ -164,20 +197,29 @@ impl Database {
         let mut conn = self.lock_connection("delete_order_evidence_groups");
         let tx = super::immediate_tx(&mut conn)?;
         {
-            let mut initial = tx.prepare_cached("DELETE FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3")?;
-            let mut observations = tx.prepare_cached("DELETE FROM order_identity_observations WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3")?;
+            let mut initial = tx.prepare_cached(
+                "DELETE FROM initial_order_responses
+                 WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3
+                   AND (?4 = '' OR strategy_id = ?4 OR strategy_id = '')",
+            )?;
+            let mut observations = tx.prepare_cached(
+                "DELETE FROM order_identity_observations
+                 WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3
+                   AND (?4 = '' OR strategy_id = ?4 OR strategy_id = '')",
+            )?;
             for id in client_ids {
-                initial.execute(params![&account[..], symbol, id])?;
-                observations.execute(params![&account[..], symbol, id])?;
+                initial.execute(params![&account[..], symbol, id, strategy_id])?;
+                observations.execute(params![&account[..], symbol, id, strategy_id])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    pub(crate) fn save_terminal_order_disagreement(
+    pub(crate) fn save_terminal_order_disagreement_for_strategy(
         &self,
         account: [u8; 32],
+        strategy_id: &str,
         symbol: &str,
         client_order_id: &str,
         first: &crate::exchange::BinanceOrderResponse,
@@ -185,18 +227,22 @@ impl Database {
     ) -> Result<()> {
         let conn = self.lock_connection("save_terminal_order_disagreement");
         conn.prepare_cached(
-            "INSERT INTO terminal_order_disagreements (account_key, expected_symbol, client_order_id, first_json, conflicting_json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(account_key, expected_symbol, client_order_id, first_json, conflicting_json) DO NOTHING",
+            "INSERT INTO terminal_order_disagreements (account_key, expected_symbol, client_order_id, first_json, conflicting_json, strategy_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_key, expected_symbol, client_order_id, first_json, conflicting_json) DO NOTHING",
         )?
         .execute(params![
             &account[..],
             symbol,
             client_order_id,
             serde_json::to_string(first)?,
-            serde_json::to_string(conflicting)?
+            serde_json::to_string(conflicting)?,
+            strategy_id
         ])?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_terminal_order_disagreements(
         &self,
         account: [u8; 32],
@@ -208,18 +254,34 @@ impl Database {
             crate::exchange::BinanceOrderResponse,
         )>,
     > {
-        let conn = self.lock_read_connection("load_terminal_order_disagreements");
-        load_terminal_order_disagreements_on(&conn, account, symbol)
+        self.load_terminal_order_disagreements_for_strategy(account, "", symbol)
     }
 
-    pub(crate) fn save_identity_observations(
+    pub(crate) fn load_terminal_order_disagreements_for_strategy(
         &self,
         account: [u8; 32],
+        strategy_id: &str,
+        symbol: &str,
+    ) -> Result<
+        Vec<(
+            String,
+            crate::exchange::BinanceOrderResponse,
+            crate::exchange::BinanceOrderResponse,
+        )>,
+    > {
+        let conn = self.lock_read_connection("load_terminal_order_disagreements");
+        load_terminal_order_disagreements_for_strategy_on(&conn, account, strategy_id, symbol)
+    }
+
+    pub(crate) fn save_identity_observations_for_strategy(
+        &self,
+        account: [u8; 32],
+        strategy_id: &str,
         records: &[(GridOrder, crate::types::ObservedOrderIdentity)],
     ) -> Result<()> {
         let mut conn = self.lock_connection("save_identity_observations");
         let tx = super::immediate_tx(&mut conn)?;
-        Self::save_identity_observation_rows(&tx, account, records)?;
+        Self::save_identity_observation_rows(&tx, account, strategy_id, records)?;
         tx.commit()?;
         Ok(())
     }
@@ -227,10 +289,14 @@ impl Database {
     fn save_identity_observation_rows(
         tx: &rusqlite::Transaction<'_>,
         account: [u8; 32],
+        strategy_id: &str,
         records: &[(GridOrder, crate::types::ObservedOrderIdentity)],
     ) -> Result<()> {
         let mut statement = tx.prepare_cached(
-            "INSERT INTO order_identity_observations (account_key, client_order_id, expected_symbol, observed_client_order_id, observed_symbol, observed_side, observed_order_id, expected_json, observed_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(account_key,client_order_id,expected_symbol,observed_client_order_id,observed_symbol,observed_side,observed_order_id) DO UPDATE SET expected_json=excluded.expected_json, observed_json=excluded.observed_json",
+            "INSERT INTO order_identity_observations (account_key, client_order_id, expected_symbol, observed_client_order_id, observed_symbol, observed_side, observed_order_id, expected_json, observed_json, strategy_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(account_key,client_order_id,expected_symbol,observed_client_order_id,observed_symbol,observed_side,observed_order_id)
+             DO UPDATE SET expected_json=excluded.expected_json, observed_json=excluded.observed_json, strategy_id=COALESCE(NULLIF(excluded.strategy_id, ''), order_identity_observations.strategy_id)",
         )?;
         for (expected, observed) in records {
             statement.execute(params![
@@ -242,7 +308,8 @@ impl Database {
                 observed.side,
                 observed.order_id,
                 serde_json::to_string(expected)?,
-                serde_json::to_string(observed)?
+                serde_json::to_string(observed)?,
+                strategy_id,
             ])?;
         }
         Ok(())
@@ -255,17 +322,35 @@ impl Database {
         expected: &GridOrder,
         observed: &crate::types::ObservedOrderIdentity,
     ) -> Result<()> {
-        self.save_identity_observations(account, &[(expected.clone(), observed.clone())])
+        self.save_identity_observations_for_strategy(
+            account,
+            "",
+            &[(expected.clone(), observed.clone())],
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn load_identity_observations(
         &self,
         account: [u8; 32],
         symbol: &str,
     ) -> Result<Vec<(GridOrder, crate::types::ObservedOrderIdentity)>> {
+        self.load_identity_observations_for_strategy(account, "", symbol)
+    }
+
+    pub(crate) fn load_identity_observations_for_strategy(
+        &self,
+        account: [u8; 32],
+        strategy_id: &str,
+        symbol: &str,
+    ) -> Result<Vec<(GridOrder, crate::types::ObservedOrderIdentity)>> {
         let conn = self.lock_read_connection("load_identity_observations");
-        let mut stmt = conn.prepare_cached("SELECT expected_json, observed_json FROM order_identity_observations WHERE account_key=?1 AND expected_symbol=?2")?;
-        let rows = stmt.query_map(params![&account[..], symbol], |row| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT expected_json, observed_json FROM order_identity_observations
+             WHERE account_key=?1 AND expected_symbol=?2
+               AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '')",
+        )?;
+        let rows = stmt.query_map(params![&account[..], symbol, strategy_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut observations = Vec::new();
@@ -280,9 +365,10 @@ impl Database {
     }
 }
 
-pub(super) fn load_terminal_order_disagreements_on(
+pub(super) fn load_terminal_order_disagreements_for_strategy_on(
     conn: &Connection,
     account: [u8; 32],
+    strategy_id: &str,
     symbol: &str,
 ) -> Result<
     Vec<(
@@ -292,9 +378,11 @@ pub(super) fn load_terminal_order_disagreements_on(
     )>,
 > {
     let mut stmt = conn.prepare_cached(
-        "SELECT client_order_id, first_json, conflicting_json FROM terminal_order_disagreements WHERE account_key=?1 AND expected_symbol=?2",
+        "SELECT client_order_id, first_json, conflicting_json FROM terminal_order_disagreements
+         WHERE account_key=?1 AND expected_symbol=?2
+           AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '')",
     )?;
-    let rows = stmt.query_map(params![&account[..], symbol], |row| {
+    let rows = stmt.query_map(params![&account[..], symbol, strategy_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -316,11 +404,13 @@ pub(super) fn load_terminal_order_disagreements_on(
 fn insert_initial_order_response_rows(
     tx: &Connection,
     account: [u8; 32],
+    strategy_id: &str,
     symbol: &str,
     observations: &[SerializedObservation<'_>],
 ) -> Result<()> {
     let mut statement = tx.prepare_cached(
-        "INSERT INTO initial_order_responses (account_key, expected_symbol, client_order_id, observed_client_order_id, observed_symbol, observed_side, observed_order_id, response_json, observation_id, batch_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(observation_id) DO NOTHING",
+        "INSERT INTO initial_order_responses (account_key, expected_symbol, client_order_id, observed_client_order_id, observed_symbol, observed_side, observed_order_id, response_json, observation_id, batch_id, strategy_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(observation_id) DO NOTHING",
     )?;
     for (client_order_id, observation_id, batch_id, response, json) in observations {
         let inserted = statement.execute(params![
@@ -333,7 +423,8 @@ fn insert_initial_order_response_rows(
             response.order_id,
             json,
             observation_id,
-            batch_id
+            batch_id,
+            strategy_id
         ])?;
         if inserted == 0 {
             let matches: bool = tx
@@ -358,6 +449,7 @@ fn insert_initial_order_response_rows(
 fn is_duplicate_response_snapshot(
     tx: &Connection,
     account: [u8; 32],
+    strategy_id: &str,
     symbol: &str,
     observations: &[SerializedObservation<'_>],
 ) -> Result<bool> {
@@ -369,9 +461,13 @@ fn is_duplicate_response_snapshot(
     }
     let last_batch: Option<String> = tx
         .prepare_cached(
-            "SELECT batch_id FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND batch_id GLOB 'snapshot:*' ORDER BY rowid DESC LIMIT 1",
+            "SELECT batch_id FROM initial_order_responses
+             WHERE account_key=?1 AND expected_symbol=?2
+               AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '')
+               AND batch_id GLOB 'snapshot:*'
+             ORDER BY rowid DESC LIMIT 1",
         )?
-        .query_row(params![&account[..], symbol], |row| row.get(0))
+        .query_row(params![&account[..], symbol, strategy_id], |row| row.get(0))
         .optional()?;
     let Some(last_batch) = last_batch
         .filter(|batch| batch.starts_with("snapshot:") && batch.as_str() != observations[0].2)
@@ -379,12 +475,17 @@ fn is_duplicate_response_snapshot(
         return Ok(false);
     };
     let mut statement = tx.prepare_cached(
-        "SELECT client_order_id, response_json FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND batch_id=?3 ORDER BY rowid",
+        "SELECT client_order_id, response_json FROM initial_order_responses
+         WHERE account_key=?1 AND expected_symbol=?2
+           AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '')
+           AND batch_id=?4
+         ORDER BY rowid",
     )?;
     let previous: Vec<(String, String)> = statement
-        .query_map(params![&account[..], symbol, last_batch], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
+        .query_map(
+            params![&account[..], symbol, strategy_id, last_batch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     if previous.len() != observations.len() {
         return Ok(false);
@@ -402,6 +503,7 @@ fn is_duplicate_response_snapshot(
 fn is_duplicate_single_response_query(
     tx: &Connection,
     account: [u8; 32],
+    strategy_id: &str,
     symbol: &str,
     observations: &[SerializedObservation<'_>],
 ) -> Result<bool> {
@@ -414,7 +516,12 @@ fn is_duplicate_single_response_query(
     }
     let previous: Option<(String, String)> = tx
         .prepare_cached(
-            "SELECT batch_id, response_json FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3 AND observed_client_order_id=?4 AND observed_symbol=?5 AND observed_side=?6 AND observed_order_id=?7 ORDER BY rowid DESC LIMIT 1",
+            "SELECT batch_id, response_json FROM initial_order_responses
+             WHERE account_key=?1 AND expected_symbol=?2 AND client_order_id=?3
+               AND observed_client_order_id=?4 AND observed_symbol=?5
+               AND observed_side=?6 AND observed_order_id=?7
+               AND (?8 = '' OR strategy_id = ?8 OR strategy_id = '')
+             ORDER BY rowid DESC LIMIT 1",
         )?
         .query_row(
             params![
@@ -424,7 +531,8 @@ fn is_duplicate_single_response_query(
                 response.client_order_id,
                 response.symbol,
                 response.side,
-                response.order_id
+                response.order_id,
+                strategy_id
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -440,10 +548,11 @@ fn is_duplicate_single_response_query(
     }
     let safe: bool = tx
         .prepare_cached(
-            "SELECT (SELECT count(*) FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND batch_id=?3)=1 AND NOT EXISTS(SELECT 1 FROM initial_order_responses WHERE observation_id=?4 OR (account_key=?1 AND expected_symbol=?2 AND batch_id=?5))",
+            "SELECT (SELECT count(*) FROM initial_order_responses WHERE account_key=?1 AND expected_symbol=?2 AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '') AND batch_id=?4)=1
+             AND NOT EXISTS(SELECT 1 FROM initial_order_responses WHERE observation_id=?5 OR (account_key=?1 AND expected_symbol=?2 AND (?3 = '' OR strategy_id = ?3 OR strategy_id = '') AND batch_id=?6))",
         )?
         .query_row(
-            params![&account[..], symbol, previous_batch, observation_id, batch_id],
+            params![&account[..], symbol, strategy_id, previous_batch, observation_id, batch_id],
             |row| row.get(0),
         )?;
     Ok(safe)

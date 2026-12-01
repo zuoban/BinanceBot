@@ -1,8 +1,14 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-pub(super) const ONE_WAY_POSITION_ERROR: &str =
-    "策略仅支持币安单向持仓模式，请先将账户设置为单向持仓";
+pub(crate) const HEDGE_MODE_REQUIRED_ERROR: &str =
+    "策略仅支持币安双向持仓模式（Hedge Mode），请先在币安合约设置中切换为双向持仓后再恢复";
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BinancePositionModeResponse {
+    #[serde(rename = "dualSidePosition")]
+    pub(crate) dual_side_position: bool,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct BinanceServerTime {
@@ -117,6 +123,8 @@ pub(crate) struct BinanceOrderResponse {
     #[serde(rename = "executedQty")]
     pub(crate) executed_qty: Decimal,
     pub(crate) side: String,
+    #[serde(rename = "positionSide", default)]
+    pub(crate) position_side: Option<String>,
     #[serde(rename = "type")]
     pub(crate) order_type: String,
     #[serde(rename = "timeInForce")]
@@ -198,10 +206,19 @@ impl BinanceOrderResponse {
 
     #[must_use]
     #[inline]
+    pub(crate) fn matches_leg(&self, leg: crate::config::PositionLegScope) -> bool {
+        self.position_side
+            .as_deref()
+            .is_some_and(|ps| leg.matches_exchange_side(ps))
+    }
+
+    #[must_use]
+    #[inline]
     pub(crate) fn matches_identity(&self, other: &Self) -> bool {
         self.client_order_id == other.client_order_id
             && self.symbol == other.symbol
             && self.side == other.side
+            && self.position_side == other.position_side
             && self.order_id == other.order_id
     }
 
@@ -261,6 +278,36 @@ pub(crate) struct Binance24hrTicker {
     pub(crate) volume: Decimal,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HedgeSymbolPositions {
+    pub(crate) long: Option<BinancePositionRisk>,
+    pub(crate) short: Option<BinancePositionRisk>,
+}
+
+impl HedgeSymbolPositions {
+    #[must_use]
+    pub(crate) fn for_leg(&self, leg: &str) -> Option<&BinancePositionRisk> {
+        if leg.eq_ignore_ascii_case("LONG") {
+            self.long.as_ref()
+        } else if leg.eq_ignore_ascii_case("SHORT") {
+            self.short.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_dual_nonzero(&self) -> bool {
+        self.long
+            .as_ref()
+            .is_some_and(|p| !p.position_amt.is_zero())
+            && self
+                .short
+                .as_ref()
+                .is_some_and(|p| !p.position_amt.is_zero())
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub(crate) struct BinancePositionRisk {
     pub(crate) symbol: String,
@@ -288,6 +335,7 @@ impl BinancePositionRisk {
     ) -> crate::types::PositionInfo {
         crate::types::PositionInfo {
             symbol: self.symbol,
+            position_side: self.position_side,
             size: self.position_amt,
             entry_price: self.entry_price,
             mark_price: self.mark_price,
@@ -304,7 +352,7 @@ impl BinancePositionRisk {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct BinanceAccountAsset {
     pub(crate) asset: String,
     #[serde(rename = "walletBalance")]
@@ -332,6 +380,130 @@ impl BinanceAccountInfoResponse {
             .iter()
             .filter(|asset| symbol.ends_with(&asset.asset))
             .max_by_key(|asset| asset.asset.len())
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BinanceAlgoOrderResponse {
+    #[serde(rename = "algoId")]
+    pub(crate) algo_id: i64,
+    #[serde(rename = "clientAlgoId", default)]
+    pub(crate) client_algo_id: String,
+    pub(crate) symbol: String,
+    pub(crate) side: String,
+    #[serde(rename = "positionSide", default)]
+    pub(crate) position_side: Option<String>,
+    #[serde(rename = "algoStatus", default)]
+    pub(crate) algo_status: String,
+    #[serde(rename = "orderType", alias = "type", default)]
+    pub(crate) order_type: String,
+    #[serde(rename = "triggerPrice", default)]
+    pub(crate) trigger_price: Decimal,
+    #[serde(default)]
+    pub(crate) quantity: Decimal,
+    #[serde(rename = "closePosition", default)]
+    pub(crate) close_position: bool,
+    #[serde(rename = "workingType", default)]
+    pub(crate) working_type: String,
+    #[serde(rename = "actualOrderId", default)]
+    pub(crate) actual_order_id: Option<String>,
+    #[serde(rename = "actualPrice", default)]
+    pub(crate) actual_price: Option<Decimal>,
+    #[serde(rename = "updateTime", default)]
+    pub(crate) update_time: Option<i64>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl BinanceAlgoOrderResponse {
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        self.algo_status == "NEW"
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_triggered(&self) -> bool {
+        matches!(self.algo_status.as_str(), "TRIGGERED" | "FINISHED")
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self.algo_status.as_str(),
+            "TRIGGERED" | "CANCELED" | "EXPIRED" | "REJECTED" | "FINISHED"
+        )
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn matches_leg(&self, leg: crate::config::PositionLegScope) -> bool {
+        self.position_side
+            .as_deref()
+            .is_some_and(|ps| leg.matches_exchange_side(ps))
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BinanceKlineRow(pub(crate) crate::types::KlineBar);
+
+impl<'de> Deserialize<'de> for BinanceKlineRow {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BinanceKlineRow;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Binance kline array [open_time, open, high, low, close, volume, close_time, ...]")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                use serde::de::Error;
+                let open_time_ms: i64 = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let open: Decimal = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let high: Decimal = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let low: Decimal = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                let close: Decimal = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(4, &self))?;
+                let volume: Decimal = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(5, &self))?;
+                let close_time_ms: i64 = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(6, &self))?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(BinanceKlineRow(crate::types::KlineBar {
+                    open_time_ms,
+                    close_time_ms,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    is_closed: true,
+                }))
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
     }
 }
 

@@ -11,6 +11,9 @@ async fn cancelled_cleanup_preserves_membership(path: &str, payload: Value, scop
     let states = handle.states.read().await.clone();
     for (index, state) in states.iter().enumerate() {
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("cancelled-cleanup-{index}"),
             client_order_id: format!("gb_cancelled_cleanup_{index}"),
             symbol: state.pair_scope().unwrap().into(),

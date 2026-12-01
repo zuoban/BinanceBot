@@ -1,6 +1,6 @@
 import { formatDecimal, parseSignedDecimal } from './decimal';
 import { number } from './format';
-import type { GridConfig } from './types';
+import type { GridConfig, MartingaleConfig, StrategyType, TrendConfig } from './types';
 
 export const MAX_WEB_BACKTEST_DAYS = 365;
 export const MAX_WEB_BACKTEST_CANDLES = 45_000;
@@ -56,6 +56,7 @@ export function formatFundingImpact(funding: string): { text: string; tone: 'pos
 }
 
 export interface BacktestRoutePrefill {
+  strategy_type?: StrategyType;
   symbol?: string;
   direction?: GridConfig['direction'];
   grid_interval?: string;
@@ -67,11 +68,15 @@ export interface BacktestRoutePrefill {
   max_position_usdc?: string | null;
   pause_on_max_position?: boolean;
   cancel_opening_on_max_position?: boolean;
+  min_liquidation_distance_pct?: string | null;
+  martingale_config?: MartingaleConfig;
+  trend_config?: TrendConfig;
 }
 
 export function buildBacktestPrefillFromGrid(config: Partial<GridConfig>): BacktestRoutePrefill {
   const symbol = config.symbol?.trim().toUpperCase();
   return {
+    strategy_type: 'grid',
     symbol: symbol || undefined,
     direction: config.direction,
     grid_interval: config.grid_interval != null && config.grid_interval !== '' ? String(config.grid_interval) : undefined,
@@ -83,5 +88,26 @@ export function buildBacktestPrefillFromGrid(config: Partial<GridConfig>): Backt
     max_position_usdc: config.max_position_usdc ? String(config.max_position_usdc) : null,
     pause_on_max_position: Boolean(config.pause_on_max_position),
     cancel_opening_on_max_position: Boolean(config.cancel_opening_on_max_position),
+    min_liquidation_distance_pct: config.min_liquidation_distance_pct ? String(config.min_liquidation_distance_pct) : null,
+  };
+}
+
+export function buildBacktestPrefillFromMartingale(symbolInput: string | undefined, config: MartingaleConfig): BacktestRoutePrefill {
+  const symbol = symbolInput?.trim().toUpperCase();
+  return {
+    strategy_type: 'martingale',
+    symbol: symbol || undefined,
+    direction: config.direction,
+    martingale_config: config,
+  };
+}
+
+export function buildBacktestPrefillFromTrend(symbolInput: string | undefined, config: TrendConfig): BacktestRoutePrefill {
+  const symbol = symbolInput?.trim().toUpperCase();
+  return {
+    strategy_type: 'trend',
+    symbol: symbol || undefined,
+    direction: config.direction === 'SHORT' ? 'SHORT' : 'LONG',
+    trend_config: config,
   };
 }

@@ -60,6 +60,7 @@ const TRADE_ANALYSIS_TABLES: &[&str] = &[
     "trade_hourly_rollup_state",
     "trade_pnl_rollup_state",
 ];
+#[cfg(test)]
 const SYMBOL_SCOPED_ANALYSIS_TABLES: &[&str] = &[
     "trades",
     "scoped_grid_stats",
@@ -267,6 +268,9 @@ impl Database {
                 .into_iter()
                 .map(
                     |((mode, symbol), rollup)| crate::snapshots::DailyTradeGroup {
+                        strategy_id: None,
+                        strategy_type: None,
+                        position_side: None,
                         symbol,
                         mode: TradingMode::from_db(&mode),
                         buy_count: rollup.buys,
@@ -366,6 +370,7 @@ impl Database {
         finish_temp_export(dir, path, snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) fn export_analysis_snapshot_file_for_symbol(
         &self,
         symbol: &str,
@@ -374,6 +379,30 @@ impl Database {
         let (dir, path, snapshot) =
             self.analysis_snapshot_file_with_tables(TRADE_ANALYSIS_TABLES)?;
         for table in SYMBOL_SCOPED_ANALYSIS_TABLES {
+            snapshot.execute(
+                &format!("DELETE FROM {table} WHERE symbol != ?1"),
+                params![symbol],
+            )?;
+        }
+        snapshot.execute_batch("VACUUM;")?;
+        finish_temp_export(dir, path, snapshot)
+    }
+
+    pub(crate) fn export_analysis_snapshot_file_for_strategy(
+        &self,
+        strategy_id: &str,
+        symbol: &str,
+    ) -> Result<ExportedAnalysisFile> {
+        let _export = self.try_analysis_export()?;
+        let (dir, path, snapshot) =
+            self.analysis_snapshot_file_with_tables(TRADE_ANALYSIS_TABLES)?;
+        for table in ["trades", "scoped_grid_stats", "execution_frontiers"] {
+            snapshot.execute(
+                &format!("DELETE FROM {table} WHERE COALESCE(strategy_id, '') != ?1"),
+                params![strategy_id],
+            )?;
+        }
+        for table in ["trade_hourly_rollups", "trade_pnl_rollups"] {
             snapshot.execute(
                 &format!("DELETE FROM {table} WHERE symbol != ?1"),
                 params![symbol],

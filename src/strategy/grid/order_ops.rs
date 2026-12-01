@@ -16,20 +16,14 @@ impl GridTradingEngine {
     }
 
     pub(super) async fn insert_paper_order(&self, order: &mut GridOrder) -> bool {
-        let mut active_orders = self.state.active_orders.write().await;
-        if self.state.is_shutting_down() {
-            return false;
-        }
-        order.order_id = Some(rand::random::<i64>().saturating_abs());
-        active_orders.insert(order.client_order_id.clone(), order.clone());
-        true
+        crate::strategy::core::PaperBroker::insert_order(&self.state, order).await
     }
 
-    pub(super) async fn load_managed_orders(&self, symbol: &str) -> Result<Vec<GridOrder>> {
-        let symbol = symbol.to_string();
+    pub(super) async fn load_managed_orders(&self, _symbol: &str) -> Result<Vec<GridOrder>> {
+        let strategy_id = self.state.strategy_id().to_string();
         self.state
             .db
-            .run_blocking(move |db| db.load_managed_orders(&symbol))
+            .run_blocking(move |db| db.load_managed_orders_for_strategy(&strategy_id))
             .await
     }
 
@@ -45,16 +39,40 @@ impl GridTradingEngine {
 
     pub(super) async fn save_managed_order(&self, order: &GridOrder) -> Result<()> {
         let order = order.clone();
+        let strategy_id = self.state.strategy_id().to_string();
+        let leg = self
+            .state
+            .config
+            .read()
+            .await
+            .grid
+            .direction
+            .leg_str()
+            .to_string();
         self.state
             .db
-            .run_blocking(move |db| db.save_managed_order(&order))
+            .run_blocking(move |db| {
+                db.save_managed_order_for_strategy(&strategy_id, Some(&leg), &order)
+            })
             .await
     }
 
     pub(super) async fn save_managed_orders(&self, orders: Vec<GridOrder>) -> Result<()> {
+        let strategy_id = self.state.strategy_id().to_string();
+        let leg = self
+            .state
+            .config
+            .read()
+            .await
+            .grid
+            .direction
+            .leg_str()
+            .to_string();
         self.state
             .db
-            .run_blocking(move |db| db.save_managed_orders(&orders))
+            .run_blocking(move |db| {
+                db.save_managed_orders_for_strategy(&strategy_id, Some(&leg), &orders)
+            })
             .await
     }
 
@@ -368,6 +386,9 @@ impl GridTradingEngine {
         let trade = TradeRecord {
             trade_id: format!("{trade_prefix}:{}", order.client_order_id),
             client_order_id: order.client_order_id.clone(),
+            strategy_id: Some(config.resolved_strategy_id()),
+            strategy_type: Some(config.strategy_type()),
+            position_side: Some(config.grid.direction.leg_str().to_string()),
             symbol: order.symbol.clone(),
             mode,
             side: order.side,

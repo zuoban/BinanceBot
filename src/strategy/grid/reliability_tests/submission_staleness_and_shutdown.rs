@@ -115,7 +115,7 @@ async fn backend_timeout_keeps_accepted_identity_and_restart_records_terminal_fi
     fake.position_flat.store(true, Ordering::SeqCst);
     restarted
         .position_cache
-        .get(&restarted.client, "SOLUSDC")
+        .get(&restarted.client, "SOLUSDC", "LONG")
         .await
         .unwrap();
     restarted.state.position.write().await.size = dec!(0);
@@ -141,7 +141,7 @@ async fn backend_timeout_keeps_accepted_identity_and_restart_records_terminal_fi
     assert_eq!(
         restarted
             .position_cache
-            .get(&restarted.client, "SOLUSDC")
+            .get(&restarted.client, "SOLUSDC", "LONG")
             .await
             .unwrap()
             .0

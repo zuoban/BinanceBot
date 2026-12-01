@@ -126,11 +126,12 @@ impl GridTradingEngine {
         new_config: &crate::config::AppConfig,
         direction_changed: bool,
     ) -> Result<Option<(PositionInfo, AccountInfo)>> {
+        let strategy_id = self.state.strategy_id().to_string();
         let symbol = new_config.exchange.symbol.clone();
         let state = self
             .state
             .db
-            .run_blocking(move |db| db.load_paper_state(&symbol))
+            .run_blocking(move |db| db.load_paper_state_for_strategy(&strategy_id, &symbol))
             .await?;
         anyhow::ensure!(
             !direction_changed
@@ -199,6 +200,15 @@ impl GridTradingEngine {
         }
         let old_config = self.state.config.read().await.clone();
         if old_config.grid.direction != new_config.grid.direction {
+            let check_id = self.state.strategy_id().to_string();
+            let check_symbol = new_config.exchange.symbol.clone();
+            let target_leg = new_config.leg_scope();
+            self.state
+                .db
+                .run_blocking(move |db| {
+                    db.check_strategy_leg_available(Some(&check_id), &check_symbol, target_leg)
+                })
+                .await?;
             self.ensure_flat_for_direction_change(new_config.grid.direction)
                 .await?;
         }
@@ -360,8 +370,12 @@ impl GridTradingEngine {
         direction_changed: bool,
     ) -> Result<()> {
         new_client.sync_server_time().await?;
+        anyhow::ensure!(
+            new_client.get_position_mode().await?,
+            crate::exchange::model::HEDGE_MODE_REQUIRED_ERROR
+        );
         let new_position = new_client
-            .get_position(&new_config.exchange.symbol)
+            .get_position(&new_config.exchange.symbol, new_config.leg_scope().as_str())
             .await?
             .ok_or_else(|| anyhow!("New symbol has no position information"))?;
         anyhow::ensure!(
@@ -453,6 +467,7 @@ impl GridTradingEngine {
     ) {
         if reset.flags.client_changed {
             self.client = reset.new_client;
+            self.core.reset_hedge_alert();
         }
         self.sync_interval_secs = new_config.exchange.sync_interval_secs.max(1);
         if !new_config.exchange.is_paper() {
@@ -479,11 +494,15 @@ impl GridTradingEngine {
             };
             *self.state.account.write().await = AccountInfo::default();
         }
-        if reset.flags.scope_changed() || reset.flags.client_changed {
+        if reset.flags.scope_changed()
+            || reset.flags.client_changed
+            || reset.flags.direction_changed
+        {
             if let Some(tx) = &self.user_data_scope_tx {
                 let _ = tx.send(crate::exchange::UserDataScope {
                     client: Arc::clone(&self.client),
                     symbol: new_config.exchange.symbol.clone(),
+                    leg_scope: new_config.leg_scope(),
                     is_paper: new_config.exchange.is_paper(),
                 });
             }

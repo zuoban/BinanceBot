@@ -14,24 +14,25 @@ struct RemainderTargetSubmission<'a> {
 
 impl GridTradingEngine {
     pub(super) async fn load_remainder_plan(&self) -> Result<Option<RemainderPlan>> {
-        let (symbol, mode) = {
+        let (strategy_id, mode) = {
             let config = self.state.config.read().await;
             (
-                config.exchange.symbol.clone(),
+                config.resolved_strategy_id(),
                 config.exchange.trading_mode(),
             )
         };
         self.state
             .db
-            .run_blocking(move |db| db.load_remainder_plan(&symbol, mode))
+            .run_blocking(move |db| db.load_remainder_plan_for_strategy(&strategy_id, mode))
             .await
     }
 
     pub(super) async fn persist_remainder_plan(&self, plan: &RemainderPlan) -> Result<()> {
+        let strategy_id = self.state.strategy_id().to_string();
         let saved = plan.clone();
         self.state
             .db
-            .run_blocking(move |db| db.save_remainder_plan(&saved))
+            .run_blocking(move |db| db.save_remainder_plan_for_strategy(&strategy_id, &saved))
             .await
     }
 
@@ -362,6 +363,7 @@ impl GridTradingEngine {
         &mut self,
         rules: &SymbolRules,
         plan: &mut RemainderPlan,
+        position_side: &str,
         closing_side: OrderSide,
         price: Decimal,
         quantity: Decimal,
@@ -377,11 +379,12 @@ impl GridTradingEngine {
                 NewOrderRequest {
                     symbol: &plan.symbol,
                     side: closing_side.as_str(),
+                    position_side,
                     price: &formatted_price,
                     quantity: &formatted_qty,
                     client_order_id: &plan.target.client_order_id,
                     post_only: true,
-                    reduce_only: true,
+                    is_closing: true,
                 },
             )
             .await;
@@ -432,7 +435,14 @@ impl GridTradingEngine {
                 return Ok(());
             }
         } else if !self
-            .place_live_remainder_target(rules, plan, closing_side, price, quantity)
+            .place_live_remainder_target(
+                rules,
+                plan,
+                config.grid.direction.leg_str(),
+                closing_side,
+                price,
+                quantity,
+            )
             .await?
         {
             return Ok(());

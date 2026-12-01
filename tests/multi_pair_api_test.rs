@@ -620,6 +620,9 @@ async fn global_cleanup_resets_all_pair_caches_without_changing_their_statuses()
     for (index, state) in states.iter().enumerate() {
         let symbol = state.config.read().await.exchange.symbol.clone();
         let trade = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("multi-{index}"),
             client_order_id: format!("gb_b_multi_{index}"),
             symbol,

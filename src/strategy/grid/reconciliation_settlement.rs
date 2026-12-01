@@ -160,7 +160,8 @@ impl GridTradingEngine {
         exchange_order: BinanceOrderResponse,
         inconsistent: bool,
     ) -> MissingOrderOutcome {
-        if !order.matches_exchange_identity(&exchange_order) {
+        let leg_scope = self.current_leg_scope().await;
+        if !order.matches_exchange_identity_for_scope(&exchange_order, leg_scope) {
             self.track_identity_conflict(&order, &exchange_order);
             self.report_reconciliation_state(true).await;
             self.persist_identity_observations(account_key, symbol)

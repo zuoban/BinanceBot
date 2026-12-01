@@ -396,6 +396,9 @@ async fn switching_mode_reloads_only_that_modes_trades() {
         ("live", TradingMode::Live, dec!(-2)),
     ] {
         db.insert_trade(&TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: id.into(),
             client_order_id: format!("gb_b_{id}"),
             symbol: "SOLUSDC".into(),
@@ -604,9 +607,9 @@ async fn post_commit_recent_trades_reload_failure_keeps_paper_state_and_stats_co
     let external = rusqlite::Connection::open(&db_path).unwrap();
     external
         .execute(
-            "INSERT INTO trades (trade_id, client_order_id, symbol, mode, side, price, quantity, \
+            "INSERT INTO trades (trade_id, client_order_id, strategy_id, symbol, mode, side, price, quantity, \
              amount_usdc, realized_pnl, commission, pnl_verified, is_maker, timestamp, note) \
-             VALUES ('corrupt-1', 'gb_bad', 'SOLUSDC', 'PAPER', 'INVALID', '100', '1', '100', \
+             VALUES ('corrupt-1', 'gb_bad', 'grid_solusdc_long', 'SOLUSDC', 'PAPER', 'INVALID', '100', '1', '100', \
              '0', '0', 1, 1, '2026-10-01T00:00:00Z', '')",
             [],
         )

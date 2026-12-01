@@ -13,6 +13,9 @@ pub fn sample_trade(
     quantity: Decimal,
 ) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: trade_id.to_string(),
         client_order_id: client_order_id.to_string(),
         symbol: symbol.to_string(),

@@ -119,6 +119,7 @@ async fn terminal_pair_fill_after_restart_keeps_cycle_metadata() {
             orig_qty: intent.quantity,
             executed_qty: intent.quantity,
             side: "SELL".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -229,6 +230,7 @@ async fn existing_destination_order_keeps_its_identity_without_pairing() {
             orig_qty: dec!(1),
             executed_qty: dec!(0),
             side: "SELL".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -277,6 +279,9 @@ async fn existing_destination_order_keeps_its_identity_without_pairing() {
 async fn already_recorded_terminal_counter_order_retires_its_pending_intent() {
     let (config, db, intent) = pending_pair_fixture();
     db.insert_trade(&TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: format!("grid:{}", intent.client_order_id),
         client_order_id: intent.client_order_id.clone(),
         symbol: intent.symbol.clone(),
@@ -307,6 +312,7 @@ async fn already_recorded_terminal_counter_order_retires_its_pending_intent() {
             orig_qty: intent.quantity,
             executed_qty: intent.quantity,
             side: "SELL".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -403,6 +409,7 @@ async fn unresolved_order_blocks_replenishment() {
                         orig_qty: dec!(1),
                         executed_qty: dec!(1),
                         side: "BUY".into(),
+                        position_side: Some("LONG".into()),
                         order_type: "LIMIT".into(),
                         time_in_force: "GTX".into(),
                         update_time: None,
@@ -518,6 +525,7 @@ async fn cancel_all_only_touches_managed_exchange_orders() {
                         orig_qty: dec!(1),
                         executed_qty: dec!(0),
                         side: "BUY".into(),
+                        position_side: Some("LONG".into()),
                         order_type: "LIMIT".into(),
                         time_in_force: "GTX".into(),
                         update_time: None,
@@ -545,6 +553,7 @@ async fn cancel_all_only_touches_managed_exchange_orders() {
                             "origQty": "1",
                             "executedQty": "0",
                             "side": "BUY",
+                            "positionSide": "LONG",
                             "type": "LIMIT",
                             "timeInForce": "GTX"
                         }))
@@ -591,7 +600,7 @@ async fn switching_live_to_paper_cancels_live_orders_before_commit() {
             }))
             .route("/fapi/v1/openOrders", get(|State(fake): State<FakeExchange>| async move {
                 if fake.fetches.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Json(serde_json::json!([{"orderId":42,"clientOrderId":"gb_b_live","symbol":"SOLUSDC","status":"NEW","price":"99","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX","updateTime":0}]))
+                    Json(serde_json::json!([{"orderId":42,"clientOrderId":"gb_b_live","symbol":"SOLUSDC","status":"NEW","price":"99","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX","updateTime":0}]))
                 } else {
                     Json(serde_json::json!([]))
                 }
@@ -607,6 +616,7 @@ async fn switching_live_to_paper_cancels_live_orders_before_commit() {
                     "origQty": "1",
                     "executedQty": "0",
                     "side": "BUY",
+                    "positionSide": "LONG",
                     "type": "LIMIT",
                     "timeInForce": "GTX"
                 }))

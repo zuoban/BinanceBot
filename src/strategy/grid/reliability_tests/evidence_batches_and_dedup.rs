@@ -10,8 +10,8 @@ async fn duplicate_snapshot_responses_are_written_as_one_transaction() {
     connection.execute_batch("CREATE TRIGGER reject_second_snapshot BEFORE INSERT ON initial_order_responses WHEN NEW.response_json LIKE '%PARTIALLY_FILLED%' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
     let app = Router::new().route("/fapi/v1/openOrders", get(|| async {
         Json(json!([
-            {"orderId":123,"clientOrderId":"gb_snapshot_batch","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"2","executedQty":"0","updateTime":1000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"},
-            {"orderId":123,"clientOrderId":"gb_snapshot_batch","symbol":"SOLUSDC","status":"PARTIALLY_FILLED","price":"100","origQty":"2","executedQty":"0.5","updateTime":2000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"}
+            {"orderId":123,"clientOrderId":"gb_snapshot_batch","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"2","executedQty":"0","updateTime":1000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
+            {"orderId":123,"clientOrderId":"gb_snapshot_batch","symbol":"SOLUSDC","status":"PARTIALLY_FILLED","price":"100","origQty":"2","executedQty":"0.5","updateTime":2000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}
         ]))
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -124,6 +124,7 @@ fn evidence_test_response(
         orig_qty: dec!(2),
         executed_qty,
         side: "BUY".into(),
+        position_side: Some("LONG".into()),
         order_type: "LIMIT".into(),
         time_in_force: "GTX".into(),
         update_time: Some(update_time),
@@ -658,7 +659,7 @@ async fn duplicate_snapshot_fill_evidence_survives_restart_and_preserves_order()
             _ => vec![("NEW", "0", 1000), ("PARTIALLY_FILLED", "0.5", 2000), ("NEW", "0", 1000)],
         }.into_iter().map(|(status, quantity, time)| json!({"orderId":456,"clientOrderId":"gb_snapshot_evidence",
             "symbol":"SOLUSDC","status":status,"price":"100","avgPrice":"100","origQty":"2",
-            "executedQty":quantity,"updateTime":time,"side":"BUY","type":"LIMIT","timeInForce":"GTX"})).collect::<Vec<_>>();
+            "executedQty":quantity,"updateTime":time,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})).collect::<Vec<_>>();
         let app = Router::new()
             .route("/fapi/v1/openOrders", get({
                 let stage = stage.clone();
@@ -669,7 +670,7 @@ async fn duplicate_snapshot_fill_evidence_survives_restart_and_preserves_order()
             .route("/fapi/v1/order", get(|| async {
                 Json(json!({"orderId":456,"clientOrderId":"gb_snapshot_evidence","symbol":"SOLUSDC",
                     "status":"CANCELED","price":"100","avgPrice":"100","origQty":"2",
-                    "executedQty":"0","updateTime":3000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                    "executedQty":"0","updateTime":3000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

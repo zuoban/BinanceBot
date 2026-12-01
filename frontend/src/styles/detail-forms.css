@@ -168,6 +168,14 @@
 .grid-preview-notice strong { font-weight: 500; }
 .grid-preview-error { background: var(--sig-red-bg); border-color: var(--sig-red-line); color: var(--sig-red); }
 .grid-preview-warning { background: var(--sig-yellow-bg); border-color: var(--sig-yellow-line); color: var(--sig-yellow); }
+.martingale-preview-summary { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-3); font-size: var(--text-sm); color: var(--text-secondary); }
+.martingale-preview-summary strong { color: var(--text-primary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.martingale-ladder-table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); }
+.martingale-ladder-table th, .martingale-ladder-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-subtle); text-align: left; white-space: nowrap; }
+.martingale-ladder-table th { color: var(--text-muted); font-weight: 500; }
+.martingale-ladder-table td.num, .martingale-ladder-table th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.martingale-progress-block { margin-bottom: var(--space-3); }
+.martingale-progress-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; font-size: var(--text-sm); }
 
 /* ---------- Settings probes ---------- */
 .probe { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }

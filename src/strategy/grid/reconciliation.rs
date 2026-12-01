@@ -54,12 +54,14 @@ impl GridTradingEngine {
                 .evidence
                 .has_terminal_disagreements(account_key, symbol);
         let preflight_symbol = symbol.to_owned();
+        let strategy_id = self.state.strategy_id().to_string();
         let preflight = self
             .state
             .db
             .run_blocking(move |db| {
-                Ok(db.load_live_sync_preflight(
+                Ok(db.load_live_sync_preflight_for_strategy(
                     account_key,
+                    &strategy_id,
                     &preflight_symbol,
                     mode,
                     fast_disagreement_check,
@@ -314,8 +316,13 @@ impl GridTradingEngine {
             }
             ReconciliationPriority::Critical => self.client.get_open_orders(symbol).await,
         };
+        let leg_scope = self.current_leg_scope().await;
         match open_orders {
-            Ok(orders) => Some(orders),
+            Ok(orders) => Some(
+                crate::strategy::core::ExecutionContext::filter_open_orders_for_leg(
+                    orders, leg_scope,
+                ),
+            ),
             Err(e) => {
                 warn!("Error during live orders sync: {}", e);
                 crate::metrics::ORDER_RECONCILIATION_FAILURES.inc();

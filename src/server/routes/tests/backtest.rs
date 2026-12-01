@@ -310,3 +310,110 @@ async fn backtest_route_runs_simulation_caches_klines_warns_on_zero_fills_and_li
     assert_eq!(body3["success"], false);
     server.abort();
 }
+
+#[tokio::test]
+async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
+    let t0 = 1_700_000_000_000_i64;
+    let (base_url, _hits, server) = start_mock_binance(vec![
+        serde_json::json!([t0, "100.00", "100.50", "99.50", "100.00"]),
+        serde_json::json!([t0 + 300_000, "100.00", "100.00", "97.50", "98.00"]),
+        serde_json::json!([t0 + 600_000, "98.00", "102.00", "98.00", "101.50"]),
+    ])
+    .await;
+    let preview = ExchangePreviewService::with_client(BinanceFuturesClient::with_base_url(
+        &AppConfig::default().exchange,
+        base_url.clone(),
+    ));
+    let service = BacktestService::with_klines_url(preview, format!("{base_url}/fapi/v1/klines"));
+    let router = test_backtest_router(service);
+
+    let mg_req = serde_json::json!({
+        "symbol": "SOLUSDC",
+        "strategy_type": "martingale",
+        "direction": "LONG",
+        "martingale_config": {
+            "direction": "LONG",
+            "base_order_usdc": "100",
+            "safety_order_usdc": "100",
+            "max_safety_orders": 3,
+            "price_deviation_pct": "2",
+            "step_scale": "1",
+            "volume_scale": "1.5",
+            "active_safety_window": 3,
+            "take_profit_pct": "1.5",
+            "trailing_tp_callback_pct": null,
+            "stop_loss_pct": "15",
+            "stop_after_stop_loss": true,
+            "auto_restart": true,
+            "entry_rsi": null,
+            "base_order_type": "MARKET",
+            "post_only_safety": true,
+            "max_position_usdc": null,
+            "min_liquidation_distance_pct": null
+        },
+        "martingale_sweep": {
+            "price_deviation_pct": ["1.5", "2"],
+            "step_scale": ["1"],
+            "volume_scale": ["1.5"],
+            "take_profit_pct": ["1.2", "1.5"]
+        },
+        "interval": "5m",
+        "days": 7,
+        "maker_fee_rate": "0.0002",
+        "taker_fee_rate": "0.0005",
+        "slippage_bps": "2",
+        "funding_rate_8h": "0",
+        "capital": "1000"
+    });
+    let (status, body) = post_json(&router, "/api/backtest", mg_req).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["data"]["strategy_type"], "martingale");
+    assert!(body["data"]["report"]["rounds_or_trades"].as_u64().unwrap() >= 1);
+    assert!(body["data"]["report"]["buy_hold_return_pct"].is_string());
+    assert_eq!(body["data"]["sweep_rows"].as_array().unwrap().len(), 4);
+
+    // Trend backtest & sweep
+    let trend_req = serde_json::json!({
+        "symbol": "SOLUSDC",
+        "strategy_type": "trend",
+        "direction": "LONG",
+        "trend_config": {
+            "direction": "BOTH",
+            "kline_interval": "5m",
+            "template": { "template": "donchian", "entry_period": 2, "exit_period": 2, "filter_ema_period": null },
+            "sizing": { "mode": "fixed_notional", "order_usdc": "200" },
+            "atr_period": 2,
+            "stop_atr_mult": "2.0",
+            "trailing_activation_pct": "1.0",
+            "trailing_callback_pct": "1.0",
+            "trailing_atr_mult": null,
+            "sl_update_debounce_pct": "0.2",
+            "max_position_usdc": "1000",
+            "min_liquidation_distance_pct": null
+        },
+        "trend_sweep": {
+            "primary_periods": [2, 3],
+            "secondary_params": ["2"],
+            "stop_atr_mults": ["2.0", "2.5"],
+            "trailing_atr_mults": []
+        },
+        "interval": "5m",
+        "days": 7,
+        "maker_fee_rate": "0.0002",
+        "taker_fee_rate": "0.0005",
+        "slippage_bps": "2",
+        "funding_rate_8h": "0",
+        "capital": "1000"
+    });
+    let (status_tr, body_tr) = post_json(&router, "/api/backtest", trend_req).await;
+    assert_eq!(status_tr, StatusCode::OK, "body={body_tr}");
+    assert_eq!(body_tr["data"]["strategy_type"], "trend");
+    assert_eq!(
+        body_tr["data"]["trend_sweep_rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    server.abort();
+}

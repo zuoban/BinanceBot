@@ -21,7 +21,7 @@ async fn failed_remainder_confirmation_survives_cancel_recovery_and_restart() {
                 }
                 (StatusCode::OK, Json(json!({"orderId":if current == 0 {123} else {456},
                     "clientOrderId":"gb_remainder_cancel_restart","symbol":"SOLUSDC","status":"CANCELED",
-                    "price":"101","origQty":"2","executedQty":"0","side":"SELL","type":"LIMIT","timeInForce":"GTX"})))
+                    "price":"101","origQty":"2","executedQty":"0","side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})))
             }}
         }).delete(|| async {
             (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":-1007,"msg":"unavailable"})))
@@ -138,7 +138,7 @@ async fn remainder_confirmation_write_failure_retains_identity_barrier_after_res
             move || { let stage = stage.clone(); async move {
                 Json(json!({"orderId":if stage.load(Ordering::SeqCst) == 0 {123} else {456},
                     "clientOrderId":"gb_remainder_write_fail","symbol":"SOLUSDC","status":"CANCELED",
-                    "price":"101","origQty":"2","executedQty":"0","side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                    "price":"101","origQty":"2","executedQty":"0","side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
             }}
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,7 +328,7 @@ async fn terminal_remainder_preserves_confirmed_id_against_later_mismatch() {
         move || { let stage = stage.clone(); async move {
             Json(json!({"orderId":if stage.load(Ordering::SeqCst) == 0 {123} else {456},
                 "clientOrderId":"gb_remainder_twice","symbol":"SOLUSDC","status":"CANCELED",
-                "price":"101","origQty":"2","executedQty":"0","side":"SELL","type":"LIMIT","timeInForce":"GTX"}))
+                "price":"101","origQty":"2","executedQty":"0","side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
         }}
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -416,9 +416,9 @@ async fn accepted_intent_without_order_id_survives_missing_snapshot_and_lookup()
                     move || { let stage = stage.clone(); async move {
                         if stage.load(Ordering::SeqCst) != 0 { return Json(json!([])); }
                         Json(json!([
-                            {"orderId":11,"clientOrderId":"gb_intent_accept_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
-                            {"orderId":12,"clientOrderId":"gb_intent_accept_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX"},
-                            {"orderId":99,"clientOrderId":"gb_intent_accepted","symbol":"SOLUSDC","status":"NEW","price":"101","origQty":"2","executedQty":"0","side":"SELL","type":"LIMIT","timeInForce":"GTX"}
+                            {"orderId":11,"clientOrderId":"gb_intent_accept_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
+                            {"orderId":12,"clientOrderId":"gb_intent_accept_conflict","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"},
+                            {"orderId":99,"clientOrderId":"gb_intent_accepted","symbol":"SOLUSDC","status":"NEW","price":"101","origQty":"2","executedQty":"0","side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}
                         ]))
                     }}
                 }))
@@ -436,7 +436,7 @@ async fn accepted_intent_without_order_id_survives_missing_snapshot_and_lookup()
                                 "clientOrderId":if id == 99 {"gb_intent_accepted"} else {"gb_intent_accept_conflict"},
                                 "symbol":"SOLUSDC","status":if id == 12 {"CANCELED"} else {"NEW"},
                                 "price":if id == 99 {"101"} else {"100"},"origQty":if id == 99 {"2"} else {"1"},
-                                "executedQty":"0","side":if id == 99 {"SELL"} else {"BUY"},"type":"LIMIT","timeInForce":"GTX"})))
+                                "executedQty":"0","side":if id == 99 {"SELL"} else {"BUY"},"positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"})))
                         }
                     }
                 }));
@@ -475,6 +475,9 @@ async fn accepted_intent_without_order_id_survives_missing_snapshot_and_lookup()
                 .unwrap();
             } else {
                 let trade = TradeRecord {
+                    strategy_id: None,
+                    strategy_type: None,
+                    position_side: None,
                     trade_id: "grid:gb_accept_parent".into(),
                     client_order_id: "gb_accept_parent".into(),
                     symbol: "SOLUSDC".into(),

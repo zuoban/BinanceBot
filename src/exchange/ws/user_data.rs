@@ -25,6 +25,7 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) struct UserDataScope {
     pub(crate) client: Arc<BinanceFuturesClient>,
     pub(crate) symbol: String,
+    pub(crate) leg_scope: crate::config::PositionLegScope,
     pub(crate) is_paper: bool,
 }
 
@@ -100,10 +101,10 @@ impl UserDataInner {
             .map(|slot| Arc::clone(&slot.scope.client))
     }
 
-    fn notify_account_symbols(
+    fn notify_account_targets(
         &self,
         account_key: [u8; 32],
-        target_symbols: Option<&[String]>,
+        targets: Option<&[(String, Option<String>)]>,
         invalidate_caches: bool,
     ) {
         let mut invalidated_client: Option<Arc<BinanceFuturesClient>> = None;
@@ -115,10 +116,14 @@ impl UserDataInner {
                 .filter(|slot| {
                     slot.scope.is_live_with_credentials()
                         && slot.scope.client.account_identity_key() == account_key
-                        && target_symbols.is_none_or(|symbols| {
-                            symbols
-                                .iter()
-                                .any(|sym| slot.scope.symbol.eq_ignore_ascii_case(sym))
+                        && targets.is_none_or(|items| {
+                            items.iter().any(|(sym, leg)| {
+                                slot.scope.symbol.eq_ignore_ascii_case(sym)
+                                    && leg.as_deref().is_none_or(|ps| {
+                                        ps.trim().is_empty()
+                                            || slot.scope.leg_scope.matches_exchange_side(ps)
+                                    })
+                            })
                         })
                 })
                 .map(|slot| {
@@ -160,6 +165,8 @@ impl Drop for UserSlotGuard {
 struct OrderTradeFields<'a> {
     #[serde(borrow, rename = "s")]
     symbol: Cow<'a, str>,
+    #[serde(borrow, default, rename = "ps")]
+    position_side: Option<Cow<'a, str>>,
     #[serde(borrow, default, rename = "x")]
     execution_type: Cow<'a, str>,
     #[serde(borrow, default, rename = "X")]
@@ -170,6 +177,8 @@ struct OrderTradeFields<'a> {
 struct AccountPositionItem<'a> {
     #[serde(borrow, rename = "s")]
     symbol: Cow<'a, str>,
+    #[serde(borrow, default, rename = "ps")]
+    position_side: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +195,12 @@ struct UserDataFrame<'a> {
     order: Option<OrderTradeFields<'a>>,
     #[serde(borrow, default, rename = "a")]
     account: Option<AccountUpdatePayload<'a>>,
+    #[serde(borrow, default, rename = "s")]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(borrow, default, rename = "ps")]
+    position_side: Option<Cow<'a, str>>,
+    #[serde(borrow, default, rename = "X")]
+    algo_status: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,10 +208,11 @@ pub(super) enum ParsedUserDataAction {
     ListenKeyExpired,
     OrderUpdate {
         symbol: String,
+        position_side: Option<String>,
         invalidate_caches: bool,
     },
     AccountUpdate {
-        symbols: Vec<String>,
+        targets: Vec<(String, Option<String>)>,
     },
     Ignore,
 }
@@ -215,28 +231,78 @@ pub(super) fn parse_user_data_frame(text: &str) -> ParsedUserDataAction {
             if symbol.is_empty() {
                 return ParsedUserDataAction::Ignore;
             }
+            let position_side = order
+                .position_side
+                .as_deref()
+                .map(str::trim)
+                .filter(|ps| !ps.is_empty())
+                .map(str::to_ascii_uppercase);
             let invalidate_caches = order.execution_type == "TRADE"
                 || matches!(order.order_status.as_ref(), "PARTIALLY_FILLED" | "FILLED");
             ParsedUserDataAction::OrderUpdate {
                 symbol,
+                position_side,
+                invalidate_caches,
+            }
+        }
+        "ALGO_UPDATE" => {
+            let symbol_raw = frame
+                .symbol
+                .as_deref()
+                .or_else(|| frame.order.as_ref().map(|o| o.symbol.as_ref()));
+            let Some(symbol) = symbol_raw
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+            else {
+                return ParsedUserDataAction::Ignore;
+            };
+            let ps_raw = frame.position_side.as_deref().or_else(|| {
+                frame
+                    .order
+                    .as_ref()
+                    .and_then(|o| o.position_side.as_deref())
+            });
+            let position_side = ps_raw
+                .map(str::trim)
+                .filter(|ps| !ps.is_empty())
+                .map(str::to_ascii_uppercase);
+            let status = frame
+                .algo_status
+                .as_deref()
+                .or_else(|| frame.order.as_ref().map(|o| o.order_status.as_ref()))
+                .unwrap_or_default();
+            let invalidate_caches = matches!(status, "TRIGGERED" | "FINISHED" | "FILLED");
+            ParsedUserDataAction::OrderUpdate {
+                symbol,
+                position_side,
                 invalidate_caches,
             }
         }
         "ACCOUNT_UPDATE" => {
-            let symbols = frame
+            let targets = frame
                 .account
                 .map(|acc| {
                     let mut seen = Vec::new();
                     for pos in acc.positions {
                         let sym = pos.symbol.trim().to_ascii_uppercase();
-                        if !sym.is_empty() && !seen.contains(&sym) {
-                            seen.push(sym);
+                        let leg = pos
+                            .position_side
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|ps| !ps.is_empty())
+                            .map(str::to_ascii_uppercase);
+                        if !sym.is_empty() {
+                            let target = (sym, leg);
+                            if !seen.contains(&target) {
+                                seen.push(target);
+                            }
                         }
                     }
                     seen
                 })
                 .unwrap_or_default();
-            ParsedUserDataAction::AccountUpdate { symbols }
+            ParsedUserDataAction::AccountUpdate { targets }
         }
         _ => ParsedUserDataAction::Ignore,
     }
@@ -404,19 +470,21 @@ where
                         }
                         ParsedUserDataAction::OrderUpdate {
                             symbol,
+                            position_side,
                             invalidate_caches,
                         } => {
-                            inner.notify_account_symbols(
+                            let target = [(symbol, position_side)];
+                            inner.notify_account_targets(
                                 account_key,
-                                Some(std::slice::from_ref(&symbol)),
+                                Some(&target),
                                 invalidate_caches,
                             );
                         }
-                        ParsedUserDataAction::AccountUpdate { symbols } => {
-                            if symbols.is_empty() {
-                                inner.notify_account_symbols(account_key, None, true);
+                        ParsedUserDataAction::AccountUpdate { targets } => {
+                            if targets.is_empty() {
+                                inner.notify_account_targets(account_key, None, true);
                             } else {
-                                inner.notify_account_symbols(account_key, Some(&symbols), true);
+                                inner.notify_account_targets(account_key, Some(&targets), true);
                             }
                         }
                         ParsedUserDataAction::Ignore => {}
@@ -537,7 +605,7 @@ async fn run_account_user_stream(
                     backoff_secs = 1;
                     // Trigger a reconciliation pass upon stream (re)connection so any
                     // fills that occurred while disconnected are caught immediately.
-                    inner.notify_account_symbols(account_key, None, true);
+                    inner.notify_account_targets(account_key, None, true);
                     match read_user_data_session(
                         &inner,
                         account_key,

@@ -73,9 +73,23 @@ export async function api<T>(path: string, init?: ApiRequestInit): Promise<T> {
 }
 export const post = <T,>(path: string, data: unknown, init?: Omit<ApiRequestInit, 'method' | 'body'>) =>
   api<T>(path, { ...init, method: 'POST', body: JSON.stringify(data) });
-export const pairPath = (pair: Pick<Pair, 'symbol' | 'scoped'>, resource: string) =>
-  pair.scoped ? `/api/pairs/${encodeURIComponent(pair.symbol)}/${resource}` : resource === 'ws' ? '/ws' : `/api/${resource}`;
+export const strategyKey = (pair: Pick<Pair, 'symbol' | 'strategy_id'>) =>
+  pair.strategy_id || pair.symbol;
+export const pairPath = (pair: Pick<Pair, 'symbol' | 'scoped' | 'strategy_id'>, resource: string) =>
+  pair.scoped
+    ? pair.strategy_id
+      ? `/api/strategies/${encodeURIComponent(pair.strategy_id)}/${resource}`
+      : `/api/pairs/${encodeURIComponent(pair.symbol)}/${resource}`
+    : resource === 'ws' ? '/ws' : `/api/${resource}`;
 export const pairRoute = (symbol: string, config = false) => `/pairs/${encodeURIComponent(symbol)}${config ? '/config' : ''}`;
+export const strategyRoute = (target: string | Pick<Pair, 'symbol' | 'strategy_id'>, config = false) => {
+  if (typeof target === 'string') {
+    return `/strategies/${encodeURIComponent(target)}${config ? '/config' : ''}`;
+  }
+  return target.strategy_id
+    ? `/strategies/${encodeURIComponent(target.strategy_id)}${config ? '/config' : ''}`
+    : pairRoute(target.symbol, config);
+};
 export function socketUrl(path: string) {
   const url = new URL(path, window.location.origin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';

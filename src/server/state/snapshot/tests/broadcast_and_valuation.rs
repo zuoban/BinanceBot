@@ -291,6 +291,9 @@ async fn account_snapshot_matches_full_snapshot_without_chart_queries() {
             serde_json::json!({
                 "mode": full.mode,
                 "snapshot": {
+                    "strategy_id": full.strategy_id,
+                    "strategy_type": full.strategy_type,
+                    "position_side": full.position_side,
                     "symbol": full.symbol,
                     "status": full.status,
                     "account_scope": full.account_scope,

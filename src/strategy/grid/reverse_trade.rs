@@ -160,12 +160,28 @@ impl GridTradingEngine {
         if config.grid.direction != expected_direction {
             return Err("策略交易方向已改变，请刷新状态后再确认".into());
         }
+        let target_leg = crate::config::PositionLegScope::from(expected_direction.opposite());
+        let strategy_id = self.state.strategy_id().to_string();
+        let symbol_check = config.exchange.symbol.clone();
+        self.state
+            .db
+            .run_blocking(move |db| {
+                db.check_strategy_leg_available(Some(&strategy_id), &symbol_check, target_leg)
+            })
+            .await
+            .map_err(|error| format!("无法反手切换方向：{}", error))?;
         self.ensure_action_rules_ready(&config, "Reverse").await?;
         if config.exchange.is_paper() {
             if self.state.paper_restore_failed.load(Ordering::SeqCst) {
                 return Err("模拟盘仓位和余额未能恢复，请核对数据并重启".into());
             }
         } else {
+            if !matches!(
+                self.core.verify_hedge_mode(&self.client, true, true).await,
+                crate::strategy::core::HedgeModeCheckResult::Verified
+            ) {
+                return Err(crate::exchange::HEDGE_MODE_REQUIRED_ERROR.into());
+            }
             self.invalidate_account_and_position_caches();
             if !self.sync_live_orders().await || !Box::pin(self.sync_account_and_position()).await {
                 return Err("无法确认当前交易所挂单或持仓，反手交易未执行".into());
@@ -233,13 +249,16 @@ impl GridTradingEngine {
     async fn handle_invalid_market_order_response(
         &mut self,
         symbol: &str,
+        position_side: &str,
         order: &mut GridOrder,
         resp: &BinanceOrderResponse,
         err_msg: &str,
     ) -> String {
         self.block_reconciliation_and_invalidate_caches().await;
-        if !order.matches_exchange_identity(resp) || invalid_snapshot_price(resp) {
-            if !order.matches_exchange_identity(resp) {
+        if !order.matches_exchange_identity_for_leg(resp, position_side)
+            || invalid_snapshot_price(resp)
+        {
+            if !order.matches_exchange_identity_for_leg(resp, position_side) {
                 self.track_identity_conflict(order, resp);
             }
             self.state
@@ -267,6 +286,7 @@ impl GridTradingEngine {
     async fn poll_live_market_order_terminal(
         &mut self,
         symbol: &str,
+        position_side: &str,
         order: &mut GridOrder,
     ) -> std::result::Result<BinanceOrderResponse, String> {
         for delay_ms in [100_u64, 200, 400, 600, 800] {
@@ -276,13 +296,14 @@ impl GridTradingEngine {
                 .lookup_order_by_client_id(symbol, &order.client_order_id)
                 .await
             {
-                if !order.matches_exchange_identity(&found)
+                if !order.matches_exchange_identity_for_leg(&found, position_side)
                     || invalid_snapshot_price(&found)
                     || unresolved_filled_quantity(&found)
                 {
                     return Err(self
                         .handle_invalid_market_order_response(
                             symbol,
+                            position_side,
                             order,
                             &found,
                             "交易所市价单回执身份或价格异常，策略已暂停",
@@ -308,12 +329,14 @@ impl GridTradingEngine {
         Err("市价订单执行状态尚未确认，策略已暂停等待自动对账，请勿重复提交".into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_live_market_chunk(
         &mut self,
         symbol: &str,
         side: OrderSide,
+        position_side: &str,
         chunk_qty: Decimal,
-        reduce_only: bool,
+        is_closing: bool,
         ref_price: Decimal,
         rules: &SymbolRules,
     ) -> std::result::Result<(Decimal, Decimal, bool), String> {
@@ -348,7 +371,7 @@ impl GridTradingEngine {
                 .await;
             return Err("程序正在退出，市价单未提交".into());
         }
-        let formatted_qty = if reduce_only {
+        let formatted_qty = if is_closing {
             rules.format_quantity(chunk_qty)
         } else {
             rules.format_market_quantity(chunk_qty)
@@ -359,7 +382,7 @@ impl GridTradingEngine {
                     .as_ref()
                     .is_err_and(ExchangeError::execution_status_unknown)
         };
-        let (result, mut fill_guard) = if reduce_only {
+        let (result, mut fill_guard) = if is_closing {
             let Ok(_sub_lock) = self.state.order_submission_lock.clone().try_read_owned() else {
                 self.delete_unsubmitted_order_intent(&cid, "reverse-locked")
                     .await;
@@ -370,9 +393,10 @@ impl GridTradingEngine {
                 .place_market_order(NewMarketOrderRequest {
                     symbol,
                     side: side.as_str(),
+                    position_side,
                     quantity: &formatted_qty,
                     client_order_id: &cid,
-                    reduce_only: true,
+                    is_closing: true,
                 })
                 .await;
             let mut guard =
@@ -397,9 +421,10 @@ impl GridTradingEngine {
                 .place_market_order(NewMarketOrderRequest {
                     symbol,
                     side: side.as_str(),
+                    position_side,
                     quantity: &formatted_qty,
                     client_order_id: &cid,
-                    reduce_only: false,
+                    is_closing: false,
                 })
                 .await;
             let mut guard =
@@ -413,13 +438,14 @@ impl GridTradingEngine {
 
         let terminal = match result {
             Ok(resp) => {
-                if !order.matches_exchange_identity(&resp)
+                if !order.matches_exchange_identity_for_leg(&resp, position_side)
                     || invalid_snapshot_price(&resp)
                     || unresolved_filled_quantity(&resp)
                 {
                     return Err(self
                         .handle_invalid_market_order_response(
                             symbol,
+                            position_side,
                             &mut order,
                             &resp,
                             "交易所市价单回执异常，策略已暂停",
@@ -432,13 +458,13 @@ impl GridTradingEngine {
                 } else {
                     order.status = resp.open_order_status();
                     let _ = self.save_managed_order(&order).await;
-                    self.poll_live_market_order_terminal(symbol, &mut order)
+                    self.poll_live_market_order_terminal(symbol, position_side, &mut order)
                         .await?
                 }
             }
             Err(error) if error.execution_status_unknown() => {
                 warn!("Market order {} status uncertain: {}", cid, error);
-                self.poll_live_market_order_terminal(symbol, &mut order)
+                self.poll_live_market_order_terminal(symbol, position_side, &mut order)
                     .await?
             }
             Err(error) => {
@@ -478,19 +504,29 @@ impl GridTradingEngine {
         Ok((order.quantity, order.price, full_chunk))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_live_market_leg(
         &mut self,
         symbol: &str,
         side: OrderSide,
+        position_side: &str,
         chunks: &[Decimal],
-        reduce_only: bool,
+        is_closing: bool,
         ref_price: Decimal,
         rules: &SymbolRules,
     ) -> std::result::Result<ReverseLegSummary, (ReverseLegSummary, String)> {
         let mut tracker = WeightedExecutionTracker::new();
         for &chunk in chunks {
             match self
-                .execute_live_market_chunk(symbol, side, chunk, reduce_only, ref_price, rules)
+                .execute_live_market_chunk(
+                    symbol,
+                    side,
+                    position_side,
+                    chunk,
+                    is_closing,
+                    ref_price,
+                    rules,
+                )
                 .await
             {
                 Ok((qty, price, true)) => tracker.record(qty, price),
@@ -679,6 +715,7 @@ impl GridTradingEngine {
                     .execute_live_market_leg(
                         &symbol,
                         expected_direction.closing_side(),
+                        expected_direction.leg_str(),
                         &close_chunks,
                         true,
                         ref_price,
@@ -777,6 +814,7 @@ impl GridTradingEngine {
                     .execute_live_market_leg(
                         &symbol,
                         new_direction.opening_side(),
+                        new_direction.leg_str(),
                         &open_chunks,
                         false,
                         open_ref,
@@ -888,11 +926,27 @@ impl GridTradingEngine {
         let transition_state = Arc::clone(&self.state);
         let _scope_guard = transition_state.snapshot_scope_lock.write().await;
         let mut updated = self.state.config.read().await.clone();
+        updated
+            .strategy_id
+            .get_or_insert_with(|| self.state.strategy_id().to_string());
         updated.grid.direction = new_direction;
+        let next_scope = (
+            updated.exchange.symbol.clone(),
+            updated.leg_scope(),
+            updated.exchange.is_paper(),
+        );
         self.state
             .save_runtime_config(updated)
             .await
             .map_err(|error| format!("保存新交易方向失败：{}", error))?;
+        if let Some(tx) = &self.user_data_scope_tx {
+            let _ = tx.send(crate::exchange::UserDataScope {
+                client: Arc::clone(&self.client),
+                symbol: next_scope.0,
+                leg_scope: next_scope.1,
+                is_paper: next_scope.2,
+            });
+        }
         self.paper_window_cache = None;
         Ok(())
     }

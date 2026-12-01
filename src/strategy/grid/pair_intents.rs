@@ -42,13 +42,13 @@ pub(super) enum PairPlacementDecision {
 impl GridTradingEngine {
     pub(super) async fn load_pair_intents(
         &self,
-        symbol: &str,
+        _symbol: &str,
         mode: TradingMode,
     ) -> Result<Vec<GridOrder>> {
-        let symbol = symbol.to_string();
+        let strategy_id = self.state.strategy_id().to_string();
         self.state
             .db
-            .run_blocking(move |db| db.load_pair_intents(&symbol, mode))
+            .run_blocking(move |db| db.load_pair_intents_for_strategy(&strategy_id, mode))
             .await
     }
 
@@ -174,6 +174,7 @@ impl GridTradingEngine {
         conflict: Option<&GridOrder>,
         found: &BinanceOrderResponse,
     ) -> bool {
+        let leg_scope = self.current_leg_scope().await;
         let active = self
             .state
             .active_orders
@@ -187,7 +188,7 @@ impl GridTradingEngine {
             conflict.unwrap_or(intent),
         ]
         .into_iter()
-        .find(|expected| !expected.matches_exchange_identity(found));
+        .find(|expected| !expected.matches_exchange_identity_for_scope(found, leg_scope));
         if let Some(expected) = mismatch {
             error!(
                 "Pair order {} has mismatched exchange identity",
@@ -358,11 +359,14 @@ impl GridTradingEngine {
         if order.side == config.grid.direction.closing_side() {
             if let Some(paired_id) = &order.paired_client_order_id {
                 let paired_id = paired_id.clone();
+                let strategy_id = config.resolved_strategy_id();
                 let symbol = order.symbol.clone();
                 let opening = match self
                     .state
                     .db
-                    .run_blocking(move |db| db.get_pair_opening(&symbol, &paired_id, mode))
+                    .run_blocking(move |db| {
+                        db.get_pair_opening_for_strategy(&strategy_id, &symbol, &paired_id, mode)
+                    })
                     .await
                 {
                     Ok(opening) => opening,

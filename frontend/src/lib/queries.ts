@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey, type UseQueryResult } from '@tanstack/react-query';
-import { api, pairPath, socketUrl, tokenStore } from './api';
+import { api, pairPath, socketUrl, strategyKey, tokenStore } from './api';
 import { sameGridConfig } from './configDiff';
 import { SNAPSHOT_STALE_MS } from './portfolio';
 import type { AccountFrame, AccountObservation, OverviewHistoryData, Overview, Pair, Snapshot, SocketMessage } from './types';
@@ -12,7 +12,11 @@ const TOKEN_CHAR_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 function samePair(left: Pair, right: Pair): boolean {
   return left === right || (
-    left.symbol === right.symbol
+    left.strategy_id === right.strategy_id
+    && left.strategy_type === right.strategy_type
+    && left.strategy_name === right.strategy_name
+    && left.position_side === right.position_side
+    && left.symbol === right.symbol
     && left.scoped === right.scoped
     && left.status === right.status
     && left.mode === right.mode
@@ -25,9 +29,13 @@ function syncPairsCacheFromOverview(client: QueryClient, entries: Overview['pair
   if (client.isFetching({ queryKey: ['pairs'] }) > 0) return;
   const pairsState = client.getQueryState<Pair[]>(['pairs']);
   const prevPairs = pairsState?.data;
-  const prevBySymbol = prevPairs ? new Map(prevPairs.map(item => [item.symbol, item])) : undefined;
+  const prevByKey = prevPairs ? new Map(prevPairs.map(item => [strategyKey(item), item])) : undefined;
   const mapped: Pair[] = entries.map(entry => {
     const next: Pair = {
+      ...(entry.snapshot.strategy_id !== undefined && { strategy_id: entry.snapshot.strategy_id }),
+      ...(entry.snapshot.strategy_type !== undefined && { strategy_type: entry.snapshot.strategy_type }),
+      ...(entry.snapshot.strategy_name !== undefined && { strategy_name: entry.snapshot.strategy_name }),
+      ...(entry.snapshot.position_side !== undefined && { position_side: entry.snapshot.position_side }),
       symbol: entry.snapshot.symbol,
       status: entry.snapshot.status,
       mode: entry.mode,
@@ -35,7 +43,7 @@ function syncPairsCacheFromOverview(client: QueryClient, entries: Overview['pair
       scoped: entry.scoped,
       ...(entry.snapshot.account_scope !== undefined && { account_scope: entry.snapshot.account_scope }),
     };
-    const existing = prevBySymbol?.get(next.symbol);
+    const existing = prevByKey?.get(strategyKey(next));
     return existing && samePair(existing, next) ? existing : next;
   });
   const unchanged = prevPairs !== undefined && prevPairs.length === mapped.length && mapped.every((item, idx) => item === prevPairs[idx]);
@@ -81,7 +89,7 @@ export async function invalidateStrategyQueries(client: QueryClient, options: {
   ]);
 }
 export function usePairs() {
-  return useQuery({ queryKey: ['pairs'], queryFn: ({ signal }) => api<Pair[]>('/api/pairs', { signal }), staleTime: 5_000, refetchInterval: 10_000 });
+  return useQuery({ queryKey: ['pairs'], queryFn: ({ signal }) => api<Pair[]>('/api/strategies', { signal }), staleTime: 5_000, refetchInterval: 10_000 });
 }
 export function useOverview() {
   const client = useQueryClient();
@@ -276,8 +284,12 @@ function isCurrentFrame(next: { generated_at?: string }, current: { generated_at
   return Number.isFinite(nextAt) && (!Number.isFinite(currentAt) || nextAt > currentAt);
 }
 
-function isCurrentSnapshot(data: Snapshot, current: Snapshot | undefined, symbol: string | undefined): boolean {
-  return !!data && !!symbol && data.symbol === symbol && isCurrentFrame(data, current);
+function isCurrentSnapshot(data: Snapshot, current: Snapshot | undefined, pair: Pick<Pair, 'symbol' | 'strategy_id'> | undefined): boolean {
+  return !!data
+    && !!pair
+    && data.symbol === pair.symbol
+    && (!pair.strategy_id || !data.strategy_id || data.strategy_id === pair.strategy_id)
+    && isCurrentFrame(data, current);
 }
 
 function isCurrentAccountFrame(data: AccountFrame, current: AccountFrame | undefined): boolean {
@@ -286,9 +298,9 @@ function isCurrentAccountFrame(data: AccountFrame, current: AccountFrame | undef
 
 export function usePairSnapshot(pair: Pair | undefined) {
   const client = useQueryClient();
-  const key = ['snapshot', pair?.symbol, pair?.scoped];
+  const key = ['snapshot', pair ? strategyKey(pair) : undefined, pair?.scoped];
   const acceptSnapshot = (data: Snapshot) => {
-    if (!isCurrentSnapshot(data, client.getQueryData<Snapshot>(key), pair?.symbol)) return false;
+    if (!isCurrentSnapshot(data, client.getQueryData<Snapshot>(key), pair)) return false;
     publishSocketQueryData(client, key, data);
   };
   const socket = useSocket(pair && pairPath(pair, 'ws'), 'snapshot', acceptSnapshot);
@@ -297,7 +309,7 @@ export function usePairSnapshot(pair: Pair | undefined) {
     const data = await api<Snapshot>(pairPath(pair, 'status'), { signal });
     const current = client.getQueryData<Snapshot>(key);
     // Returning cached data as a success would renew its age without a new observation.
-    if (!isCurrentSnapshot(data, current, pair.symbol)) throw new Error('快照无效或尚未更新，请稍后重试');
+    if (!isCurrentSnapshot(data, current, pair)) throw new Error('快照无效或尚未更新，请稍后重试');
     return data;
   }, socket, !!pair);
   const socketSilent = useExpired(pair && socket.connected ? socket.lastReceived + SOCKET_LIVE_MS - 1 : -Infinity);

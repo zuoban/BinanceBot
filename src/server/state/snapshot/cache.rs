@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, StrategyType};
 use crate::db::Database;
 use crate::types::{AccountInfo, BotStatus, HourlyTradeStats, TradeRecord, TradingMode};
 use chrono::{DateTime, Utc};
@@ -23,6 +23,12 @@ pub(crate) struct AccountSnapshot {
 
 #[derive(PartialEq, Serialize)]
 pub(super) struct AccountSnapshotData {
+    pub(super) strategy_id: String,
+    pub(super) strategy_type: StrategyType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) strategy_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) position_side: Option<String>,
     pub(super) symbol: String,
     pub(super) status: BotStatus,
     pub(super) account_scope: String,
@@ -63,6 +69,7 @@ pub(crate) fn encode_accounts_frame(frame: &AccountFrame) -> serde_json::Result<
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct SnapshotScope {
+    pub(super) strategy_id: String,
     pub(super) symbol: String,
     pub(super) mode: TradingMode,
 }
@@ -70,6 +77,7 @@ pub(super) struct SnapshotScope {
 impl SnapshotScope {
     pub(super) fn from_config(config: &AppConfig) -> Self {
         Self {
+            strategy_id: config.resolved_strategy_id(),
             symbol: config.exchange.symbol.clone(),
             mode: config.exchange.trading_mode(),
         }
@@ -78,6 +86,7 @@ impl SnapshotScope {
 
 #[derive(PartialEq, Eq)]
 struct TradeKey {
+    strategy_id: String,
     symbol: String,
     mode: TradingMode,
     hour: i64,
@@ -150,6 +159,10 @@ pub(super) fn bot_snapshot_content_unchanged(
     current: &crate::types::BotSnapshot,
 ) -> bool {
     previous.status == current.status
+        && previous.strategy_id == current.strategy_id
+        && previous.strategy_type == current.strategy_type
+        && previous.strategy_name == current.strategy_name
+        && previous.position_side == current.position_side
         && previous.mode == current.mode
         && previous.account_scope == current.account_scope
         && previous.symbol == current.symbol
@@ -159,6 +172,10 @@ pub(super) fn bot_snapshot_content_unchanged(
         && previous.account == current.account
         && previous.account_cny_rate == current.account_cny_rate
         && previous.grid_config == current.grid_config
+        && previous.martingale_config == current.martingale_config
+        && previous.martingale_state == current.martingale_state
+        && previous.trend_config == current.trend_config
+        && previous.trend_state == current.trend_state
         && previous.active_orders == current.active_orders
         && previous.recent_trades == current.recent_trades
         && previous.hourly_trade_stats == current.hourly_trade_stats
@@ -222,7 +239,7 @@ impl SnapshotCharts {
     pub(super) fn is_current(&self, config: &AppConfig, db: &Database) -> bool {
         self.stable
             && self.scope == SnapshotScope::from_config(config)
-            && self.revision == db.symbol_trade_revision(&self.scope.symbol)
+            && self.revision == db.symbol_trade_revision(&self.scope.strategy_id)
     }
 }
 
@@ -235,8 +252,9 @@ impl SnapshotCache {
     ) -> SnapshotCharts {
         // Serialize only dashboard readers; trading never takes this mutex.
         let mut cache = self.trades.lock().await;
-        let revision = db.symbol_trade_revision(&scope.symbol);
+        let revision = db.symbol_trade_revision(&scope.strategy_id);
         let key = TradeKey {
+            strategy_id: scope.strategy_id.clone(),
             symbol: scope.symbol.clone(),
             mode: scope.mode,
             hour: now.timestamp().div_euclid(3600),
@@ -257,14 +275,18 @@ impl SnapshotCache {
         let query_scope = scope.clone();
         let value = db
             .run_blocking(move |db| {
-                db.get_hourly_trade_stats(&query_scope.symbol, query_scope.mode, now)
+                db.get_hourly_trade_stats_for_strategy(
+                    &query_scope.strategy_id,
+                    query_scope.mode,
+                    now,
+                )
             })
             .await
             .map_err(|error| warn!("Failed to load hourly trade counts: {}", error))
             .ok();
         let stable = commit_token.is_some()
             && db.trade_commit_stable_token() == commit_token
-            && db.symbol_trade_revision(&scope.symbol) == revision;
+            && db.symbol_trade_revision(&scope.strategy_id) == revision;
         if stable {
             *cache = Some(CachedQuery::new(key, value.clone(), now));
         }

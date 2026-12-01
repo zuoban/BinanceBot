@@ -184,6 +184,7 @@ pub(super) fn pnl_totals_on(
     ))
 }
 
+#[cfg(test)]
 pub(super) fn pnl_rollup_on(
     conn: &Connection,
     symbol: &str,
@@ -369,6 +370,7 @@ pub(super) fn verify_batch_on<'a>(
     }
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn stats_on(
     conn: &Connection,
     symbol: &str,
@@ -496,6 +498,9 @@ pub(super) fn today_pnl_on(
     let groups = scan_window_rollups_on(conn, window_start, now, true)?
         .into_iter()
         .map(|((mode, symbol), rollup)| crate::types::TodayPnlGroup {
+            strategy_id: String::new(),
+            strategy_type: crate::config::StrategyType::Grid,
+            position_side: None,
             symbol,
             mode: TradingMode::from_db(&mode),
             realized_pnl: rollup.realized_pnl,
@@ -538,6 +543,116 @@ pub(super) fn load_boundary_rollup_on(
         }
     }
     Ok(value)
+}
+
+pub(super) fn stats_for_strategy_on(
+    conn: &Connection,
+    strategy_id: &str,
+    mode: TradingMode,
+    now: DateTime<Utc>,
+) -> Result<HourlyTradeStats> {
+    let window_start = beijing_midnight(now);
+    let first_hour = window_start.timestamp();
+    let last_hour = hour(now);
+    let mut result = HourlyTradeStats {
+        window_start,
+        window_end: now,
+        buckets: (first_hour..=last_hour)
+            .step_by(3600)
+            .filter_map(|timestamp| {
+                DateTime::from_timestamp(timestamp, 0).map(|hour_start| HourlyTradeCount {
+                    hour_start,
+                    buy_count: 0,
+                    sell_count: 0,
+                })
+            })
+            .collect(),
+        realized_pnl: Decimal::ZERO,
+        pending_pnl_count: 0,
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT timestamp, side, realized_pnl, pnl_verified FROM trades
+         WHERE strategy_id = ?1 AND mode = ?2 AND timestamp >= ?3 AND timestamp <= ?4",
+    )?;
+    let mut rows = stmt.query(params![
+        strategy_id,
+        mode.as_str(),
+        super::format_sqlite_timestamp(window_start),
+        super::format_sqlite_timestamp(now),
+    ])?;
+    while let Some(row) = rows.next()? {
+        let timestamp: DateTime<Utc> = row.get(0)?;
+        if timestamp < window_start || timestamp > now {
+            continue;
+        }
+        let bucket = hour(timestamp);
+        let side: String = row.get(1)?;
+        let verified: bool = row.get(3)?;
+        if let Some(slot) = usize::try_from((bucket - first_hour) / 3600)
+            .ok()
+            .and_then(|i| result.buckets.get_mut(i))
+        {
+            if side == "BUY" {
+                slot.buy_count = slot.buy_count.saturating_add(1);
+            } else if side == "SELL" {
+                slot.sell_count = slot.sell_count.saturating_add(1);
+            }
+        }
+        if verified {
+            let pnl = Decimal::from_str(&row.get::<_, String>(2)?)?;
+            result.realized_pnl = result.realized_pnl.saturating_add(pnl);
+        } else {
+            result.pending_pnl_count = result.pending_pnl_count.saturating_add(1);
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn pnl_rollup_for_strategy_on(
+    conn: &Connection,
+    strategy_id: &str,
+    mode: TradingMode,
+) -> Result<(Decimal, Decimal, usize, usize)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT symbol, realized_pnl, commission, pnl_verified, commission_asset FROM trades
+         WHERE strategy_id = ?1 AND mode = ?2",
+    )?;
+    let mut rows = stmt.query(params![strategy_id, mode.as_str()])?;
+    let mut rollup = PnlRollup::default();
+    while let Some(row) = rows.next()? {
+        let symbol: String = row.get(0)?;
+        let verified: bool = row.get(3)?;
+        if verified {
+            rollup.pnl = rollup
+                .pnl
+                .saturating_add(Decimal::from_str(&row.get::<_, String>(1)?)?);
+            let fee = Decimal::from_str(&row.get::<_, String>(2)?)?;
+            let asset: Option<String> = row.get(4)?;
+            let non_quote = asset.as_deref().map(str::trim).filter(|raw| {
+                !raw.is_empty()
+                    && crate::types::quote_asset(&symbol)
+                        .is_none_or(|quote| !raw.eq_ignore_ascii_case(quote))
+            });
+            match non_quote {
+                None => rollup.commission = rollup.commission.saturating_add(fee),
+                Some(raw) if raw.eq_ignore_ascii_case("MIXED") => {
+                    rollup.commission = rollup.commission.saturating_add(fee);
+                    rollup.non_quote_commission = rollup.non_quote_commission.saturating_add(1);
+                }
+                Some(_) => {
+                    rollup.non_quote_commission = rollup.non_quote_commission.saturating_add(1);
+                }
+            }
+        } else {
+            rollup.pending = rollup.pending.saturating_add(1);
+        }
+    }
+    Ok((
+        rollup.pnl,
+        rollup.commission,
+        rollup.non_quote_commission.max(0) as usize,
+        rollup.pending.max(0) as usize,
+    ))
 }
 
 #[cfg(test)]

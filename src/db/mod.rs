@@ -11,7 +11,7 @@ use tracing::info;
 macro_rules! select_trades_sql {
     ($suffix:literal) => {
         concat!(
-            "SELECT trade_id, client_order_id, symbol, side, price, quantity, amount_usdc, realized_pnl, commission, pnl_verified, is_maker, timestamp, note, mode, commission_asset FROM trades ",
+            "SELECT trade_id, client_order_id, symbol, side, price, quantity, amount_usdc, realized_pnl, commission, pnl_verified, is_maker, timestamp, note, mode, commission_asset, strategy_id, strategy_type, position_side FROM trades ",
             $suffix
         )
     };
@@ -228,7 +228,7 @@ type TodayPnlCacheEntry = (
 #[derive(Default)]
 struct RevisionTracker {
     revision: AtomicU64,
-    by_symbol: Mutex<(u64, HashMap<String, u64>)>,
+    by_scope: Mutex<(u64, HashMap<String, u64>)>,
 }
 
 impl RevisionTracker {
@@ -236,19 +236,23 @@ impl RevisionTracker {
         self.revision.load(Ordering::Acquire)
     }
 
-    fn for_symbol(&self, symbol: &str) -> u64 {
-        let (cleared, symbols) = &*self.by_symbol.lock_unpoisoned();
-        symbols.get(symbol).copied().unwrap_or(*cleared)
+    fn for_scope(&self, scope: &str) -> u64 {
+        let (cleared, scopes) = &*self.by_scope.lock_unpoisoned();
+        scopes.get(scope).copied().unwrap_or(*cleared)
     }
 
-    fn publish(&self, symbol: &str) {
-        let mut state = self.by_symbol.lock_unpoisoned();
+    fn publish_many(&self, scopes: &[&str]) {
+        let mut state = self.by_scope.lock_unpoisoned();
         let revision = self.revision.fetch_add(1, Ordering::Release) + 1;
-        state.1.insert(symbol.to_owned(), revision);
+        for scope in scopes {
+            if !scope.is_empty() {
+                state.1.insert((*scope).to_owned(), revision);
+            }
+        }
     }
 
     fn clear_all(&self) {
-        let mut state = self.by_symbol.lock_unpoisoned();
+        let mut state = self.by_scope.lock_unpoisoned();
         state.0 = self.revision.fetch_add(1, Ordering::Release) + 1;
         state.1.clear();
     }
@@ -552,33 +556,40 @@ impl Database {
             CREATE TABLE IF NOT EXISTS account_hourly_snapshots (hour INTEGER PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS daily_snapshots (date TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS history_account_ids (identity BLOB PRIMARY KEY, account_id TEXT NOT NULL UNIQUE);
-            CREATE TABLE IF NOT EXISTS pair_runtime (symbol TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (symbol, mode));
-            CREATE TABLE IF NOT EXISTS paper_accounts (symbol TEXT PRIMARY KEY, position_json TEXT NOT NULL, account_json TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS pair_execution_guard (symbol TEXT NOT NULL, mode TEXT NOT NULL, dirty INTEGER NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE IF NOT EXISTS pair_runtime (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));
+            CREATE INDEX IF NOT EXISTS idx_pair_runtime_symbol_mode ON pair_runtime (symbol, mode);
+            CREATE TABLE IF NOT EXISTS paper_accounts (strategy_id TEXT NOT NULL DEFAULT '' PRIMARY KEY, symbol TEXT NOT NULL, position_json TEXT NOT NULL, account_json TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_paper_accounts_symbol ON paper_accounts (symbol);
+            CREATE TABLE IF NOT EXISTS pair_execution_guard (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, dirty INTEGER NOT NULL, PRIMARY KEY (strategy_id, mode));
+            CREATE INDEX IF NOT EXISTS idx_pair_execution_guard_symbol_mode ON pair_execution_guard (symbol, mode);
             CREATE TABLE IF NOT EXISTS trades (
                 trade_id TEXT PRIMARY KEY, client_order_id TEXT NOT NULL, symbol TEXT NOT NULL,
                 mode TEXT NOT NULL DEFAULT 'UNKNOWN', side TEXT NOT NULL, price TEXT NOT NULL,
                 quantity TEXT NOT NULL, amount_usdc TEXT NOT NULL, realized_pnl TEXT NOT NULL,
                 commission TEXT NOT NULL, pnl_verified INTEGER NOT NULL DEFAULT 0,
                 is_maker INTEGER NOT NULL, timestamp TEXT NOT NULL, note TEXT NOT NULL,
-                stats_hour INTEGER, commission_asset TEXT
+                stats_hour INTEGER, commission_asset TEXT,
+                strategy_id TEXT, strategy_type TEXT, position_side TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades (timestamp DESC);
             CREATE TABLE IF NOT EXISTS cleared_trade_ids (trade_id TEXT PRIMARY KEY, client_order_id TEXT NOT NULL, mode TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_cleared_trade_order ON cleared_trade_ids (client_order_id, mode);
-            CREATE TABLE IF NOT EXISTS cleared_pair_openings (symbol TEXT NOT NULL, mode TEXT NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, quantity TEXT NOT NULL, PRIMARY KEY (symbol, mode, client_order_id));
-            CREATE TABLE IF NOT EXISTS execution_frontiers (symbol TEXT NOT NULL, mode TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY (symbol, mode));
-            CREATE TABLE IF NOT EXISTS managed_orders (client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, order_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cleared_pair_openings (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, quantity TEXT NOT NULL, PRIMARY KEY (strategy_id, mode, client_order_id));
+            CREATE INDEX IF NOT EXISTS idx_cleared_pair_openings_symbol_mode ON cleared_pair_openings (symbol, mode);
+            CREATE TABLE IF NOT EXISTS execution_frontiers (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));
+            CREATE INDEX IF NOT EXISTS idx_execution_frontiers_symbol_mode ON execution_frontiers (symbol, mode);
+            CREATE TABLE IF NOT EXISTS managed_orders (client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, order_json TEXT NOT NULL, updated_at TEXT NOT NULL, strategy_id TEXT, position_side TEXT);
             CREATE INDEX IF NOT EXISTS idx_managed_orders_symbol ON managed_orders (symbol);
-            CREATE TABLE IF NOT EXISTS order_identity_observations (account_key BLOB NOT NULL, client_order_id TEXT NOT NULL, expected_symbol TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, expected_json TEXT NOT NULL, observed_json TEXT NOT NULL, PRIMARY KEY (account_key, client_order_id, expected_symbol, observed_client_order_id, observed_symbol, observed_side, observed_order_id));
-            CREATE TABLE IF NOT EXISTS initial_order_responses (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, response_json TEXT NOT NULL, observation_id TEXT NOT NULL UNIQUE, batch_id TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS terminal_order_disagreements (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, first_json TEXT NOT NULL, conflicting_json TEXT NOT NULL, PRIMARY KEY (account_key, expected_symbol, client_order_id, first_json, conflicting_json));
-            CREATE TABLE IF NOT EXISTS pair_intents (parent_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, order_json TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS remainder_plans (target_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, active INTEGER NOT NULL, plan_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_active_remainder_plan ON remainder_plans (symbol, mode) WHERE active = 1;
+            CREATE TABLE IF NOT EXISTS order_identity_observations (account_key BLOB NOT NULL, client_order_id TEXT NOT NULL, expected_symbol TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, expected_json TEXT NOT NULL, observed_json TEXT NOT NULL, strategy_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (account_key, client_order_id, expected_symbol, observed_client_order_id, observed_symbol, observed_side, observed_order_id));
+            CREATE TABLE IF NOT EXISTS initial_order_responses (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, response_json TEXT NOT NULL, observation_id TEXT NOT NULL UNIQUE, batch_id TEXT NOT NULL, strategy_id TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS terminal_order_disagreements (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, first_json TEXT NOT NULL, conflicting_json TEXT NOT NULL, strategy_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (account_key, expected_symbol, client_order_id, first_json, conflicting_json));
+            CREATE TABLE IF NOT EXISTS pair_intents (parent_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, order_json TEXT NOT NULL, created_at TEXT NOT NULL, strategy_id TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS remainder_plans (target_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, active INTEGER NOT NULL, plan_json TEXT NOT NULL, updated_at TEXT NOT NULL, strategy_id TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS bot_runtime (id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS grid_stats (id INTEGER PRIMARY KEY CHECK (id = 1), total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS scoped_grid_stats (symbol TEXT NOT NULL, mode TEXT NOT NULL, total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE IF NOT EXISTS scoped_grid_stats (strategy_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, mode TEXT NOT NULL, total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));
+            CREATE INDEX IF NOT EXISTS idx_scoped_grid_stats_symbol_mode ON scoped_grid_stats (symbol, mode);
+            CREATE TABLE IF NOT EXISTS strategy_runtime_state (strategy_id TEXT NOT NULL, mode TEXT NOT NULL, strategy_type TEXT NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (strategy_id, mode));
             CREATE TABLE IF NOT EXISTS auth_sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL);
             "#,
         )

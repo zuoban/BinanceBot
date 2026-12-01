@@ -151,7 +151,7 @@ async fn account_stream_authenticates_pushes_live_balances_and_rejects_revoked_s
         assert_eq!(first["type"], "accounts");
         assert_eq!(first["data"]["pairs"].as_array().unwrap().len(), 1);
         let snapshot = &first["data"]["pairs"][0]["snapshot"];
-        assert_eq!(snapshot.as_object().unwrap().len(), 8);
+        assert_eq!(snapshot.as_object().unwrap().len(), 11);
         assert_eq!(snapshot["account_scope"].as_str().unwrap().len(), 16);
         assert!(snapshot["ticker"]["mark_update_time"].is_string());
         assert!(snapshot["ticker"]["mark_price"].is_string());

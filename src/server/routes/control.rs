@@ -101,6 +101,17 @@ pub(super) fn control_action(
                 Some(receiver),
             ))
         }
+        "close_round" => {
+            let expected_mode = require_expected_mode(payload, "结清当前轮次")?;
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            Ok((
+                BotControlAction::CloseRound {
+                    expected_mode,
+                    reply,
+                },
+                Some(receiver),
+            ))
+        }
         _ => Err("未知操作指令".into()),
     }
 }
@@ -164,6 +175,7 @@ fn control_action_label(action: &BotControlAction) -> &'static str {
         BotControlAction::CancelAll | BotControlAction::CancelAllAlreadyPersisted => "cancel_all",
         BotControlAction::Rebalance { .. } => "rebalance",
         BotControlAction::Reverse { .. } => "reverse",
+        BotControlAction::CloseRound { .. } => "close_round",
         BotControlAction::UpdateConfig { .. } => "update_config",
         BotControlAction::UpdateGlobalConfig { .. } => "update_global_config",
         BotControlAction::GlobalRiskCancel => "global_risk_cancel",

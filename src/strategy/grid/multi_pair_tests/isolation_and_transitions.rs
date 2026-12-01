@@ -26,7 +26,7 @@ async fn periodic_reconciliation_preserves_critical_budget_for_cancellation() {
                             Json(json!([{
                                 "orderId": 123, "clientOrderId": "gb_test",
                                 "symbol": "SOLUSDC", "status": "NEW", "price": "100",
-                                "origQty": "1", "executedQty": "0", "side": "BUY",
+                                "origQty": "1", "executedQty": "0", "side": "BUY", "positionSide": "LONG",
                                 "type": "LIMIT", "timeInForce": "GTX", "updateTime": 0
                             }]))
                         }
@@ -51,6 +51,7 @@ async fn periodic_reconciliation_preserves_critical_budget_for_cancellation() {
                             "origQty": "1",
                             "executedQty": "0",
                             "side": "BUY",
+                            "positionSide": "LONG",
                             "type": "LIMIT",
                             "timeInForce": "GTX"
                         }))
@@ -107,11 +108,18 @@ async fn live_pair_sync_shares_account_but_keeps_positions_and_assets_separate()
                         Some(symbol) => vec![symbol.as_str()],
                         None => vec!["SOLUSDC", "BTCUSDT"],
                     };
-                    Json(symbols.into_iter().map(|symbol| json!({
-                        "symbol": symbol, "positionSide": "BOTH",
-                        "positionAmt": "0", "entryPrice": "0", "markPrice": "100",
-                        "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"
-                    })).collect::<Vec<_>>())
+                    Json(symbols.into_iter().flat_map(|symbol| [
+                        json!({
+                            "symbol": symbol, "positionSide": "LONG",
+                            "positionAmt": "0", "entryPrice": "0", "markPrice": "100",
+                            "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"
+                        }),
+                        json!({
+                            "symbol": symbol, "positionSide": "SHORT",
+                            "positionAmt": "0", "entryPrice": "0", "markPrice": "100",
+                            "unRealizedProfit": "0", "liquidationPrice": "0", "leverage": "20"
+                        }),
+                    ]).collect::<Vec<_>>())
                 }
             }),
         )
@@ -453,6 +461,7 @@ async fn mode_changes_keep_pause_after_database_reopen_for_live() {
     use axum::{routing::get, Json, Router};
     use serde_json::json;
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async { Json(json!({"dualSidePosition": true})) }))
         .route("/fapi/v1/time", get(|| async { Json(json!({"serverTime":Utc::now().timestamp_millis()})) }))
         .route("/fapi/v1/exchangeInfo", get(|| async {
             Json(json!({"symbols":[{"symbol":"SOLUSDC","status":"TRADING","pricePrecision":2,"quantityPrecision":2,"filters":[{"filterType":"PRICE_FILTER","minPrice":"0.01","maxPrice":"100000","tickSize":"0.01"},{"filterType":"LOT_SIZE","minQty":"0.01","maxQty":"100000","stepSize":"0.01"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}))
@@ -460,7 +469,7 @@ async fn mode_changes_keep_pause_after_database_reopen_for_live() {
         .route("/fapi/v1/ticker/price", get(|| async { Json(json!({"symbol":"SOLUSDC","price":"100","time":0})) }))
         .route("/fapi/v1/openOrders", get(|| async { Json(json!([])) }))
         .route("/fapi/v2/positionRisk", get(|| async {
-            Json(json!([{"symbol":"SOLUSDC","positionAmt":"0","entryPrice":"0","markPrice":"100","unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}]))
+            Json(json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"0","entryPrice":"0","markPrice":"100","unRealizedProfit":"0","liquidationPrice":"0","leverage":"1"}]))
         }))
         .route("/fapi/v2/account", get(|| async {
             Json(json!({"totalWalletBalance":"10000","totalMarginBalance":"10000","totalUnrealizedProfit":"0","availableBalance":"10000","assets":[{"asset":"USDC","walletBalance":"10000","marginBalance":"10000","availableBalance":"10000","unrealizedProfit":"0"}]}))

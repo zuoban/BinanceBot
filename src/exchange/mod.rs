@@ -14,4 +14,8 @@ pub(crate) use cache_entries::SharedRequestPending;
 pub use client::BinanceFuturesClient;
 pub(crate) use client::ExchangeError;
 pub(crate) use model::*;
-pub(crate) use ws::{MarketStreamHub, UserDataHub, UserDataScope};
+#[allow(unused_imports)]
+pub(crate) use ws::{
+    KlineStreamHub, KlineSubscription, KlineSubscriptionKey, MarketStreamHub, UserDataHub,
+    UserDataScope,
+};

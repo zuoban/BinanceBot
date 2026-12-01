@@ -46,7 +46,7 @@ async fn start_shared_request(
         fake.block_position.store(true, Ordering::SeqCst);
         let cache = engine.position_cache.clone();
         tokio::spawn(async move {
-            cache.get(&client, "SOLUSDC").await.unwrap();
+            cache.get(&client, "SOLUSDC", "LONG").await.unwrap();
         })
     } else {
         fake.block_account.store(true, Ordering::SeqCst);

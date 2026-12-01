@@ -34,6 +34,12 @@ pub(crate) struct DailyPositionGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DailyPositionItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_type: Option<crate::config::StrategyType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<String>,
     pub symbol: String,
     pub mode: TradingMode,
     pub direction: crate::types::GridDirection,
@@ -47,6 +53,12 @@ pub(crate) struct DailyPositionItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DailyTradeGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_type: Option<crate::config::StrategyType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<String>,
     pub symbol: String,
     pub mode: TradingMode,
     pub buy_count: u64,
@@ -98,6 +110,12 @@ fn build_daily_position_item(
         (None, None)
     };
     DailyPositionItem {
+        strategy_id: (!snapshot.strategy_id.is_empty()).then(|| snapshot.strategy_id.clone()),
+        strategy_type: Some(snapshot.strategy_type),
+        position_side: snapshot
+            .position_side
+            .clone()
+            .or_else(|| Some(snapshot.grid_config.direction.leg_str().to_string())),
         symbol: snapshot.symbol.clone(),
         mode,
         direction: snapshot.grid_config.direction,
@@ -198,6 +216,7 @@ fn collect_daily_buckets(
             .as_str()
             .cmp(b.mode.as_str())
             .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.strategy_id.cmp(&b.strategy_id))
     });
     (account_buckets, position_buckets, pair_positions)
 }

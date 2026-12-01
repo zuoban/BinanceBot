@@ -37,6 +37,7 @@ async fn bulk_cancel_conflicting_fill_response_revokes_global_readiness() {
             orig_qty: order.quantity,
             executed_qty: Decimal::ZERO,
             side: "BUY".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -122,6 +123,7 @@ async fn bulk_cancel_identity_conflict_remains_blocked_after_list_disappears_and
             orig_qty: original.quantity,
             executed_qty: Decimal::ZERO,
             side: "BUY".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -226,6 +228,7 @@ async fn bulk_cancel_keeps_provisional_order_when_managed_read_or_write_fails() 
                 orig_qty: order.quantity,
                 executed_qty: Decimal::ZERO,
                 side: "BUY".into(),
+                position_side: Some("LONG".into()),
                 order_type: "LIMIT".into(),
                 time_in_force: "GTX".into(),
                 update_time: None,
@@ -283,7 +286,7 @@ async fn inconsistent_open_order_is_retained_in_memory_when_managed_order_loadin
                 Json(
                     json!([{"orderId":123, "clientOrderId":"gb_unknown_db", "symbol":"SOLUSDC",
                 "status":"FILLED", "price":"100", "origQty":"2", "executedQty":"0",
-                "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]),
+                "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]),
                 )
             }),
         );
@@ -396,7 +399,7 @@ async fn recovered_managed_metadata_survives_normal_and_terminal_snapshots() {
                     if current == 2 { return Json(json!([])); }
                     Json(json!([{"orderId":123, "clientOrderId":"gb_metadata", "symbol":"SOLUSDC",
                         "status":if current == 0 { "FILLED" } else { "NEW" }, "price":"100", "origQty":"2", "executedQty":"0",
-                        "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]))
+                        "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]))
                 }
             }
         })).route("/fapi/v1/order", get({
@@ -407,7 +410,7 @@ async fn recovered_managed_metadata_survives_normal_and_terminal_snapshots() {
                     Json(json!({"orderId":123, "clientOrderId":"gb_metadata", "symbol":"SOLUSDC",
                         "status":if stage.load(Ordering::SeqCst) == 1 {"NEW"} else {"FILLED"},
                         "price":"100", "origQty":"2", "executedQty":"0",
-                        "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}))
+                        "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}))
                 }
             }
         }));
@@ -498,7 +501,7 @@ async fn provisional_identity_conflict_remains_blocked_until_exchange_matches_di
                 let current = stage.load(Ordering::SeqCst);
                 Json(json!([{"orderId":if current == 2 {123} else {456}, "clientOrderId":"gb_conflict",
                     "symbol":"SOLUSDC", "status":if current == 0 {"FILLED"} else {"NEW"},
-                    "price":"100", "origQty":"2", "executedQty":"0", "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}]))
+                    "price":"100", "origQty":"2", "executedQty":"0", "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}]))
             }
         }
     })).route("/fapi/v1/order", get({
@@ -510,7 +513,7 @@ async fn provisional_identity_conflict_remains_blocked_until_exchange_matches_di
             } else {456};
             Json(json!({"orderId":id, "clientOrderId":"gb_conflict", "symbol":"SOLUSDC",
                 "status":if current != 2 {"FILLED"} else if id == 456 {"CANCELED"} else {"NEW"},
-                "price":"100", "origQty":"2", "executedQty":"0", "side":"BUY", "type":"LIMIT", "timeInForce":"GTX"}))
+                "price":"100", "origQty":"2", "executedQty":"0", "side":"BUY", "positionSide":"LONG", "type":"LIMIT", "timeInForce":"GTX"}))
         }}
     }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

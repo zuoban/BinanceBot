@@ -272,6 +272,7 @@ pub(crate) fn sanitized_probe_error(prefix: &str, error: &anyhow::Error) -> Stri
             crate::exchange::ExchangeError::Other(msg)
             | crate::exchange::ExchangeError::RequestRejected(msg)
             | crate::exchange::ExchangeError::PostOnlyRejected(msg)
+            | crate::exchange::ExchangeError::WouldImmediatelyTrigger(msg)
             | crate::exchange::ExchangeError::ExecutionUnknown { msg, .. } => {
                 format!("{prefix}：{}", format_probe_detail(msg))
             }

@@ -27,6 +27,7 @@ struct Exchange {
     rules_unavailable: Arc<AtomicBool>,
     position_unavailable: Arc<AtomicBool>,
     position_flat: Arc<AtomicBool>,
+    position_short: Arc<AtomicBool>,
     fill_on_submit: Arc<AtomicU8>,
     position_large: Arc<AtomicBool>,
     liquidation_close_after_submission: Arc<AtomicBool>,
@@ -56,6 +57,7 @@ struct Exchange {
 
 async fn exchange_server(fake: Exchange) -> (String, JoinHandle<()>) {
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async { Json(json!({"dualSidePosition": true})) }))
         .route("/fapi/v1/exchangeInfo", get(|State(fake): State<Exchange>| async move {
             if fake.rules_unavailable.load(Ordering::SeqCst) {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code": -1007, "msg": "unavailable"})));
@@ -113,7 +115,9 @@ async fn exchange_server(fake: Exchange) -> (String, JoinHandle<()>) {
                 client_order_id: id.clone(), symbol: query["symbol"].clone(), status: "NEW".into(),
                 price: query["price"].parse().unwrap(), avg_price: None,
                 orig_qty: query["quantity"].parse().unwrap(), executed_qty: dec!(0),
-                side: query["side"].clone(), order_type: "LIMIT".into(),
+                side: query["side"].clone(),
+                position_side: query.get("positionSide").cloned().or_else(|| Some("LONG".into())),
+                order_type: "LIMIT".into(),
                 time_in_force: query["timeInForce"].clone(), update_time: None,
             };
             match fake.fill_on_submit.load(Ordering::SeqCst) {
@@ -214,9 +218,17 @@ async fn exchange_server(fake: Exchange) -> (String, JoinHandle<()>) {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"msg":"unavailable"})));
             }
             let amount = if fake.position_flat.load(Ordering::SeqCst) { "0" } else if fake.position_large.load(Ordering::SeqCst) { "2" } else { "1" };
+            let (long_amt, short_amt) = if fake.position_short.load(Ordering::SeqCst) {
+                if amount == "0" { ("0".to_string(), "0".to_string()) } else { ("0".to_string(), format!("-{amount}")) }
+            } else {
+                (amount.to_string(), "0".to_string())
+            };
             let liquidation = if fake.liquidation_close_after_submission.load(Ordering::SeqCst)
                 && !fake.posts.lock().unwrap().is_empty() { "95" } else { "0" };
-            (StatusCode::OK, Json(json!([{"symbol":"SOLUSDC", "positionAmt":amount, "entryPrice":"100", "markPrice":"100.5", "unRealizedProfit":"0.5", "liquidationPrice":liquidation, "leverage":"1"}])))
+            (StatusCode::OK, Json(json!([
+                {"symbol":"SOLUSDC", "positionSide":"LONG", "positionAmt":long_amt, "entryPrice":"100", "markPrice":"100.5", "unRealizedProfit":"0.5", "liquidationPrice":liquidation, "leverage":"1"},
+                {"symbol":"SOLUSDC", "positionSide":"SHORT", "positionAmt":short_amt, "entryPrice":"100", "markPrice":"100.5", "unRealizedProfit":"0.5", "liquidationPrice":liquidation, "leverage":"1"}
+            ])))
         }))
         .route("/fapi/v2/account", get(|State(fake): State<Exchange>| async move {
             fake.account_calls.fetch_add(1, Ordering::SeqCst);
@@ -329,6 +341,7 @@ fn managed_price_fixture() -> (GridOrder, BinanceOrderResponse) {
         orig_qty: order.quantity,
         executed_qty: Decimal::ZERO,
         side: "BUY".into(),
+        position_side: Some("LONG".into()),
         order_type: "LIMIT".into(),
         time_in_force: "GTX".into(),
         update_time: None,

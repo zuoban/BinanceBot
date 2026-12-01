@@ -22,25 +22,12 @@ pub(super) fn opening_exposure_usdc<'a>(
     mark_price: Decimal,
     orders: impl IntoIterator<Item = &'a GridOrder>,
 ) -> Decimal {
-    let Some(mut total) = direction
-        .position_quantity(position_size)
-        .checked_mul(mark_price)
-    else {
-        return Decimal::MAX;
-    };
-    for order in orders
-        .into_iter()
-        .filter(|order| order.side == direction.opening_side())
-    {
-        let Some(notional) = order.price.checked_mul(order.quantity) else {
-            return Decimal::MAX;
-        };
-        let Some(next) = total.checked_add(notional) else {
-            return Decimal::MAX;
-        };
-        total = next;
-    }
-    total
+    crate::strategy::core::RiskGuardEvaluator::opening_exposure_usdc(
+        direction,
+        position_size,
+        mark_price,
+        orders,
+    )
 }
 
 #[cfg(test)]
@@ -61,34 +48,17 @@ pub(super) fn liquidation_too_close(
     liquidation: Decimal,
     threshold_pct: Option<Decimal>,
 ) -> bool {
-    let Some(threshold) = threshold_pct else {
-        return false;
-    };
-    if size.is_zero() || mark <= Decimal::ZERO || liquidation <= Decimal::ZERO {
-        return false;
-    }
-    let Some(gap) = (if size > Decimal::ZERO {
-        mark.checked_sub(liquidation)
-    } else {
-        liquidation.checked_sub(mark)
-    }) else {
-        return true;
-    };
-    if gap <= Decimal::ZERO {
-        return true;
-    }
-    let (Some(lhs), Some(rhs)) = (
-        gap.checked_mul(Decimal::ONE_HUNDRED),
-        threshold.checked_mul(mark),
-    ) else {
-        return true;
-    };
-    lhs <= rhs
+    crate::strategy::core::RiskGuardEvaluator::liquidation_too_close(
+        size,
+        mark,
+        liquidation,
+        threshold_pct,
+    )
 }
 
 impl GridTradingEngine {
     pub(super) fn mark_price_is_fresh(ticker: &TickerInfo) -> bool {
-        ticker.mark_price_is_fresh(Utc::now())
+        crate::strategy::core::RiskGuardEvaluator::mark_price_is_fresh(ticker)
     }
 
     pub(super) fn position_mark_is_fresh(
@@ -96,11 +66,10 @@ impl GridTradingEngine {
         sync_interval_secs: u64,
         position: &PositionInfo,
     ) -> bool {
-        let max_age = max_reconciliation_age_secs(sync_interval_secs);
-        position.mark_price > Decimal::ZERO
-            && position
-                .update_time
-                .is_some_and(|time| is_timestamp_fresh(time, Utc::now(), max_age))
+        crate::strategy::core::RiskGuardEvaluator::position_mark_is_fresh(
+            sync_interval_secs,
+            position,
+        )
     }
 
     pub(super) fn position_valuation_price(
@@ -109,10 +78,10 @@ impl GridTradingEngine {
         position: &PositionInfo,
         ticker: &TickerInfo,
     ) -> Decimal {
-        position.valuation_price_with_freshness(
+        crate::strategy::core::RiskGuardEvaluator::position_valuation_price(
+            sync_interval_secs,
+            position,
             ticker,
-            Self::mark_price_is_fresh(ticker),
-            self.position_mark_is_fresh(sync_interval_secs, position),
         )
     }
 

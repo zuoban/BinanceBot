@@ -108,12 +108,14 @@ impl GridTradingEngine {
                 return true;
             };
             let save_symbol = symbol.to_owned();
+            let strategy_id = self.state.strategy_id().to_string();
             match self
                 .state
                 .db
                 .run_blocking(move |db| {
-                    db.save_initial_order_response_snapshot(
+                    db.save_initial_order_response_snapshot_for_strategy(
                         account,
+                        &strategy_id,
                         &save_symbol,
                         &responses.responses,
                         &responses.identities,
@@ -144,11 +146,17 @@ impl GridTradingEngine {
         }
         let symbol = symbol.to_owned();
         let expected_client_id = expected_client_id.to_owned();
+        let strategy_id = self.state.strategy_id().to_string();
         match self
             .state
             .db
             .run_blocking(move |db| {
-                db.load_initial_order_response_timeline(account, &symbol, &expected_client_id)
+                db.load_initial_order_response_timeline_for_strategy(
+                    account,
+                    &strategy_id,
+                    &symbol,
+                    &expected_client_id,
+                )
             })
             .await
         {
@@ -179,10 +187,13 @@ impl GridTradingEngine {
         }
         let scope = symbol.to_owned();
         let ids = client_ids.to_vec();
+        let strategy_id = self.state.strategy_id().to_string();
         if let Err(error) = self
             .state
             .db
-            .run_blocking(move |db| db.delete_order_evidence_groups(account, &scope, &ids))
+            .run_blocking(move |db| {
+                db.delete_order_evidence_groups_for_strategy(account, &strategy_id, &scope, &ids)
+            })
             .await
         {
             error!("Could not clear resolved order evidence: {}", error);
@@ -234,12 +245,14 @@ impl GridTradingEngine {
         {
             let save_symbol = symbol.to_owned();
             let save_client_id = client_id.clone();
+            let strategy_id = self.state.strategy_id().to_string();
             if let Err(error) = self
                 .state
                 .db
                 .run_blocking(move |db| {
-                    db.save_terminal_order_disagreement(
+                    db.save_terminal_order_disagreement_for_strategy(
                         account,
+                        &strategy_id,
                         &save_symbol,
                         &save_client_id,
                         &evidence.0,
@@ -267,10 +280,17 @@ impl GridTradingEngine {
             return true;
         }
         let scope_symbol = symbol.to_owned();
+        let strategy_id = self.state.strategy_id().to_string();
         let result = self
             .state
             .db
-            .run_blocking(move |db| db.load_terminal_order_disagreements(account, &scope_symbol))
+            .run_blocking(move |db| {
+                db.load_terminal_order_disagreements_for_strategy(
+                    account,
+                    &strategy_id,
+                    &scope_symbol,
+                )
+            })
             .await;
         let stored_blocked = match result {
             Ok(records) => !records.is_empty(),
@@ -300,10 +320,13 @@ impl GridTradingEngine {
             return true;
         }
         let symbol_owned = symbol.to_owned();
+        let strategy_id = self.state.strategy_id().to_string();
         let records = match self
             .state
             .db
-            .run_blocking(move |db| db.load_identity_observations(account, &symbol_owned))
+            .run_blocking(move |db| {
+                db.load_identity_observations_for_strategy(account, &strategy_id, &symbol_owned)
+            })
             .await
         {
             Ok(records) => records,
@@ -347,10 +370,13 @@ impl GridTradingEngine {
         if records.is_empty() {
             return true;
         }
+        let strategy_id = self.state.strategy_id().to_string();
         match self
             .state
             .db
-            .run_blocking(move |db| db.save_identity_observations(account, &records))
+            .run_blocking(move |db| {
+                db.save_identity_observations_for_strategy(account, &strategy_id, &records)
+            })
             .await
         {
             Ok(()) => true,

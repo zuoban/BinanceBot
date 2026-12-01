@@ -8,6 +8,9 @@ use rust_decimal_macros::dec;
 
 fn trade(id: &str, symbol: &str, mode: TradingMode) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("order-{id}"),
         symbol: symbol.into(),

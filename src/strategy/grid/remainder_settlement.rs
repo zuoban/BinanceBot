@@ -78,9 +78,12 @@ impl GridTradingEngine {
             .cloned();
         let account = self.client.account_identity_key();
         let trusted = self.select_trusted_remainder_order(account, order, active, found.order_id);
-        if !trusted.matches_exchange_identity(found) || invalid_snapshot_price(found) {
+        let leg_scope = self.current_leg_scope().await;
+        if !trusted.matches_exchange_identity_for_scope(found, leg_scope)
+            || invalid_snapshot_price(found)
+        {
             self.block_reconciliation_and_invalidate_caches().await;
-            if !trusted.matches_exchange_identity(found) {
+            if !trusted.matches_exchange_identity_for_scope(found, leg_scope) {
                 self.track_identity_conflict(&trusted, found);
             }
             self.state

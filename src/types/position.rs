@@ -8,6 +8,12 @@ pub struct TradeRecord {
     pub trade_id: String,
     pub client_order_id: String,
     pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_type: Option<crate::config::StrategyType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<String>,
     #[serde(default)]
     pub mode: TradingMode,
     pub side: OrderSide,
@@ -65,6 +71,8 @@ impl TradeRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PositionInfo {
     pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<String>,
     pub size: Decimal,
     pub entry_price: Decimal,
     pub mark_price: Decimal,

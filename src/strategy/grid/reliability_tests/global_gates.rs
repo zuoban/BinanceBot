@@ -74,6 +74,9 @@ async fn terminal_intent_lookup_blocks_other_pair_until_risk_refresh() {
             .unwrap();
         } else {
             let trade = TradeRecord {
+                strategy_id: None,
+                strategy_type: None,
+                position_side: None,
                 trade_id: "grid:gb_gate_parent".into(),
                 client_order_id: "gb_gate_parent".into(),
                 symbol: "SOLUSDC".into(),
@@ -179,6 +182,9 @@ async fn empty_intent_drain_skips_writer_but_new_intent_waits_for_submission() {
         .unwrap()
         .insert(target.client_order_id.clone(), response);
     let trade = TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "grid:gb_concurrent_parent".into(),
         client_order_id: "gb_concurrent_parent".into(),
         symbol: "SOLUSDC".into(),
@@ -370,6 +376,9 @@ async fn recorded_fill_refreshes_account_and_global_risk_before_other_pair_can_s
         let (order, mut response) = managed_price_fixture();
         first_db.save_managed_order(&order).unwrap();
         let recorded = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("grid:{}", order.client_order_id),
             client_order_id: order.client_order_id.clone(),
             symbol: order.symbol.clone(),

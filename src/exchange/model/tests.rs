@@ -72,17 +72,24 @@ fn order_status_and_position_risk_helpers_classify_responses() {
         orig_qty: dec!(2.5),
         executed_qty: dec!(1.0),
         side: "BUY".into(),
+        position_side: Some("LONG".into()),
         order_type: "LIMIT".into(),
         time_in_force: "GTX".into(),
         update_time: None,
     };
     assert_eq!(order.remaining_qty(), dec!(1.5));
+    assert!(order.matches_leg(crate::config::PositionLegScope::Long));
+    assert!(!order.matches_leg(crate::config::PositionLegScope::Short));
+    assert!(order.matches_leg(crate::config::PositionLegScope::Both));
     assert!(order.has_valid_symbol_and_side("SOLUSDC"));
     assert!(!order.has_valid_symbol_and_side("BTCUSDT"));
     order.side = "INVALID".into();
     assert!(!order.has_valid_symbol_and_side("SOLUSDC"));
     order.executed_qty = dec!(3.0);
     assert_eq!(order.remaining_qty(), dec!(0));
+    let mut other_leg = order.clone();
+    other_leg.position_side = Some("SHORT".into());
+    assert!(!order.matches_identity(&other_leg));
     let risk = BinancePositionRisk {
         symbol: "SOLUSDC".into(),
         position_side: None,

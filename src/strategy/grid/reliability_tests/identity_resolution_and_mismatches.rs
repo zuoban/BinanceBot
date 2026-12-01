@@ -8,15 +8,15 @@ async fn corrected_same_order_side_with_fill_uses_normal_reconciliation() {
             .route("/fapi/v1/openOrders", get(|| async {
                 Json(json!([{"orderId":123,"clientOrderId":"gb_side_corrected","symbol":"SOLUSDC",
                     "status":"NEW","price":"100","origQty":"2","executedQty":"0",
-                    "side":"SELL","type":"LIMIT","timeInForce":"GTX"}]))
+                    "side":"SELL","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
             }))
             .route("/fapi/v1/order", get(move || async move {
                 Json(json!({"orderId":123,"clientOrderId":"gb_side_corrected","symbol":"SOLUSDC",
                     "status":if fully_filled {"FILLED"} else {"PARTIALLY_FILLED"}, "price":"100","origQty":"2",
-                    "executedQty":if fully_filled {"2"} else {"1"}, "side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                    "executedQty":if fully_filled {"2"} else {"1"}, "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
             }))
             .route("/fapi/v2/positionRisk", get(|| async {
-                Json(json!([{"symbol":"SOLUSDC","positionAmt":"2","entryPrice":"100","markPrice":"100",
+                Json(json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"2","entryPrice":"100","markPrice":"100",
                     "unRealizedProfit":"0","liquidationPrice":"0","leverage":"20"}]))
             }))
             .route("/fapi/v2/account", get(|| async {
@@ -96,7 +96,7 @@ async fn changed_window_restores_all_identity_observations_and_accepts_corrected
                 if stage.load(Ordering::SeqCst) > 0 { return Json(json!([])); }
                 Json(json!([{"orderId":789,"clientOrderId":"gb_many_conflicts","symbol":"SOLUSDC",
                     "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-                    "side":"BUY","type":"LIMIT","timeInForce":"GTX"}]))
+                    "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
             }}
         }))
         .route("/fapi/v1/order", get({
@@ -108,7 +108,7 @@ async fn changed_window_restores_all_identity_observations_and_accepts_corrected
                     let status = if stage.load(Ordering::SeqCst) == 0 { "FILLED" } else { "CANCELED" };
                     Json(json!({"orderId":id,"clientOrderId":"gb_many_conflicts","symbol":"SOLUSDC",
                         "status":status,"price":"100","origQty":"1","executedQty":"0",
-                        "side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                        "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
                 }
             }
         }));
@@ -219,6 +219,7 @@ async fn identity_conflict_can_resolve_through_confirmed_terminal_lookup() {
                     Decimal::ZERO
                 },
                 side: "BUY".into(),
+                position_side: Some("LONG".into()),
                 order_type: "LIMIT".into(),
                 time_in_force: "GTX".into(),
                 update_time: None,
@@ -257,6 +258,7 @@ async fn cancellation_confirmation_rejects_mismatched_identity() {
                             "clientOrderId":if mismatch == "client" {"gb_other"} else {"gb_cancel_mismatch"},
                             "symbol":if mismatch == "symbol" {"BTCUSDC"} else {"SOLUSDC"},
                             "side":if mismatch == "side" {"SELL"} else {"BUY"},
+                            "positionSide":"LONG",
                             "status":"CANCELED","price":"100","origQty":"1","executedQty":"0",
                             "type":"LIMIT","timeInForce":"GTX"}))
                     }
@@ -343,6 +345,7 @@ async fn terminal_lookup_rejects_mismatched_order_identity() {
                                 "clientOrderId":if mismatch == "client" {"gb_other"} else {"gb_terminal_mismatch"},
                                 "symbol":if mismatch == "symbol" {"BTCUSDC"} else {"SOLUSDC"},
                                 "side":if mismatch == "side" {"SELL"} else {"BUY"},
+                                "positionSide":"LONG",
                                 "status":"CANCELED","price":"100","origQty":"1","executedQty":"0",
                                 "type":"LIMIT","timeInForce":"GTX"}))
                         }
@@ -404,12 +407,13 @@ async fn conflicting_duplicate_open_orders_block_in_both_snapshot_orders_and_aft
                 let db = database();
                 let good = json!({"orderId":123,"clientOrderId":"gb_duplicate_snapshot","symbol":"SOLUSDC",
                     "status":"NEW","price":"100","origQty":"1","executedQty":"0",
-                    "side":"BUY","type":"LIMIT","timeInForce":"GTX"});
+                    "side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"});
                 let bad = json!({"orderId":if mismatch == "order_id" {456} else {123},
                     "clientOrderId":"gb_duplicate_snapshot",
                     "symbol":if mismatch == "symbol" {"BTCUSDC"} else {"SOLUSDC"},
                     "status":"NEW","price":"100","origQty":"1","executedQty":"0",
                     "side":if mismatch == "side" {"SELL"} else {"BUY"},
+                    "positionSide":"LONG",
                     "type":"LIMIT","timeInForce":"GTX"});
                 let snapshot = if reversed {
                     vec![bad, good]
@@ -504,7 +508,7 @@ async fn partial_snapshot_cannot_be_overwritten_by_older_single_order_queries() 
                 if stage.load(Ordering::SeqCst) != 0 { return Json(json!([])); }
                 Json(json!([{"orderId":123,"clientOrderId":"gb_partial_snapshot","symbol":"SOLUSDC",
                     "status":"PARTIALLY_FILLED","price":"100","avgPrice":"100","origQty":"2","executedQty":"0.5",
-                    "updateTime":2000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"}]))
+                    "updateTime":2000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}]))
             }}
         }))
         .route("/fapi/v1/order", get({
@@ -513,7 +517,7 @@ async fn partial_snapshot_cannot_be_overwritten_by_older_single_order_queries() 
                 queries.fetch_add(1, Ordering::SeqCst);
                 Json(json!({"orderId":123,"clientOrderId":"gb_partial_snapshot","symbol":"SOLUSDC",
                     "status":"NEW","price":"100","avgPrice":"100","origQty":"2","executedQty":"0",
-                    "updateTime":1000,"side":"BUY","type":"LIMIT","timeInForce":"GTX"}))
+                    "updateTime":1000,"side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX"}))
             }}
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -600,6 +604,7 @@ async fn live_submission_response_rejects_mismatched_identity_and_invalid_price(
                     "clientOrderId": if mismatch == "client" { "gb_other" } else { "gb_b_reliability" },
                     "symbol": if mismatch == "symbol" { "BTCUSDC" } else { "SOLUSDC" },
                     "side": if mismatch == "side" { "SELL" } else { "BUY" },
+                    "positionSide": "LONG",
                     "status": "NEW",
                     "price": if mismatch == "price" { "0" } else { "100" },
                     "origQty": "0.1",
@@ -679,6 +684,7 @@ async fn timeout_recovery_lookup_rejects_mismatched_identity_and_blocks_terminal
                             "clientOrderId": if case == "client" { "gb_other" } else { "gb_b_reliability" },
                             "symbol": if case == "symbol" { "BTCUSDC" } else { "SOLUSDC" },
                             "side": if case == "side" { "SELL" } else { "BUY" },
+                            "positionSide": "LONG",
                             "status": if filled { "FILLED" } else { "NEW" },
                             "price": if case == "price" { "0" } else { "100" },
                             "avgPrice": if filled { "100" } else { "0" },

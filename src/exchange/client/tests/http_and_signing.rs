@@ -50,6 +50,8 @@ async fn batch_orders_and_listen_key_endpoints_sign_and_parse_mixed_items() {
             post(|RawQuery(query): RawQuery| async move {
                 let q = query.unwrap_or_default();
                 assert!(q.contains("batchOrders=%5B"));
+                assert!(q.contains("positionSide"));
+                assert!(!q.contains("reduceOnly"));
                 assert!(q.contains("signature="));
                 Json(json!([
                     {
@@ -61,6 +63,7 @@ async fn batch_orders_and_listen_key_endpoints_sign_and_parse_mixed_items() {
                         "origQty": "0.01",
                         "executedQty": "0",
                         "side": "BUY",
+                        "positionSide": "LONG",
                         "type": "LIMIT",
                         "timeInForce": "GTX",
                         "updateTime": 1700000000000i64
@@ -131,20 +134,22 @@ async fn batch_orders_and_listen_key_endpoints_sign_and_parse_mixed_items() {
             NewOrderRequest {
                 symbol: "BTCUSDC",
                 side: "BUY",
+                position_side: "LONG",
                 price: "50000",
                 quantity: "0.01",
                 client_order_id: "grid_b_1",
                 post_only: true,
-                reduce_only: false,
+                is_closing: false,
             },
             NewOrderRequest {
                 symbol: "BTCUSDC",
                 side: "SELL",
+                position_side: "LONG",
                 price: "50100",
                 quantity: "0.01",
                 client_order_id: "grid_s_2",
                 post_only: true,
-                reduce_only: true,
+                is_closing: true,
             },
         ])
         .await
@@ -292,11 +297,12 @@ async fn locally_blocked_order_is_known_not_to_have_been_submitted() {
         .place_order(NewOrderRequest {
             symbol: "SOLUSDC",
             side: "BUY",
+            position_side: "LONG",
             price: "100",
             quantity: "1",
             client_order_id: "gb_test",
             post_only: true,
-            reduce_only: false,
+            is_closing: false,
         })
         .await
         .unwrap_err();
@@ -305,7 +311,7 @@ async fn locally_blocked_order_is_known_not_to_have_been_submitted() {
 }
 
 #[test]
-fn position_selection_accepts_one_way_short_and_rejects_hedge_mode() {
+fn position_selection_accepts_hedge_legs_and_rejects_one_way_mode() {
     let position = |side: &str, amount: &str| {
         serde_json::from_value::<BinancePositionRisk>(serde_json::json!({
             "symbol": "SOLUSDC", "positionSide": side, "positionAmt": amount,
@@ -314,13 +320,23 @@ fn position_selection_accepts_one_way_short_and_rejects_hedge_mode() {
         }))
         .unwrap()
     };
-    let short = one_way_position(vec![position("BOTH", "-1")], "SOLUSDC")
-        .unwrap()
-        .unwrap();
-    assert_eq!(short.position_amt, rust_decimal_macros::dec!(-1));
-    assert!(one_way_position(vec![position("SHORT", "-1")], "SOLUSDC").is_err());
-    assert!(one_way_position(
-        vec![position("LONG", "0"), position("SHORT", "0")],
+    let legs = hedge_positions(
+        vec![position("LONG", "2"), position("SHORT", "-1")],
+        "SOLUSDC",
+    )
+    .unwrap();
+    assert_eq!(
+        legs.long.as_ref().unwrap().position_amt,
+        rust_decimal_macros::dec!(2)
+    );
+    assert_eq!(
+        legs.short.as_ref().unwrap().position_amt,
+        rust_decimal_macros::dec!(-1)
+    );
+    assert!(legs.has_dual_nonzero());
+    assert!(hedge_positions(vec![position("BOTH", "-1")], "SOLUSDC").is_err());
+    assert!(hedge_positions(
+        vec![position("LONG", "1"), position("LONG", "2")],
         "SOLUSDC"
     )
     .is_err());
@@ -413,11 +429,12 @@ async fn signed_and_public_http_errors_strip_request_urls() {
         .place_order(NewOrderRequest {
             symbol: "SOLUSDC",
             side: "BUY",
+            position_side: "LONG",
             price: "100",
             quantity: "1",
             client_order_id: "gb_test",
             post_only: true,
-            reduce_only: false,
+            is_closing: false,
         })
         .await
         .unwrap_err();
@@ -610,11 +627,12 @@ async fn bounded_html_502_is_summarized_and_account_api_error_downcasts_cleanly(
         .place_order(NewOrderRequest {
             symbol: "SOLUSDC",
             side: "BUY",
+            position_side: "LONG",
             price: "100",
             quantity: "1",
             client_order_id: "gb_b_test",
             post_only: true,
-            reduce_only: false,
+            is_closing: false,
         })
         .await
         .unwrap_err();
@@ -642,11 +660,12 @@ async fn bounded_html_502_is_summarized_and_account_api_error_downcasts_cleanly(
             .place_order(NewOrderRequest {
                 symbol: "SOLUSDC",
                 side: "BUY",
+                position_side: "LONG",
                 price: "100",
                 quantity: "1",
                 client_order_id: bad_id,
                 post_only: true,
-                reduce_only: false,
+                is_closing: false,
             })
             .await
             .unwrap_err();
@@ -662,7 +681,7 @@ async fn place_order_oversized_200_response_preserves_unknown_execution_status()
     use axum::{routing::post, Router};
 
     let oversized_json = format!(
-        r#"{{"orderId":1,"clientOrderId":"gb_big","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","type":"LIMIT","timeInForce":"GTX","pad":"{}"}}"#,
+        r#"{{"orderId":1,"clientOrderId":"gb_big","symbol":"SOLUSDC","status":"NEW","price":"100","origQty":"1","executedQty":"0","side":"BUY","positionSide":"LONG","type":"LIMIT","timeInForce":"GTX","pad":"{}"}}"#,
         "A".repeat(70 * 1024)
     );
     let app = Router::new().route(
@@ -685,11 +704,12 @@ async fn place_order_oversized_200_response_preserves_unknown_execution_status()
         .place_order(NewOrderRequest {
             symbol: "SOLUSDC",
             side: "BUY",
+            position_side: "LONG",
             price: "100",
             quantity: "1",
             client_order_id: "gb_big",
             post_only: true,
-            reduce_only: false,
+            is_closing: false,
         })
         .await
         .unwrap_err();
@@ -794,6 +814,124 @@ async fn sync_server_time_rejects_non_positive_timestamps_without_poisoning_offs
         MAINNET_TIME_OFFSET_MS.load(Ordering::SeqCst),
         before_mainnet
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn hedge_mode_endpoint_and_order_wire_format_omit_reduce_only() {
+    use axum::{extract::RawQuery, routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let recorded_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let queries_route = Arc::clone(&recorded_queries);
+    let dual = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let dual_route = Arc::clone(&dual);
+
+    let app = Router::new()
+        .route(
+            "/fapi/v1/positionSide/dual",
+            get(move || {
+                let dual = Arc::clone(&dual_route);
+                async move { Json(json!({ "dualSidePosition": dual.load(Ordering::SeqCst) })) }
+            }),
+        )
+        .route(
+            "/fapi/v1/order",
+            axum::routing::post(move |RawQuery(query): RawQuery| {
+                let recorded = Arc::clone(&queries_route);
+                async move {
+                    let q = query.unwrap_or_default();
+                    recorded.lock().unwrap().push(q.clone());
+                    let side = if q.contains("side=BUY") {
+                        "BUY"
+                    } else {
+                        "SELL"
+                    };
+                    let ps = if q.contains("positionSide=SHORT") {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    Json(json!({
+                        "orderId": 42,
+                        "clientOrderId": "gb_test_wire",
+                        "symbol": "SOLUSDC",
+                        "status": "NEW",
+                        "price": "100",
+                        "origQty": "1",
+                        "executedQty": "0",
+                        "side": side,
+                        "positionSide": ps,
+                        "type": if q.contains("type=MARKET") { "MARKET" } else { "LIMIT" },
+                        "timeInForce": "GTX"
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = crate::config::AppConfig::default().exchange;
+    config.api_key = "hedge-key".into();
+    config.api_secret = "hedge-secret".into();
+    let client = BinanceFuturesClient::with_base_url(&config, url);
+
+    assert!(client.get_position_mode().await.unwrap());
+    dual.store(false, Ordering::SeqCst);
+    assert!(!client.get_position_mode().await.unwrap());
+
+    let limit_resp = client
+        .place_order(NewOrderRequest {
+            symbol: "SOLUSDC",
+            side: "SELL",
+            position_side: "LONG",
+            price: "100",
+            quantity: "1",
+            client_order_id: "gb_test_wire",
+            post_only: true,
+            is_closing: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(limit_resp.position_side.as_deref(), Some("LONG"));
+
+    let market_resp = client
+        .place_market_order(NewMarketOrderRequest {
+            symbol: "SOLUSDC",
+            side: "BUY",
+            position_side: "SHORT",
+            quantity: "1",
+            client_order_id: "gb_test_wire",
+            is_closing: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(market_resp.position_side.as_deref(), Some("SHORT"));
+
+    let bad_leg = client
+        .place_order(NewOrderRequest {
+            symbol: "SOLUSDC",
+            side: "BUY",
+            position_side: "BOTH",
+            price: "100",
+            quantity: "1",
+            client_order_id: "gb_test_wire",
+            post_only: true,
+            is_closing: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_leg, ExchangeError::RequestRejected(_)));
+
+    let captured = recorded_queries.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].contains("positionSide=LONG"));
+    assert!(!captured[0].contains("reduceOnly"));
+    assert!(captured[1].contains("positionSide=SHORT"));
+    assert!(!captured[1].contains("reduceOnly"));
 
     server.abort();
 }

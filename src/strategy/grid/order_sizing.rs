@@ -141,7 +141,8 @@ impl GridTradingEngine {
         if reference_price <= Decimal::ZERO {
             return true;
         }
-        let current_rev = self.state.db.symbol_trade_revision(&config.exchange.symbol);
+        let strategy_id = config.resolved_strategy_id();
+        let current_rev = self.state.db.symbol_trade_revision(&strategy_id);
         if let Some(window_prices) = placement_ctx
             .filter(|ctx| ctx.last_fill.revision == current_rev)
             .and_then(|ctx| ctx.precomputed)

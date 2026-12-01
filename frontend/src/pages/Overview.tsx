@@ -4,7 +4,7 @@ import { App, Button, Card, Dropdown, Empty, Grid, Input, Select } from 'antd';
 import { PlusOutlined, SearchOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { useOverview } from '../lib/queries';
 import { useUrlParams } from '../lib/urlState';
-import { errorMessage } from '../lib/api';
+import { errorMessage, strategyKey } from '../lib/api';
 import { useAsyncLock, useMountedRef } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { positionGroups, SNAPSHOT_STALE_MS, todayPnlGroups, todayTradeCounts } from '../lib/portfolio';
@@ -15,7 +15,7 @@ import type { Action, Overview, Pair, Trade } from '../lib/types';
 import { OverviewLoading } from '../components/Loading';
 import { OverviewFinanceDisclosure } from '../components/OverviewFinanceDisclosure';
 import { OverviewHistory } from '../components/OverviewHistory';
-import { filterAndSortOverviewEntries, OverviewBanner, OverviewTradesCard } from '../components/OverviewSections';
+import { filterAndSortOverviewEntries, OverviewBanner, OverviewTradesCard, type StrategyTypeFilter } from '../components/OverviewSections';
 import { StrategyCard, toPair } from '../components/StrategyCard';
 import { BatchResultDrawer, type BatchReport } from '../components/BatchResultDrawer';
 import { PaperGuide } from '../components/PaperGuide';
@@ -70,31 +70,33 @@ function useOverviewBatchControls(pairs: Pair[], stale: boolean, refetchOverview
   });
   const retryItem = (pair: Pair, action: Action) => {
     if (!report) return;
-    const activeReportId = report.id, currentPair = pairs.find(p => p.symbol === pair.symbol);
-    const applyReport = (update: (outcomes: BatchReport['outcomes'], liveSymbols: Set<string>) => BatchReport['outcomes']) => setReport(current => {
+    const key = strategyKey(pair);
+    const activeReportId = report.id, currentPair = pairs.find(p => strategyKey(p) === key);
+    const applyReport = (update: (outcomes: BatchReport['outcomes'], liveKeys: Set<string>) => BatchReport['outcomes']) => setReport(current => {
       if (!current || current.id !== activeReportId) return current;
-      const liveSymbols = new Set(pairsRef.current.map(p => p.symbol));
+      const liveKeys = new Set(pairsRef.current.map(p => strategyKey(p)));
       let removed = 0;
-      for (const item of current.outcomes) if (!liveSymbols.has(item.pair.symbol)) removed++;
-      const outcomes = update(current.outcomes, liveSymbols);
+      for (const item of current.outcomes) if (!liveKeys.has(strategyKey(item.pair))) removed++;
+      const outcomes = update(current.outcomes, liveKeys);
       return outcomes.length ? { ...current, total: Math.max(outcomes.length, current.total - removed), outcomes } : null;
     });
-    if (!currentPair) { applyReport((outcomes, liveSymbols) => outcomes.filter(item => liveSymbols.has(item.pair.symbol) && item.pair.symbol !== pair.symbol)); return; }
+    if (!currentPair) { applyReport((outcomes, liveKeys) => outcomes.filter(item => liveKeys.has(strategyKey(item.pair)) && strategyKey(item.pair) !== key)); return; }
     if (action === 'resume' && (stale || currentPair.status === 'RUNNING')) return;
+    const currentKey = strategyKey(currentPair);
     void (async () => {
       const result = await controls.run(currentPair, action);
       if (!mounted.current || !result || result === 'not_submitted') return;
-      applyReport((outcomes, liveSymbols) => (result === 'confirmed'
-        ? outcomes.filter(item => item.pair.symbol !== currentPair.symbol)
-        : outcomes.map(item => item.pair.symbol === currentPair.symbol ? { ...item, pair: currentPair, result } : item))
-        .filter(item => liveSymbols.has(item.pair.symbol)));
+      applyReport((outcomes, liveKeys) => (result === 'confirmed'
+        ? outcomes.filter(item => strategyKey(item.pair) !== currentKey)
+        : outcomes.map(item => strategyKey(item.pair) === currentKey ? { ...item, pair: currentPair, result } : item))
+        .filter(item => liveKeys.has(strategyKey(item.pair))));
     })();
   };
   const closeReport = useCallback(() => setReport(null), []);
   const liveReport = useMemo(() => {
     if (!report) return null;
-    const liveBySymbol = new Map(pairs.map(p => [p.symbol, p]));
-    return { ...report, outcomes: report.outcomes.map(item => ({ ...item, pair: liveBySymbol.get(item.pair.symbol) ?? item.pair })) };
+    const liveByKey = new Map(pairs.map(p => [strategyKey(p), p]));
+    return { ...report, outcomes: report.outcomes.map(item => ({ ...item, pair: liveByKey.get(strategyKey(item.pair)) ?? item.pair })) };
   }, [report, pairs]);
   return { controls, batchBusy, report: liveReport, batch, retryItem, closeReport };
 }
@@ -119,10 +121,11 @@ export default function OverviewPage() {
     if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); navigate('/pairs/new'); }
   }}>新增交易对</Button>;
   const addPairLink = addPairButton({ ref: setAddLink, icon: <PlusOutlined /> });
-  const [{ q: urlSearch, sort, status: statusFilter }, updateFilters] = useUrlParams({
+  const [{ q: urlSearch, sort, status: statusFilter, type: strategyTypeFilter }, updateFilters] = useUrlParams({
     q: { fallback: '' },
     sort: { fallback: 'position', allowed: ['position', 'symbol', 'today', 'orders'] },
     status: { fallback: 'all', allowed: ['all', 'RUNNING', 'PAUSED', 'ERROR', 'STOPPED', 'LIVE'] },
+    type: { fallback: 'all', allowed: ['all', 'grid', 'martingale', 'trend'] },
   });
   const [searchInput, setSearchInput] = useState(urlSearch);
   const lastSyncedSearchRef = useRef(urlSearch);
@@ -163,15 +166,15 @@ export default function OverviewPage() {
     if (p.mode === 'LIVE') liveCount++;
     if (p.mode !== 'PAPER') allPaper = false;
   }
-  const tradeCountsBySymbol = useMemo(() => new Map(entries.map(entry => [entry.snapshot.symbol, todayTradeCounts(entry.snapshot, dayNow)])), [entries, dayNow]);
-  const visible = useMemo(() => filterAndSortOverviewEntries(entries, searchInput, statusFilter, sort, tradeCountsBySymbol), [entries, searchInput, statusFilter, sort, tradeCountsBySymbol]);
+  const tradeCountsByKey = useMemo(() => new Map(entries.map(entry => [strategyKey(entry.snapshot), todayTradeCounts(entry.snapshot, dayNow)])), [entries, dayNow]);
+  const visible = useMemo(() => filterAndSortOverviewEntries(entries, searchInput, statusFilter, sort, tradeCountsByKey, strategyTypeFilter as StrategyTypeFilter), [entries, searchInput, statusFilter, sort, tradeCountsByKey, strategyTypeFilter]);
   const clearFilters = () => {
     window.clearTimeout(searchTimerRef.current);
     lastSyncedSearchRef.current = '';
     setSearchInput('');
-    updateFilters({ q: '', sort: 'position', status: 'all' });
+    updateFilters({ q: '', sort: 'position', status: 'all', type: 'all' });
   };
-  const counts = [...tradeCountsBySymbol.values()];
+  const counts = [...tradeCountsByKey.values()];
   const today = counts.every(c => c !== null) ? counts.reduce<{ buy: number; sell: number }>((sum, c) => ({ buy: sum.buy + c.buy, sell: sum.sell + c.sell }), { buy: 0, sell: 0 }) : null;
   const pnlGroups = useMemo(() => todayPnlGroups(overview.data?.today_pnl, dayNow), [overview.data?.today_pnl, dayNow]);
   const positionList = useMemo(() => positionGroups(entries), [entries]);
@@ -201,14 +204,15 @@ export default function OverviewPage() {
         </div>
         <div className="filter-bar">
           <Input prefix={<SearchOutlined />} placeholder="搜索交易对" aria-label="搜索交易对" allowClear value={searchInput} onChange={e => handleSearchChange(e.target.value)} />
+          <Select aria-label="策略类型筛选" value={strategyTypeFilter} onChange={value => updateFilters({ type: value })} options={[{ value: 'all', label: '全部策略类型' }, { value: 'grid', label: '网格策略' }, { value: 'martingale', label: '马丁格尔' }, { value: 'trend', label: 'CTA 趋势' }]} />
           <Select aria-label="策略排序" value={sort} onChange={value => updateFilters({ sort: value })} options={[{ value: 'position', label: '按状态与持仓排序' }, { value: 'symbol', label: '按交易对排序' }, { value: 'today', label: '按今日成交排序' }, { value: 'orders', label: '按挂单数排序' }]} />
-          {(searchInput || statusFilter !== 'all') && <span className="muted filter-count">显示 {visible.length} / {entries.length} 个</span>}
-          {(searchInput || sort !== 'position' || statusFilter !== 'all') && <Button type="text" onClick={clearFilters}>清除筛选</Button>}
+          {(searchInput || statusFilter !== 'all' || strategyTypeFilter !== 'all') && <span className="muted filter-count">显示 {visible.length} / {entries.length} 个</span>}
+          {(searchInput || sort !== 'position' || statusFilter !== 'all' || strategyTypeFilter !== 'all') && <Button type="text" onClick={clearFilters}>清除筛选</Button>}
         </div>
         <div className="strategy-grid">
           {visible.map(entry => {
-            const symbol = entry.snapshot.symbol, symbolCounts = tradeCountsBySymbol.get(symbol);
-            return <StrategyCard key={symbol} entry={entry} stale={stale} buyCount={symbolCounts?.buy ?? null} sellCount={symbolCounts?.sell ?? null} controlResult={controls.results[symbol]} clearResult={controls.clearResult} />;
+            const key = strategyKey(entry.snapshot), symbolCounts = tradeCountsByKey.get(key);
+            return <StrategyCard key={key} entry={entry} stale={stale} buyCount={symbolCounts?.buy ?? null} sellCount={symbolCounts?.sell ?? null} controlResult={controls.results[key]} clearResult={controls.clearResult} />;
           })}
           {!visible.length && <Card className="strategy-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={pairs.length ? '没有符合筛选条件的策略' : '暂无策略数据'}>{pairs.length ? <Button onClick={clearFilters}>清除筛选</Button> : addPairButton({ type: 'primary' })}</Empty></Card>}
         </div>

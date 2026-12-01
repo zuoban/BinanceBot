@@ -24,6 +24,9 @@ fn daily_trade_summaries_respects_non_hour_aligned_half_open_windows() {
                 pnl: Decimal,
                 verified: bool,
                 timestamp: DateTime<Utc>| TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("cid-{id}"),
         symbol: symbol.into(),

@@ -56,6 +56,9 @@ impl PnlFixture {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let engine = engine(database(), &url).await;
         let pending = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("grid:{}", order.client_order_id),
             client_order_id: order.client_order_id,
             symbol: order.symbol,
@@ -238,6 +241,9 @@ async fn pnl_verification_records_bnb_and_mixed_fees_without_polluting_quote_com
     let mut eng = engine(db.clone(), &url).await;
     for order in [&bnb_order, &mixed_order] {
         let pending = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: format!("grid:{}", order.client_order_id),
             client_order_id: order.client_order_id.clone(),
             symbol: order.symbol.clone(),

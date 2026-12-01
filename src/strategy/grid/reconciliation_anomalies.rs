@@ -138,13 +138,14 @@ impl GridTradingEngine {
             })
             .map(|order| order.client_order_id.clone())
             .collect();
+        let leg_scope = self.current_leg_scope().await;
         let state = self.state.clone();
         let mut active = state.active_orders.write().await;
         for found in uncertain {
             if let Some(existing) = active.get(&found.client_order_id) {
                 self.evidence
                     .mark_provisional(account_key, &found.client_order_id);
-                if !existing.matches_exchange_identity(found) {
+                if !existing.matches_exchange_identity_for_scope(found, leg_scope) {
                     self.track_identity_conflict(existing, found);
                 }
                 continue;
@@ -154,7 +155,7 @@ impl GridTradingEngine {
             if [intent, remainder]
                 .into_iter()
                 .flatten()
-                .any(|known| !known.matches_exchange_identity(found))
+                .any(|known| !known.matches_exchange_identity_for_scope(found, leg_scope))
             {
                 if let Some(known) = intent.or(remainder) {
                     self.track_identity_conflict(known, found);
@@ -187,6 +188,7 @@ impl GridTradingEngine {
         &mut self,
         ctx: &UncertainManagedReconciliation<'_>,
     ) -> (bool, Vec<String>, Vec<GridOrder>) {
+        let leg_scope = self.current_leg_scope().await;
         let mut identity_conflict = false;
         let mut persisted_ids = Vec::new();
         let mut to_persist = Vec::new();
@@ -209,7 +211,7 @@ impl GridTradingEngine {
             let conflict = !found.has_valid_symbol_and_side(ctx.symbol)
                 || candidates
                     .iter()
-                    .any(|order| !order.matches_exchange_identity(found));
+                    .any(|order| !order.matches_exchange_identity_for_scope(found, leg_scope));
             if conflict {
                 identity_conflict = true;
                 if let Some(expected) = candidates.first() {

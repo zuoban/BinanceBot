@@ -10,6 +10,9 @@ mod trades_and_stats_cache;
 
 pub(super) fn cache_test_trade(id: &str, seconds: i64, mode: TradingMode) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: id.into(),
         client_order_id: format!("gb_b_{id}"),
         symbol: "SOLUSDC".into(),

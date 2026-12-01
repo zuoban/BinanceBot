@@ -1,9 +1,44 @@
 import { formatDecimal, formatDecimalDisplay, parseSignedDecimal, parseUnsignedDecimal, type Fixed, type Numeric } from './decimal';
-import type { GridConfig, Mode, Status } from './types';
+import type {
+  GridConfig,
+  MartingalePhase,
+  Mode,
+  Status,
+  SupertrendStopMode,
+  TrendDirectionMode,
+  TrendPositionState,
+  TrendTemplateConfig,
+} from './types';
 
 export const modeLabel: Record<Mode, string> = { PAPER: '模拟盘', LIVE: '实盘', UNKNOWN: '未知模式' };
 export const statusLabel: Record<Status, string> = { RUNNING: '运行中', PAUSED: '已暂停', STOPPED: '已停止', ERROR: '异常' };
-export const directionLabel = (direction?: GridConfig['direction'] | string) => direction === 'SHORT' ? '做空' : '做多';
+export const martingalePhaseLabel: Record<MartingalePhase, string> = {
+  idle: '待开新轮',
+  waiting_entry: '等待入场条件',
+  active_round: '轮次进行中',
+  trailing_take_profit: '追踪止盈激活',
+  round_settling: '本轮结算中',
+};
+export const trendPositionStateLabel: Record<TrendPositionState, string> = {
+  flat: '空仓观望',
+  long: '持有净多',
+  short: '持有净空',
+};
+export const trendTemplateLabel = (template?: TrendTemplateConfig['template'] | string) =>
+  template === 'donchian'
+    ? '唐奇安突破'
+    : template === 'dual_ema'
+      ? '双 EMA 交叉'
+      : template === 'supertrend'
+        ? 'Supertrend'
+        : 'CTA 趋势';
+export const supertrendStopModeLabel: Record<SupertrendStopMode, string> = {
+  supertrend_band: '按 Supertrend 轨道',
+  fixed_atr_mult: '固定 ATR 倍数',
+  tighter_of_both: '两者取更紧保护',
+};
+export const directionLabel = (direction?: GridConfig['direction'] | TrendDirectionMode | string) =>
+  direction === 'SHORT' ? '做空' : direction === 'BOTH' ? '双向' : '做多';
 export const maxPositionPolicyLabel = (config: { pause_on_max_position?: boolean; cancel_opening_on_max_position?: boolean }) =>
   config.pause_on_max_position ? '暂停策略' : config.cancel_opening_on_max_position ? '仅撤开仓单' : '限制开仓';
 export const numeric = (value: unknown): number | null => typeof value === 'number' ? (Number.isFinite(value) ? value : null) : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null;

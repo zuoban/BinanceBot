@@ -100,6 +100,7 @@ impl GridTradingEngine {
         pair_intents: &HashMap<String, GridOrder>,
         remainder_plan: Option<&RemainderPlan>,
     ) {
+        let leg_scope = self.current_leg_scope().await;
         self.report_reconciliation_state(true).await;
         for found in live_ids.values() {
             self.track_provisional_observation(found);
@@ -110,7 +111,7 @@ impl GridTradingEngine {
             if let Some(existing) = active.get(&found.client_order_id) {
                 self.evidence
                     .mark_provisional(account_key, &found.client_order_id);
-                if !existing.matches_exchange_identity(found) {
+                if !existing.matches_exchange_identity_for_scope(found, leg_scope) {
                     self.track_identity_conflict(existing, found);
                 } else {
                     let mut conservative = existing.clone();
@@ -126,7 +127,7 @@ impl GridTradingEngine {
                 find_durable_order(&found.client_order_id, &[], pair_intents, remainder_plan)
             {
                 let mut order = known.clone();
-                if !known.matches_exchange_identity(found) {
+                if !known.matches_exchange_identity_for_scope(found, leg_scope) {
                     self.track_identity_conflict(known, found);
                 } else {
                     order.order_id = Some(found.order_id);
@@ -266,6 +267,7 @@ impl GridTradingEngine {
         pair_intents: &HashMap<String, GridOrder>,
         remainder_plan: Option<&RemainderPlan>,
     ) -> (Vec<(GridOrder, BinanceOrderResponse)>, bool) {
+        let leg_scope = self.current_leg_scope().await;
         let mut conflicts = Vec::new();
         let mut invalid_live_identity = false;
         let state = self.state.clone();
@@ -284,7 +286,7 @@ impl GridTradingEngine {
             if let Some(expected) = candidates
                 .into_iter()
                 .flatten()
-                .find(|order| !order.matches_exchange_identity(found))
+                .find(|order| !order.matches_exchange_identity_for_scope(found, leg_scope))
             {
                 conflicts.push((expected.clone(), found.clone()));
             }
@@ -300,9 +302,10 @@ impl GridTradingEngine {
         intents: &HashMap<String, GridOrder>,
         remainder: Option<&RemainderPlan>,
     ) -> (Vec<(String, BinanceOrderResponse)>, Vec<GridOrder>) {
+        let leg_scope = self.current_leg_scope().await;
         let mut matching: Vec<&BinanceOrderResponse> = orders
             .iter()
-            .filter(|order| is_grid_order(&order.client_order_id))
+            .filter(|order| is_grid_order(&order.client_order_id) && order.matches_leg(leg_scope))
             .collect();
         matching.sort_by(|a, b| {
             (&a.client_order_id, &a.symbol, &a.side, a.order_id).cmp(&(
@@ -348,7 +351,7 @@ impl GridTradingEngine {
                     expected.reserve_max(current.price, current.quantity);
                 }
             }
-            if expected.matches_exchange_identity(found) {
+            if expected.matches_exchange_identity_for_scope(found, leg_scope) {
                 expected.reserve_max(found.price, found.orig_qty);
             }
             self.track_identity_conflict(&expected, found);

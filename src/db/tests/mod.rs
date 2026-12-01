@@ -11,6 +11,9 @@ mod trades_and_scoped_stats;
 
 pub(super) fn revision_test_trade() -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "revision-trade".into(),
         client_order_id: "revision-order".into(),
         symbol: "SOLUSDC".into(),

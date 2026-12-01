@@ -606,3 +606,132 @@ async fn managed_websockets_accept_protocol_tokens_without_bearer_headers() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn strategy_crud_allocates_non_reusable_ids_and_preserves_pairs_aliases() {
+    let (url, server) =
+        mock_exchange(StatusCode::OK, exchange_info("TRADING", valid_filters())).await;
+    let mut runtime = fixture();
+    runtime.test_exchange_url = Some(url);
+    let handle = runtime.handle();
+    let router = create_managed_router(handle.clone());
+    let manager = tokio::spawn(async move { runtime.run().await });
+
+    let mut create_body = payload("ETHUSDT");
+    create_body["strategy_type"] = json!("grid");
+    create_body["strategy_name"] = json!("ETH 震荡策略");
+    let (status, created) = request(&router, "/api/strategies", "POST", create_body, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["success"], true);
+    let first_id = created["data"]["strategy_id"].as_str().unwrap().to_string();
+    assert!(first_id.starts_with("st_"));
+    assert_eq!(created["data"]["symbol"], "ETHUSDT");
+    assert_eq!(created["data"]["strategy_type"], "grid");
+
+    let (_, list) = request(&router, "/api/strategies", "GET", Value::Null, true).await;
+    let strategies = list["data"].as_array().unwrap();
+    assert!(strategies.iter().any(|item| {
+        item["strategy_id"] == first_id
+            && item["symbol"] == "ETHUSDT"
+            && item["strategy_type"] == "grid"
+            && item["strategy_name"] == "ETH 震荡策略"
+    }));
+    let (_, pair_status) = request(
+        &router,
+        &format!("/api/strategies/{first_id}/status"),
+        "GET",
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(pair_status["data"]["strategy_id"], first_id);
+
+    // Record a trade under the first ETHUSDT strategy instance with a flat paper baseline.
+    let eth_state = handle
+        .states
+        .read()
+        .await
+        .iter()
+        .find(|s| s.strategy_id() == first_id)
+        .unwrap()
+        .clone();
+    assert!(
+        eth_state
+            .record_trade_with_paper_state(
+                crate::types::TradeRecord {
+                    strategy_id: Some(first_id.clone()),
+                    strategy_type: Some(crate::config::StrategyType::Grid),
+                    position_side: Some("LONG".into()),
+                    trade_id: "eth-first-trade".into(),
+                    client_order_id: "gb_b_eth_first".into(),
+                    symbol: "ETHUSDT".into(),
+                    mode: TradingMode::Paper,
+                    side: crate::types::OrderSide::Buy,
+                    price: rust_decimal_macros::dec!(2000),
+                    quantity: rust_decimal_macros::dec!(0.1),
+                    amount_usdc: rust_decimal_macros::dec!(200),
+                    realized_pnl: rust_decimal_macros::dec!(0),
+                    commission: rust_decimal_macros::dec!(0),
+                    commission_asset: None,
+                    pnl_verified: true,
+                    is_maker: true,
+                    timestamp: chrono::Utc::now(),
+                    note: String::new(),
+                },
+                None,
+                None,
+                None,
+                Some((
+                    crate::types::PositionInfo::default(),
+                    crate::types::AccountInfo::initial_paper("ETHUSDT", Some(chrono::Utc::now())),
+                )),
+            )
+            .await
+    );
+
+    // Remove via /api/strategies/:id and recreate on the same symbol -> must allocate new strategy_id with clean history.
+    let (_, removed) = request(
+        &router,
+        &format!("/api/strategies/{first_id}"),
+        "DELETE",
+        json!({"confirm": true}),
+        true,
+    )
+    .await;
+    assert_eq!(removed["success"], true);
+
+    let (_, recreated) =
+        request(&router, "/api/strategies", "POST", payload("ETHUSDT"), true).await;
+    assert_eq!(recreated["success"], true);
+    let second_id = recreated["data"]["strategy_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(second_id.starts_with("st_"));
+    assert_ne!(first_id, second_id);
+
+    let (_, second_trades) = request(
+        &router,
+        &format!("/api/strategies/{second_id}/trades"),
+        "GET",
+        Value::Null,
+        true,
+    )
+    .await;
+    assert!(second_trades["data"].as_array().unwrap().is_empty());
+
+    // /api/pairs compatibility alias remains accessible.
+    let (_, pair_alias) = request(
+        &router,
+        "/api/pairs/ETHUSDT/status",
+        "GET",
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(pair_alias["data"]["strategy_id"], second_id);
+
+    handle.request_shutdown();
+    let _ = manager.await;
+    server.abort();
+}

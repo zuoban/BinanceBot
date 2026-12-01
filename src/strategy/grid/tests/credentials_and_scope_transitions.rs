@@ -242,6 +242,9 @@ async fn dual_account_server(fake: DualAccountExchange) -> (String, tokio::task:
             .to_owned()
     };
     let app = Router::new()
+        .route("/fapi/v1/positionSide/dual", get(|| async {
+            Json(serde_json::json!({"dualSidePosition": true}))
+        }))
         .route("/fapi/v1/time", get(|| async {
             Json(serde_json::json!({"serverTime": Utc::now().timestamp_millis()}))
         }))
@@ -263,9 +266,9 @@ async fn dual_account_server(fake: DualAccountExchange) -> (String, tokio::task:
                 if call >= 1 && consume_failure(&fake.fail_b_second_position) {
                     return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
                 }
-                (axum::http::StatusCode::OK, Json(serde_json::json!([{"symbol":"SOLUSDC","positionAmt":"0","entryPrice":"0","markPrice":"100.5","unRealizedProfit":"0","liquidationPrice":"0","leverage":"5"}])))
+                (axum::http::StatusCode::OK, Json(serde_json::json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"0","entryPrice":"0","markPrice":"100.5","unRealizedProfit":"0","liquidationPrice":"0","leverage":"5"}])))
             } else {
-                (axum::http::StatusCode::OK, Json(serde_json::json!([{"symbol":"SOLUSDC","positionAmt":"3","entryPrice":"95","markPrice":"100.5","unRealizedProfit":"16.5","liquidationPrice":"50","leverage":"5"}])))
+                (axum::http::StatusCode::OK, Json(serde_json::json!([{"symbol":"SOLUSDC","positionSide":"LONG","positionAmt":"3","entryPrice":"95","markPrice":"100.5","unRealizedProfit":"16.5","liquidationPrice":"50","leverage":"5"}])))
             }
         }))
         .route("/fapi/v2/account", get(move |headers: axum::http::HeaderMap| async move {
@@ -313,6 +316,7 @@ async fn dual_account_server(fake: DualAccountExchange) -> (String, tokio::task:
                 orig_qty: query["quantity"].parse().unwrap(),
                 executed_qty: dec!(0),
                 side: query["side"].clone(),
+                position_side: query.get("positionSide").cloned().or_else(|| Some("LONG".into())),
                 order_type: "LIMIT".into(),
                 time_in_force: "GTX".into(),
                 update_time: None,
@@ -342,6 +346,7 @@ async fn live_credential_rotation_cancels_old_account_pauses_and_clears_cached_s
             orig_qty: dec!(1),
             executed_qty: dec!(0),
             side: "BUY".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTX".into(),
             update_time: None,
@@ -464,6 +469,12 @@ async fn live_recv_window_only_update_replaces_client_without_wiping_runtime_sta
             }),
         )
         .route(
+            "/fapi/v1/positionSide/dual",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"dualSidePosition": true}))
+            }),
+        )
+        .route(
             "/fapi/v1/ticker/24hr",
             axum::routing::get(|| async {
                 axum::Json(serde_json::json!({
@@ -495,7 +506,7 @@ async fn live_recv_window_only_update_replaces_client_without_wiping_runtime_sta
             "/fapi/v2/positionRisk",
             axum::routing::get(|| async {
                 axum::Json(serde_json::json!([{
-                    "symbol": "SOLUSDC", "positionSide": "BOTH", "positionAmt": "2",
+                    "symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": "2",
                     "entryPrice": "100", "markPrice": "100", "unRealizedProfit": "0",
                     "liquidationPrice": "0", "leverage": "10"
                 }]))

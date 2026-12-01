@@ -155,6 +155,7 @@ impl Exchange {
             orig_qty: Decimal::ONE,
             executed_qty: if filled { Decimal::ONE } else { Decimal::ZERO },
             side: "BUY".into(),
+            position_side: Some("LONG".into()),
             order_type: "LIMIT".into(),
             time_in_force: "GTC".into(),
             update_time: Some(1_700_000_000_000 + index as i64),
@@ -235,7 +236,7 @@ async fn simulated_live_orders_and_fills() {
                 (0..fake.pairs).collect()
             };
             let filled = fake.filled();
-            Json(pairs.into_iter().map(|pair| json!({"symbol":format!("BENCH{pair}USDT"), "positionSide":"BOTH", "positionAmt":filled.to_string(),
+            Json(pairs.into_iter().map(|pair| json!({"symbol":format!("BENCH{pair}USDT"), "positionSide":"LONG", "positionAmt":filled.to_string(),
                 "entryPrice":if filled == 0 {"0"} else {"100"}, "markPrice":"100", "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"20"})).collect::<Vec<_>>())
         }))
         .route("/fapi/v2/account", get(|State(fake): State<Exchange>| async move {

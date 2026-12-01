@@ -389,6 +389,9 @@ async fn builds_and_persists_daily_snapshot_with_previous_day_trades_and_positio
                       verified: bool,
                       at: DateTime<Utc>| {
         crate::types::TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: id.into(),
             client_order_id: id.into(),
             symbol: symbol.into(),
@@ -609,4 +612,42 @@ async fn notify_daily_snapshot_delivers_to_ntfy() {
 
     let _ = runtime.shutdown(Duration::from_secs(2)).await;
     server.abort();
+}
+
+#[test]
+fn legacy_daily_snapshot_without_strategy_fields_deserializes_cleanly() {
+    let raw = serde_json::json!({
+        "date": "2026-11-09",
+        "window_start": "2026-11-08T16:00:00Z",
+        "window_end": "2026-11-09T16:00:00Z",
+        "generated_at": "2026-11-09T16:00:05Z",
+        "accounts": [],
+        "positions": [],
+        "pair_positions": [{
+            "symbol": "SOLUSDC",
+            "mode": "PAPER",
+            "direction": "LONG",
+            "status": "RUNNING",
+            "size": "1.5",
+            "entry_price": "100",
+            "mark_price": "102",
+            "position_amount": "153",
+            "unrealized_pnl": "3"
+        }],
+        "trades": [{
+            "symbol": "SOLUSDC",
+            "mode": "PAPER",
+            "buy_count": 2,
+            "sell_count": 1,
+            "realized_pnl": "4.2",
+            "pending_pnl_count": 0
+        }]
+    });
+    let decoded: DailySnapshot = serde_json::from_value(raw).unwrap();
+    assert_eq!(decoded.pair_positions[0].symbol, "SOLUSDC");
+    assert!(decoded.pair_positions[0].strategy_id.is_none());
+    assert!(decoded.pair_positions[0].strategy_type.is_none());
+    assert!(decoded.pair_positions[0].position_side.is_none());
+    assert_eq!(decoded.trades[0].buy_count, 2);
+    assert!(decoded.trades[0].strategy_id.is_none());
 }

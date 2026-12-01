@@ -277,7 +277,7 @@ fn legacy_first_live_second_testnet_pauses_paper_and_preserves_recovery_across_r
             .unwrap();
             let conn = db.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO paper_accounts VALUES ('SOLUSDC', ?1, ?2)",
+                "INSERT INTO paper_accounts (strategy_id, symbol, position_json, account_json) VALUES ('grid_solusdc_long', 'SOLUSDC', ?1, ?2)",
                 params![
                     serde_json::to_string(&position).unwrap(),
                     serde_json::to_string(&account).unwrap()
@@ -285,8 +285,8 @@ fn legacy_first_live_second_testnet_pauses_paper_and_preserves_recovery_across_r
             )
             .unwrap();
             conn.execute_batch(
-                "INSERT INTO execution_frontiers VALUES (
-                         'SOLUSDC', 'LIVE', 'BUY', '100', '2026-01-01T00:00:00.000000000Z'
+                "INSERT INTO execution_frontiers (strategy_id, symbol, mode, side, price, timestamp) VALUES (
+                         'grid_solusdc_long', 'SOLUSDC', 'LIVE', 'BUY', '100', '2026-01-01T00:00:00.000000000Z'
                      );
                      INSERT INTO account_hourly_snapshots VALUES (1, '[]');",
             )
@@ -745,4 +745,155 @@ fn adding_and_readding_a_pair_persists_paused_status() {
         db.load_pair_status("SOLUSDC", TradingMode::Paper).unwrap(),
         Some(BotStatus::Running)
     );
+}
+
+#[test]
+fn legacy_multi_pair_schema_upgrades_without_pk_collisions_and_runtime_state_crud() {
+    let dir = crate::test_support::TempTestDir::new("legacy-multi-pk-upgrade");
+    let db_path = dir.join("legacy.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut config = AppConfig::default();
+        config.pairs = vec![crate::config::TradingPairConfig::new("SOLUSDC".into()), {
+            let mut eth = crate::config::TradingPairConfig::new("ETHUSDC".into());
+            eth.grid.get_or_insert_with(Default::default).direction =
+                crate::types::GridDirection::Short;
+            eth
+        }];
+        conn.execute_batch(
+            r#"
+            CREATE TABLE app_config (id INTEGER PRIMARY KEY CHECK (id = 1), symbol TEXT NOT NULL, config_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE account_hourly_snapshots (hour INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE daily_snapshots (date TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE history_account_ids (identity BLOB PRIMARY KEY, account_id TEXT NOT NULL UNIQUE);
+            CREATE TABLE pair_runtime (symbol TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE paper_accounts (symbol TEXT PRIMARY KEY, position_json TEXT NOT NULL, account_json TEXT NOT NULL);
+            CREATE TABLE pair_execution_guard (symbol TEXT NOT NULL, mode TEXT NOT NULL, dirty INTEGER NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE trades (
+                trade_id TEXT PRIMARY KEY, client_order_id TEXT NOT NULL, symbol TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'UNKNOWN', side TEXT NOT NULL, price TEXT NOT NULL,
+                quantity TEXT NOT NULL, amount_usdc TEXT NOT NULL, realized_pnl TEXT NOT NULL,
+                commission TEXT NOT NULL, pnl_verified INTEGER NOT NULL DEFAULT 0,
+                is_maker INTEGER NOT NULL, timestamp TEXT NOT NULL, note TEXT NOT NULL,
+                stats_hour INTEGER, commission_asset TEXT
+            );
+            CREATE TABLE cleared_trade_ids (trade_id TEXT PRIMARY KEY, client_order_id TEXT NOT NULL, mode TEXT NOT NULL);
+            CREATE TABLE cleared_pair_openings (symbol TEXT NOT NULL, mode TEXT NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, quantity TEXT NOT NULL, PRIMARY KEY (symbol, mode, client_order_id));
+            CREATE TABLE execution_frontiers (symbol TEXT NOT NULL, mode TEXT NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE managed_orders (client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, order_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE order_identity_observations (account_key BLOB NOT NULL, client_order_id TEXT NOT NULL, expected_symbol TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, expected_json TEXT NOT NULL, observed_json TEXT NOT NULL, PRIMARY KEY (account_key, client_order_id, expected_symbol, observed_client_order_id, observed_symbol, observed_side, observed_order_id));
+            CREATE TABLE initial_order_responses (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, observed_client_order_id TEXT NOT NULL, observed_symbol TEXT NOT NULL, observed_side TEXT NOT NULL, observed_order_id INTEGER NOT NULL, response_json TEXT NOT NULL, observation_id TEXT NOT NULL UNIQUE, batch_id TEXT NOT NULL);
+            CREATE TABLE terminal_order_disagreements (account_key BLOB NOT NULL, expected_symbol TEXT NOT NULL, client_order_id TEXT NOT NULL, first_json TEXT NOT NULL, conflicting_json TEXT NOT NULL, PRIMARY KEY (account_key, expected_symbol, client_order_id, first_json, conflicting_json));
+            CREATE TABLE pair_intents (parent_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, order_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE remainder_plans (target_client_order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, mode TEXT NOT NULL, active INTEGER NOT NULL, plan_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE UNIQUE INDEX idx_active_remainder_plan ON remainder_plans (symbol, mode) WHERE active = 1;
+            CREATE TABLE bot_runtime (id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE grid_stats (id INTEGER PRIMARY KEY CHECK (id = 1), total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE scoped_grid_stats (symbol TEXT NOT NULL, mode TEXT NOT NULL, total_trades INTEGER NOT NULL, completed_cycles INTEGER NOT NULL, total_realized_profit TEXT NOT NULL, total_volume_usdc TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (symbol, mode));
+            CREATE TABLE auth_sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_config (id, symbol, config_json, updated_at) VALUES (1, 'SOLUSDC', ?1, '2026-10-01T00:00:00Z')",
+            params![serde_json::to_string(&config).unwrap()],
+        )
+        .unwrap();
+
+        let sol_pos = serde_json::to_string(&PositionInfo::default()).unwrap();
+        let sol_acc = serde_json::to_string(&AccountInfo::initial_paper("SOLUSDC", None)).unwrap();
+        let eth_acc = serde_json::to_string(&AccountInfo::initial_paper("ETHUSDC", None)).unwrap();
+        for (sym, acc) in [("SOLUSDC", &sol_acc), ("ETHUSDC", &eth_acc)] {
+            conn.execute(
+                "INSERT INTO pair_runtime (symbol, mode, status, updated_at) VALUES (?1, 'PAPER', 'RUNNING', '2026-10-01T00:00:00Z')",
+                params![sym],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO pair_execution_guard (symbol, mode, dirty) VALUES (?1, 'PAPER', 1)",
+                params![sym],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_accounts (symbol, position_json, account_json) VALUES (?1, ?2, ?3)",
+                params![sym, sol_pos, acc],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO scoped_grid_stats (symbol, mode, total_trades, completed_cycles, total_realized_profit, total_volume_usdc, updated_at) VALUES (?1, 'PAPER', 2, 1, '5', '200', '2026-10-01T00:00:00Z')",
+                params![sym],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO execution_frontiers (symbol, mode, side, price, timestamp) VALUES (?1, 'PAPER', 'BUY', '100', '2026-10-01T00:00:00Z')",
+                params![sym],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO cleared_pair_openings (symbol, mode, client_order_id, side, price, quantity) VALUES (?1, 'PAPER', ?2, 'BUY', '100', '1')",
+                params![sym, format!("open_{sym}")],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO trades (trade_id, client_order_id, symbol, mode, side, price, quantity, amount_usdc, realized_pnl, commission, pnl_verified, is_maker, timestamp, note) VALUES (?1, ?2, ?3, 'PAPER', 'BUY', '100', '1', '100', '0', '0', 1, 1, '2026-10-01T00:00:00Z', 'legacy')",
+                params![format!("t_{sym}"), format!("c_{sym}"), sym],
+            ).unwrap();
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    assert_eq!(
+        db.load_strategy_status("grid_solusdc_long", "SOLUSDC", TradingMode::Paper)
+            .unwrap(),
+        Some(BotStatus::Running)
+    );
+    assert_eq!(
+        db.load_strategy_status("grid_ethusdc_short", "ETHUSDC", TradingMode::Paper)
+            .unwrap(),
+        Some(BotStatus::Running)
+    );
+    assert_eq!(
+        db.load_scoped_stats_for_strategy("grid_solusdc_long", TradingMode::Paper)
+            .unwrap()
+            .unwrap()
+            .0,
+        2
+    );
+    assert_eq!(
+        db.load_scoped_stats_for_strategy("grid_ethusdc_short", TradingMode::Paper)
+            .unwrap()
+            .unwrap()
+            .0,
+        2
+    );
+    let trades = db
+        .get_recent_trades_for_strategy("grid_ethusdc_short", TradingMode::Paper, 10)
+        .unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].strategy_id.as_deref(), Some("grid_ethusdc_short"));
+    assert_eq!(trades[0].position_side.as_deref(), Some("SHORT"));
+
+    // Verify strategy_runtime_state CRUD
+    db.save_strategy_runtime_state(
+        "st_custom1234",
+        TradingMode::Paper,
+        crate::config::StrategyType::Grid,
+        r#"{"step":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.load_strategy_runtime_state("st_custom1234", TradingMode::Paper)
+            .unwrap(),
+        Some((
+            crate::config::StrategyType::Grid,
+            r#"{"step":1}"#.to_string()
+        ))
+    );
+    db.delete_strategy_runtime_state("st_custom1234", TradingMode::Paper)
+        .unwrap();
+    assert!(db
+        .load_strategy_runtime_state("st_custom1234", TradingMode::Paper)
+        .unwrap()
+        .is_none());
 }

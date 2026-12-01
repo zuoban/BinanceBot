@@ -42,7 +42,7 @@ impl AppState {
             .await
     }
 
-    async fn save_runtime_config_inner(&self, config: AppConfig) -> anyhow::Result<()> {
+    async fn save_runtime_config_inner(&self, mut config: AppConfig) -> anyhow::Result<()> {
         // An immediate HTTP pause cannot slip between saving a new mode and installing it.
         let mut update = self.status_update_lock.lock().await;
         anyhow::ensure!(!self.is_retired(), "交易对已移除，无法更新配置");
@@ -57,6 +57,9 @@ impl AppState {
         let credentials_changed = previous.exchange.api_key != config.exchange.api_key
             || previous.exchange.api_secret != config.exchange.api_secret;
         drop(previous);
+        if config.exchange.symbol == previous_symbol && config.strategy_id.is_none() {
+            config.strategy_id = Some(self.strategy_id.clone());
+        }
         let scope = self.pair_scope.clone();
         let saved = config.clone();
         let (saved_status, guarded) = self
@@ -83,12 +86,15 @@ impl AppState {
 
     async fn persist_status(&self, status: BotStatus) -> anyhow::Result<()> {
         let config = self.config.read().await;
+        let strategy_id = config.resolved_strategy_id();
         let symbol = config.exchange.symbol.clone();
         let mode = config.exchange.trading_mode();
         let legacy = self.pair_scope.is_none();
         drop(config);
         self.db
-            .run_blocking(move |db| db.save_runtime_status(&symbol, mode, status, legacy))
+            .run_blocking(move |db| {
+                db.save_strategy_runtime_status(&strategy_id, &symbol, mode, status, legacy)
+            })
             .await
     }
 
@@ -197,11 +203,11 @@ impl AppState {
             }
         }
         let config = self.config.read().await;
-        let symbol = config.exchange.symbol.clone();
+        let strategy_id = config.resolved_strategy_id();
         let mode = config.exchange.trading_mode();
         drop(config);
         self.db
-            .run_blocking(move |db| db.clear_execution_guard(&symbol, mode))
+            .run_blocking(move |db| db.clear_strategy_execution_guard(&strategy_id, mode))
             .await?;
         self.shutdown_guard_cleared.store(true, Ordering::SeqCst);
         Ok(())

@@ -300,7 +300,7 @@ async fn migration_and_window_pruning_require_terminal_cancellation_and_recover_
             "orderId": 42, "clientOrderId": old.client_order_id,
             "symbol": "SOLUSDC", "status": if terminal { "CANCELED" } else { "PARTIALLY_FILLED" },
             "price": price.to_string(), "avgPrice": price.to_string(), "origQty": "1.68", "executedQty": "0.46",
-            "side": "BUY", "type": "LIMIT", "timeInForce": "GTX"
+            "side": "BUY", "positionSide": "LONG", "type": "LIMIT", "timeInForce": "GTX"
         });
         let app = Router::new()
             .route(
@@ -318,7 +318,7 @@ async fn migration_and_window_pruning_require_terminal_cancellation_and_recover_
                 }),
             )
             .route("/fapi/v2/positionRisk", get(|| async {
-                Json(serde_json::json!([{"symbol":"SOLUSDC", "positionSide":"BOTH",
+                Json(serde_json::json!([{"symbol":"SOLUSDC", "positionSide":"LONG",
                     "positionAmt":"0.46", "entryPrice":"118.81", "markPrice":"118.84",
                     "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"20"}]))
             }))
@@ -398,7 +398,7 @@ async fn interrupted_window_cleanup_retries_remaining_orders_after_partial_succe
                     "orderId": 42, "clientOrderId": id, "symbol": "SOLUSDC",
                     "status": if id == "gb_a" || gate.load(Ordering::SeqCst) { "CANCELED" } else { "NEW" },
                     "price": price, "origQty": "1.68", "executedQty": "0",
-                    "side": "BUY", "type": "LIMIT", "timeInForce": "GTX"
+                    "side": "BUY", "positionSide": "LONG", "type": "LIMIT", "timeInForce": "GTX"
                 }))
             }
         }).delete(move |Query(query): Query<HashMap<String, String>>| {
@@ -410,7 +410,7 @@ async fn interrupted_window_cleanup_retries_remaining_orders_after_partial_succe
                     "orderId": 42, "clientOrderId": id, "symbol": "SOLUSDC",
                     "status": if id == "gb_a" || gate.load(Ordering::SeqCst) { "CANCELED" } else { "NEW" },
                     "price": price, "origQty": "1.68", "executedQty": "0",
-                    "side": "BUY", "type": "LIMIT", "timeInForce": "GTX"
+                    "side": "BUY", "positionSide": "LONG", "type": "LIMIT", "timeInForce": "GTX"
                 }))
             }
         }),
@@ -621,7 +621,7 @@ async fn stale_orders_require_confirmed_cancel_and_record_racing_fills() {
                 "orderId": 42, "clientOrderId": old.client_order_id,
                 "symbol": "SOLUSDC", "status": if terminal { "CANCELED" } else { "PARTIALLY_FILLED" },
                 "price": price.to_string(), "avgPrice": price.to_string(), "origQty": "1.66", "executedQty": "0.46",
-                "side": side.as_str(), "type": "LIMIT", "timeInForce": "GTX"
+                "side": side.as_str(), "positionSide": "LONG", "type": "LIMIT", "timeInForce": "GTX"
             });
             let app = Router::new()
                 .route(
@@ -639,7 +639,7 @@ async fn stale_orders_require_confirmed_cancel_and_record_racing_fills() {
                     }),
                 )
                 .route("/fapi/v2/positionRisk", get(|| async {
-                    Json(serde_json::json!([{"symbol":"SOLUSDC", "positionSide":"BOTH",
+                    Json(serde_json::json!([{"symbol":"SOLUSDC", "positionSide":"LONG",
                         "positionAmt":"100", "entryPrice":"118.81", "markPrice":"118.84",
                         "unRealizedProfit":"0", "liquidationPrice":"0", "leverage":"20"}]))
                 }))
@@ -753,6 +753,7 @@ async fn terminal_delete_response_skips_followup_get_and_verifies_identity() {
                     "origQty": "1.68",
                     "executedQty": "0",
                     "side": "BUY",
+                    "positionSide": "LONG",
                     "type": "LIMIT",
                     "timeInForce": "GTX"
                 }))
@@ -775,6 +776,7 @@ async fn terminal_delete_response_skips_followup_get_and_verifies_identity() {
                     "origQty": "1.68",
                     "executedQty": "0",
                     "side": side,
+                    "positionSide": "LONG",
                     "type": "LIMIT",
                     "timeInForce": "GTX"
                 }))

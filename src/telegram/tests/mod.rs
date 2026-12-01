@@ -93,6 +93,9 @@ fn reverse_message_formats_position_flat_and_failure_states() {
 
 pub(super) fn trade(side: OrderSide) -> TradeRecord {
     TradeRecord {
+        strategy_id: None,
+        strategy_type: None,
+        position_side: None,
         trade_id: "1".into(),
         client_order_id: "order-1".into(),
         symbol: "SOLUSDC".into(),
@@ -475,6 +478,9 @@ fn ordinals_survive_restart_and_reset_at_beijing_hour_and_day_boundaries() {
         ("other-mode", "SOLUSDC", TradingMode::Paper),
     ] {
         let other = TradeRecord {
+            strategy_id: None,
+            strategy_type: None,
+            position_side: None,
             trade_id: id.into(),
             client_order_id: id.into(),
             symbol: symbol.into(),

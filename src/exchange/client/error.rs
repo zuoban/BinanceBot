@@ -17,6 +17,9 @@ pub(crate) enum ExchangeError {
     #[error("Post-Only (GTX) order rejected as it would execute as taker: {0}")]
     PostOnlyRejected(String),
 
+    #[error("Conditional order would immediately trigger (-2021): {0}")]
+    WouldImmediatelyTrigger(String),
+
     #[error("Binance API error (code: {code}): {msg}")]
     ApiError { code: i64, msg: String },
 
@@ -167,6 +170,7 @@ pub(super) fn order_response_error(status: reqwest::StatusCode, body: &str) -> E
     }
     match api_error {
         Some(error) if error.code == -5022 => ExchangeError::PostOnlyRejected(summary),
+        Some(error) if error.code == -2021 => ExchangeError::WouldImmediatelyTrigger(summary),
         Some(error) => ExchangeError::ApiError {
             code: error.code,
             msg: summary,

@@ -10,25 +10,41 @@ struct SymbolMarketResponse<T> {
 pub(crate) struct NewOrderRequest<'a> {
     pub(crate) symbol: &'a str,
     pub(crate) side: &'a str,
+    pub(crate) position_side: &'a str,
     pub(crate) price: &'a str,
     pub(crate) quantity: &'a str,
     pub(crate) client_order_id: &'a str,
     pub(crate) post_only: bool,
-    pub(crate) reduce_only: bool,
+    pub(crate) is_closing: bool,
 }
 
 pub(crate) struct NewMarketOrderRequest<'a> {
     pub(crate) symbol: &'a str,
     pub(crate) side: &'a str,
+    pub(crate) position_side: &'a str,
     pub(crate) quantity: &'a str,
     pub(crate) client_order_id: &'a str,
-    pub(crate) reduce_only: bool,
+    pub(crate) is_closing: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct NewStopMarketRequest<'a> {
+    pub(crate) symbol: &'a str,
+    pub(crate) side: &'a str,
+    pub(crate) position_side: &'a str,
+    pub(crate) trigger_price: &'a str,
+    pub(crate) quantity: Option<&'a str>,
+    pub(crate) close_position: bool,
+    pub(crate) client_algo_id: &'a str,
+    pub(crate) working_type: &'a str,
 }
 
 #[derive(serde::Serialize)]
 struct BatchOrderWireItem<'a> {
     symbol: &'a str,
     side: &'a str,
+    #[serde(rename = "positionSide")]
+    position_side: &'a str,
     #[serde(rename = "type")]
     order_type: &'static str,
     #[serde(rename = "timeInForce")]
@@ -37,8 +53,20 @@ struct BatchOrderWireItem<'a> {
     quantity: &'a str,
     #[serde(rename = "newClientOrderId")]
     new_client_order_id: &'a str,
-    #[serde(rename = "reduceOnly", skip_serializing_if = "Option::is_none")]
-    reduce_only: Option<&'static str>,
+}
+
+fn validate_hedge_position_side(
+    position_side: &str,
+) -> std::result::Result<&'static str, ExchangeError> {
+    if position_side.eq_ignore_ascii_case("LONG") {
+        Ok("LONG")
+    } else if position_side.eq_ignore_ascii_case("SHORT") {
+        Ok("SHORT")
+    } else {
+        Err(ExchangeError::RequestRejected(format!(
+            "Invalid hedge positionSide: {position_side}"
+        )))
+    }
 }
 
 fn is_valid_listen_key(listen_key: &str) -> bool {
@@ -278,8 +306,8 @@ impl BinanceFuturesClient {
         Ok(Some(read_bounded_json(resp, 64 * 1024).await?))
     }
 
-    /// Place an order. If post_only is true, timeInForce is set to GTX (Maker Only).
-    /// reduce_only prevents a closing order from opening the opposite position.
+    /// Place an order in Binance Hedge Mode. If post_only is true, timeInForce is set to GTX (Maker Only).
+    /// Hedge Mode requires explicit `positionSide` (`LONG`/`SHORT`) and rejects `reduceOnly`.
     pub(crate) async fn place_order(
         &self,
         order: NewOrderRequest<'_>,
@@ -289,9 +317,10 @@ impl BinanceFuturesClient {
                 "Invalid client_order_id".to_string(),
             ));
         }
+        let position_side = validate_hedge_position_side(order.position_side)?;
         self.reserve(
             0,
-            if order.reduce_only {
+            if order.is_closing {
                 RequestClass::ClosingOrder
             } else {
                 RequestClass::OpeningOrder
@@ -299,28 +328,23 @@ impl BinanceFuturesClient {
         )
         .map_err(|error| ExchangeError::RequestRejected(error.to_string()))?;
         let tif = if order.post_only { "GTX" } else { "GTC" };
-        let reduce_only_param = if order.reduce_only {
-            "&reduceOnly=true"
-        } else {
-            ""
-        };
         let url = self.signed_url_fmt(
             "/fapi/v1/order",
             format_args!(
-                "symbol={}&side={}&type=LIMIT&timeInForce={}&price={}&quantity={}&newClientOrderId={}{}",
+                "symbol={}&side={}&positionSide={}&type=LIMIT&timeInForce={}&price={}&quantity={}&newClientOrderId={}",
                 order.symbol,
                 order.side,
+                position_side,
                 tif,
                 order.price,
                 order.quantity,
-                order.client_order_id,
-                reduce_only_param
+                order.client_order_id
             ),
         );
 
         debug!(
-            "Sending Binance order request: side={}, price={}, qty={}, tif={}",
-            order.side, order.price, order.quantity, tif
+            "Sending Binance order request: side={}, positionSide={}, price={}, qty={}, tif={}",
+            order.side, position_side, order.price, order.quantity, tif
         );
         let resp = self.send(self.client.post(&url)).await?;
 
@@ -351,35 +375,31 @@ impl BinanceFuturesClient {
                 "Market order contains empty required field".to_string(),
             ));
         }
+        let position_side = validate_hedge_position_side(order.position_side)?;
         self.reserve(
             0,
-            if order.reduce_only {
+            if order.is_closing {
                 RequestClass::ClosingOrder
             } else {
                 RequestClass::OpeningOrder
             },
         )
         .map_err(|error| ExchangeError::RequestRejected(error.to_string()))?;
-        let reduce_only_param = if order.reduce_only {
-            "&reduceOnly=true"
-        } else {
-            ""
-        };
         let url = self.signed_url_fmt(
             "/fapi/v1/order",
             format_args!(
-                "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&newOrderRespType=RESULT{}",
+                "symbol={}&side={}&positionSide={}&type=MARKET&quantity={}&newClientOrderId={}&newOrderRespType=RESULT",
                 order.symbol,
                 order.side,
+                position_side,
                 order.quantity,
-                order.client_order_id,
-                reduce_only_param
+                order.client_order_id
             ),
         );
 
         debug!(
-            "Sending Binance market order request: side={}, qty={}, reduce_only={}",
-            order.side, order.quantity, order.reduce_only
+            "Sending Binance market order request: side={}, positionSide={}, qty={}, is_closing={}",
+            order.side, position_side, order.quantity, order.is_closing
         );
         let resp = self.send(self.client.post(&url)).await?;
 
@@ -395,6 +415,219 @@ impl BinanceFuturesClient {
                 ExchangeError::Other(format!("Failed to parse order response: {err}"))
             })?;
         Ok(order)
+    }
+
+    /// Place a Binance USDS-M Algo `STOP_MARKET` conditional order (`POST /fapi/v1/algoOrder`).
+    /// Never sends `reduceOnly` (Hedge Mode uses explicit `positionSide`), and enforces mutual
+    /// exclusion between `closePosition=true` and `quantity`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn place_stop_market_order(
+        &self,
+        req: NewStopMarketRequest<'_>,
+    ) -> std::result::Result<BinanceAlgoOrderResponse, ExchangeError> {
+        if !is_valid_client_order_id(req.client_algo_id) {
+            return Err(ExchangeError::RequestRejected(
+                "Invalid client_algo_id".to_string(),
+            ));
+        }
+        if req.symbol.is_empty()
+            || req.side.is_empty()
+            || req.trigger_price.is_empty()
+            || req.working_type.is_empty()
+        {
+            return Err(ExchangeError::RequestRejected(
+                "Stop market order contains empty required field".to_string(),
+            ));
+        }
+        let position_side = validate_hedge_position_side(req.position_side)?;
+        if req.close_position {
+            if req.quantity.is_some() {
+                return Err(ExchangeError::RequestRejected(
+                    "closePosition=true cannot be combined with quantity".to_string(),
+                ));
+            }
+        } else if req.quantity.is_none_or(str::is_empty) {
+            return Err(ExchangeError::RequestRejected(
+                "Stop market order requires quantity when closePosition=false".to_string(),
+            ));
+        }
+        self.reserve(0, RequestClass::ClosingOrder)
+            .map_err(|error| ExchangeError::RequestRejected(error.to_string()))?;
+
+        let url = if req.close_position {
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!(
+                    "algoType=CONDITIONAL&symbol={}&side={}&positionSide={}&type=STOP_MARKET&triggerPrice={}&workingType={}&closePosition=true&clientAlgoId={}",
+                    req.symbol,
+                    req.side,
+                    position_side,
+                    req.trigger_price,
+                    req.working_type,
+                    req.client_algo_id
+                ),
+            )
+        } else {
+            let quantity = req.quantity.expect("checked non-empty quantity");
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!(
+                    "algoType=CONDITIONAL&symbol={}&side={}&positionSide={}&type=STOP_MARKET&triggerPrice={}&workingType={}&quantity={}&clientAlgoId={}",
+                    req.symbol,
+                    req.side,
+                    position_side,
+                    req.trigger_price,
+                    req.working_type,
+                    quantity,
+                    req.client_algo_id
+                ),
+            )
+        };
+
+        debug!(
+            "Sending Binance algo STOP_MARKET request: side={}, positionSide={}, triggerPrice={}, closePosition={}",
+            req.side, position_side, req.trigger_price, req.close_position
+        );
+        let resp = self.send(self.client.post(&url)).await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = read_bounded_error_body(resp).await?;
+            self.maybe_resync_on_invalid_timestamp(&body).await;
+            return Err(order_response_error(status, &body));
+        }
+        read_bounded_json(resp, 64 * 1024).await.map_err(|err| {
+            ExchangeError::Other(format!("Failed to parse algo order response: {err}"))
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn get_open_algo_orders(
+        &self,
+        symbol: &str,
+    ) -> Result<Vec<BinanceAlgoOrderResponse>> {
+        let url = self.prepare_signed_get_url(
+            1,
+            RequestClass::Critical,
+            "/fapi/v1/openAlgoOrders",
+            format_args!("symbol={}", symbol),
+        )?;
+        self.get_signed_json_url(&url, "Failed to get open algo orders")
+            .await
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn get_algo_order(
+        &self,
+        symbol: &str,
+        algo_id: Option<i64>,
+        client_algo_id: Option<&str>,
+    ) -> Result<Option<BinanceAlgoOrderResponse>> {
+        anyhow::ensure!(
+            algo_id.is_some() || client_algo_id.is_some(),
+            "get_algo_order requires algo_id or client_algo_id"
+        );
+        if let Some(cid) = client_algo_id {
+            anyhow::ensure!(is_valid_client_order_id(cid), "Invalid client_algo_id");
+        }
+        self.reserve(1, RequestClass::Critical)?;
+        let url = if let Some(id) = algo_id {
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!("symbol={}&algoId={}", symbol, id),
+            )
+        } else {
+            let cid = client_algo_id.expect("checked client_algo_id");
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!("symbol={}&clientAlgoId={}", symbol, cid),
+            )
+        };
+        let resp = self.send(self.client.get(&url)).await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = read_bounded_error_body(resp).await?;
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && serde_json::from_str::<BinanceApiError>(&body)
+                    .is_ok_and(|error| error.code == -2013)
+            {
+                return Ok(None);
+            }
+            return Err(self
+                .signed_error_from_body(status, &body, Some("Failed to query algo order"))
+                .await);
+        }
+        Ok(Some(read_bounded_json(resp, 64 * 1024).await?))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn cancel_algo_order(
+        &self,
+        symbol: &str,
+        algo_id: Option<i64>,
+        client_algo_id: Option<&str>,
+    ) -> Result<BinanceAlgoOrderResponse> {
+        anyhow::ensure!(
+            algo_id.is_some() || client_algo_id.is_some(),
+            "cancel_algo_order requires algo_id or client_algo_id"
+        );
+        if let Some(cid) = client_algo_id {
+            anyhow::ensure!(is_valid_client_order_id(cid), "Invalid client_algo_id");
+        }
+        self.reserve(1, RequestClass::Critical)?;
+        let url = if let Some(id) = algo_id {
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!("symbol={}&algoId={}", symbol, id),
+            )
+        } else {
+            let cid = client_algo_id.expect("checked client_algo_id");
+            self.signed_url_fmt(
+                "/fapi/v1/algoOrder",
+                format_args!("symbol={}&clientAlgoId={}", symbol, cid),
+            )
+        };
+        let resp = self
+            .ensure_signed_success(
+                self.send(self.client.delete(&url)).await?,
+                "Failed to cancel algo order",
+            )
+            .await?;
+        read_bounded_json(resp, 64 * 1024).await
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn get_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: usize,
+        start_time: Option<i64>,
+    ) -> Result<Vec<crate::types::KlineBar>> {
+        anyhow::ensure!(
+            !symbol.is_empty() && !interval.is_empty() && (1..=1500).contains(&limit),
+            "Invalid get_klines arguments"
+        );
+        let limit_str = limit.to_string();
+        let start_str = start_time.map(|ms| ms.to_string());
+        let mut query = vec![
+            ("symbol", symbol),
+            ("interval", interval),
+            ("limit", limit_str.as_str()),
+        ];
+        if let Some(start) = start_str.as_deref() {
+            query.push(("startTime", start));
+        }
+        let rows: Vec<BinanceKlineRow> = self
+            .get_public_json(2, RequestClass::Normal, "/fapi/v1/klines", &query)
+            .await?;
+        let now_ms = Utc::now().timestamp_millis();
+        Ok(rows
+            .into_iter()
+            .map(|BinanceKlineRow(mut bar)| {
+                bar.is_closed = bar.close_time_ms <= now_ms;
+                bar
+            })
+            .collect())
     }
 
     /// Cancel a single order by orderId or origClientOrderId
@@ -444,7 +677,7 @@ impl BinanceFuturesClient {
             ));
         }
         let mut wire_items = Vec::with_capacity(orders.len());
-        let mut all_reduce_only = true;
+        let mut all_closing = true;
         for order in orders {
             if !is_valid_client_order_id(order.client_order_id) {
                 return Err(ExchangeError::RequestRejected(
@@ -460,19 +693,20 @@ impl BinanceFuturesClient {
                     "Batch order contains empty required field".to_string(),
                 ));
             }
-            all_reduce_only &= order.reduce_only;
+            let position_side = validate_hedge_position_side(order.position_side)?;
+            all_closing &= order.is_closing;
             wire_items.push(BatchOrderWireItem {
                 symbol: order.symbol,
                 side: order.side,
+                position_side,
                 order_type: "LIMIT",
                 time_in_force: if order.post_only { "GTX" } else { "GTC" },
                 price: order.price,
                 quantity: order.quantity,
                 new_client_order_id: order.client_order_id,
-                reduce_only: order.reduce_only.then_some("true"),
             });
         }
-        let class = if all_reduce_only {
+        let class = if all_closing {
             RequestClass::ClosingOrder
         } else {
             RequestClass::OpeningOrder
@@ -595,25 +829,85 @@ impl BinanceFuturesClient {
         Ok(())
     }
 
-    /// Fetch position risk information for symbol
-    pub(crate) async fn get_position(&self, symbol: &str) -> Result<Option<BinancePositionRisk>> {
-        self.get_position_with_class(symbol, RequestClass::Critical)
+    /// Check whether the Binance Futures account uses Hedge Mode (`GET /fapi/v1/positionSide/dual`).
+    pub(crate) async fn get_position_mode(&self) -> Result<bool> {
+        self.get_position_mode_with_class(RequestClass::Critical)
             .await
     }
 
+    pub(crate) async fn get_position_mode_for_periodic_sync(&self) -> Result<bool> {
+        self.get_position_mode_with_class(RequestClass::Normal)
+            .await
+    }
+
+    async fn get_position_mode_with_class(&self, class: RequestClass) -> Result<bool> {
+        let url =
+            self.prepare_signed_get_url(30, class, "/fapi/v1/positionSide/dual", format_args!(""))?;
+        let resp: BinancePositionModeResponse = self
+            .get_signed_json_url(&url, "Failed to get position mode")
+            .await?;
+        Ok(resp.dual_side_position)
+    }
+
+    /// Fetch position risk information for one leg (`LONG` / `SHORT`) of `symbol`.
+    pub(crate) async fn get_position(
+        &self,
+        symbol: &str,
+        position_side: &str,
+    ) -> Result<Option<BinancePositionRisk>> {
+        self.get_position_with_class(symbol, position_side, RequestClass::Critical)
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn get_position_for_periodic_sync(
         &self,
         symbol: &str,
+        position_side: &str,
     ) -> Result<Option<BinancePositionRisk>> {
-        self.get_position_with_class(symbol, RequestClass::Normal)
+        self.get_position_with_class(symbol, position_side, RequestClass::Normal)
+            .await
+    }
+
+    pub(crate) async fn get_symbol_hedge_positions(
+        &self,
+        symbol: &str,
+    ) -> Result<HedgeSymbolPositions> {
+        self.get_symbol_hedge_positions_with_class(symbol, RequestClass::Critical)
+            .await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn get_symbol_hedge_positions_for_periodic_sync(
+        &self,
+        symbol: &str,
+    ) -> Result<HedgeSymbolPositions> {
+        self.get_symbol_hedge_positions_with_class(symbol, RequestClass::Normal)
             .await
     }
 
     async fn get_position_with_class(
         &self,
         symbol: &str,
+        position_side: &str,
         class: RequestClass,
     ) -> Result<Option<BinancePositionRisk>> {
+        anyhow::ensure!(
+            position_side.eq_ignore_ascii_case("LONG")
+                || position_side.eq_ignore_ascii_case("SHORT"),
+            "Invalid hedge positionSide: {position_side}"
+        );
+        let legs = self
+            .get_symbol_hedge_positions_with_class(symbol, class)
+            .await?;
+        Ok(legs.for_leg(position_side).cloned())
+    }
+
+    async fn get_symbol_hedge_positions_with_class(
+        &self,
+        symbol: &str,
+        class: RequestClass,
+    ) -> Result<HedgeSymbolPositions> {
         let url = self.prepare_signed_get_url(
             5,
             class,
@@ -623,7 +917,7 @@ impl BinanceFuturesClient {
         let positions: Vec<BinancePositionRisk> = self
             .get_signed_json_url(&url, "Failed to get position risk")
             .await?;
-        one_way_position(positions, symbol)
+        hedge_positions(positions, symbol)
     }
 
     /// Fetch position risk for all symbols on the account.
@@ -657,21 +951,20 @@ impl BinanceFuturesClient {
     }
 }
 
-pub(super) fn one_way_position(
+pub(super) fn hedge_positions(
     positions: Vec<BinancePositionRisk>,
     symbol: &str,
-) -> Result<Option<BinancePositionRisk>> {
-    let mut matching = positions
+) -> Result<HedgeSymbolPositions> {
+    let mut legs = HedgeSymbolPositions::default();
+    for position in positions
         .into_iter()
-        .filter(|position| position.symbol.eq_ignore_ascii_case(symbol));
-    let position = matching.next();
-    anyhow::ensure!(
-        position.as_ref().is_none_or(|position| position
-            .position_side
-            .as_deref()
-            .is_none_or(|side| side == "BOTH"))
-            && matching.next().is_none(),
-        ONE_WAY_POSITION_ERROR
-    );
-    Ok(position)
+        .filter(|position| position.symbol.eq_ignore_ascii_case(symbol))
+    {
+        match position.position_side.as_deref() {
+            Some("LONG") if legs.long.is_none() => legs.long = Some(position),
+            Some("SHORT") if legs.short.is_none() => legs.short = Some(position),
+            _ => anyhow::bail!(HEDGE_MODE_REQUIRED_ERROR),
+        }
+    }
+    Ok(legs)
 }
