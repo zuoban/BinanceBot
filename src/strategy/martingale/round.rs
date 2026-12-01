@@ -631,23 +631,60 @@ impl MartingaleTradingEngine {
         outcome: MartingaleRoundOutcome,
         role: &str,
     ) -> Result<()> {
-        let rules = self.state.rules.read().await.clone();
         let direction = self.rt.active_round_config.direction;
         let close_side = direction.closing_side().as_str();
         let leg = direction.leg_str().to_string();
-        let (_, pos, _) = self
-            .sync_rules_and_leg_position(symbol, direction.into(), false)
-            .await?;
-        self.cancel_open_orders_matching(symbol, false, true, |_| true)
-            .await;
-        let close_qty = rules.round_market_quantity(pos.size.abs());
-        if close_qty <= Decimal::ZERO {
-            self.settle_round(symbol, false, outcome, Decimal::ZERO)
-                .await;
+        let open = self.client.get_open_orders(symbol).await?;
+        self.adopt_open_live_orders(&open).await;
+        if self.rt.pending_close.is_some() {
+            return self.reconcile_pending_close(symbol).await;
+        }
+        let had_round = !matches!(
+            self.rt.phase,
+            MartingalePhase::Idle | MartingalePhase::WaitingEntry
+        ) || !self.rt.position_qty.is_zero();
+        let open_algos = self.client.get_open_algo_orders(symbol).await?;
+        if had_round
+            && self
+                .check_and_handle_offline_exit(symbol, &open_algos)
+                .await?
+        {
             return Ok(());
         }
+        anyhow::ensure!(
+            self.cancel_open_orders_matching(symbol, false, false, |_| true)
+                .await,
+            "平仓前普通挂单未撤清，保留硬止损"
+        );
+        let (rules, pos, _) = self
+            .sync_rules_and_leg_position(symbol, direction.into(), false)
+            .await?;
+        let close_qty = rules.round_market_quantity(pos.size.abs());
+        if pos.size.is_zero() {
+            if had_round {
+                anyhow::bail!("交易所已空仓但无可核实的平仓成交，请核对本轮成交");
+            }
+            anyhow::ensure!(
+                self.cancel_open_orders_matching(symbol, false, true, |_| true)
+                    .await,
+                "仓位已归零，停止单清理待核对"
+            );
+            let _ = self.state.pause_trading().await;
+            self.rt.reset_for_next_round();
+            self.save_runtime_state().await?;
+            return Ok(());
+        }
+        anyhow::ensure!(
+            close_qty > Decimal::ZERO,
+            "剩余仓位小于市价单步长，保留硬止损"
+        );
         let qty_str = rules.format_market_quantity(close_qty);
         let cid = close_client_id();
+        self.rt.pending_close = Some((cid.clone(), outcome));
+        if let Err(err) = self.save_runtime_state().await {
+            self.rt.pending_close = None;
+            return Err(err);
+        }
         let resp = self
             .core
             .submit_market_order(
@@ -661,9 +698,47 @@ impl MartingaleTradingEngine {
                     is_closing: true,
                 },
             )
-            .await?;
-        self.handle_live_closing_order(symbol, resp, outcome, role)
             .await;
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !err.execution_status_unknown() {
+                    self.rt.pending_close = None;
+                    self.persist_runtime_state().await;
+                }
+                return Err(err.into());
+            }
+        };
+        anyhow::ensure!(resp.client_order_id == cid, "马丁平仓订单身份不一致");
+        anyhow::ensure!(
+            self.handle_live_closing_order(symbol, resp, outcome, role)
+                .await,
+            "成交、余仓或挂单仍待核对，轮次尚未结清"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_pending_close(&mut self, symbol: &str) -> Result<()> {
+        let Some((cid, outcome)) = self.rt.pending_close.clone() else {
+            return Ok(());
+        };
+        let resp = self
+            .client
+            .lookup_order_by_client_id(symbol, &cid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("待核对马丁平仓单 {cid} 尚未查到"))?;
+        anyhow::ensure!(resp.client_order_id == cid, "平仓订单身份不一致");
+        let role = match outcome {
+            MartingaleRoundOutcome::ManualClose => "手动结清",
+            MartingaleRoundOutcome::TrailingTakeProfit => "追踪止盈",
+            MartingaleRoundOutcome::TakeProfit => "固定止盈",
+            MartingaleRoundOutcome::StopLoss => "硬止损",
+        };
+        anyhow::ensure!(
+            self.handle_live_closing_order(symbol, resp, outcome, role)
+                .await,
+            "马丁轮次尚未结清"
+        );
         Ok(())
     }
 
@@ -673,34 +748,144 @@ impl MartingaleTradingEngine {
         resp: BinanceOrderResponse,
         outcome: MartingaleRoundOutcome,
         role: &str,
-    ) {
-        self.cancel_open_orders_matching(symbol, false, true, |_| true)
-            .await;
-        let fill_price = execution_price(&resp, self.rt.avg_entry_price.unwrap_or(Decimal::ONE));
-        let fill_qty = if resp.executed_qty > Decimal::ZERO {
-            resp.executed_qty
-        } else {
-            self.rt.position_qty
+    ) -> bool {
+        let direction = self.rt.active_round_config.direction;
+        let stop_execution = outcome.is_stop_loss()
+            || self
+                .rt
+                .pending_close
+                .as_ref()
+                .is_some_and(|(_, orig)| orig.is_stop_loss());
+        let matches_pending = self
+            .rt
+            .pending_close
+            .as_ref()
+            .is_none_or(|(cid, _)| cid == &resp.client_order_id);
+        let valid_fill = resp.confirms_close(
+            symbol,
+            direction.leg_str(),
+            direction.closing_side().as_str(),
+        );
+        if self.rt.pending_close.is_none() && !resp.client_order_id.is_empty() {
+            self.rt.pending_close = Some((resp.client_order_id.clone(), outcome));
+        }
+        if !matches_pending
+            || !valid_fill
+            || !self
+                .cancel_open_orders_matching(symbol, false, false, |cid| {
+                    cid != resp.client_order_id
+                })
+                .await
+        {
+            if matches_pending
+                && resp.is_unfilled_terminal()
+                && resp.executed_qty.is_zero()
+                && resp.symbol == symbol
+                && resp.side == direction.closing_side().as_str()
+                && resp.position_side.as_deref() == Some(direction.leg_str())
+            {
+                self.rt.pending_close = None;
+                if stop_execution {
+                    self.rt.active_stop_algo_id = None;
+                    self.rt.active_stop_client_algo_id = None;
+                }
+            }
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log(
+                    "ERROR",
+                    format!(
+                        "马丁平仓订单 {} 尚未确认全部结清，保留轮次和硬止损",
+                        resp.order_id
+                    ),
+                )
+                .await;
+            self.persist_runtime_state().await;
+            return false;
+        }
+        let Ok((pos, _)) = self
+            .core
+            .sync_leg_position(&self.client, symbol, direction.into(), false)
+            .await
+        else {
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log("ERROR", "马丁平仓后无法核实余仓，保留轮次")
+                .await;
+            self.persist_runtime_state().await;
+            return false;
         };
+        let fill_price = execution_price(&resp, Decimal::ZERO);
+        let fill_qty = resp.executed_qty;
         let est = self.estimate_round_net_pnl_before_close(
             fill_price,
             fill_qty,
-            if role == "固定止盈" {
+            if outcome == MartingaleRoundOutcome::TakeProfit {
                 dec!(0.0002)
             } else {
                 dec!(0.0005)
             },
         );
-        self.record_live_trade_from_response(
-            &resp,
-            fill_price,
-            fill_qty,
-            role == "固定止盈",
-            role,
-            Some(est),
-        )
-        .await;
+        let flat = pos.size.is_zero();
+        let remaining = pos.size.abs();
+        *self.state.position.write().await = pos;
+        let recorded = self
+            .record_live_trade_from_response(
+                &resp,
+                fill_price,
+                fill_qty,
+                outcome == MartingaleRoundOutcome::TakeProfit,
+                role,
+                flat.then_some(est),
+            )
+            .await;
+        if !recorded {
+            let _ = self.state.pause_trading().await;
+            self.persist_runtime_state().await;
+            return false;
+        }
+        self.state
+            .active_orders
+            .write()
+            .await
+            .remove(&resp.client_order_id);
+        if !flat {
+            let avg = self.rt.avg_entry_price.unwrap_or(fill_price);
+            self.rt.round_realized_pnl +=
+                (fill_price - avg) * fill_qty * ladder::direction_sign(direction);
+            self.rt.position_qty = remaining;
+            self.rt.total_cost_notional = avg * self.rt.position_qty;
+            self.rt.pending_close = None;
+            if self.rt.active_tp_client_order_id.as_deref() == Some(&resp.client_order_id) {
+                self.rt.active_tp_client_order_id = None;
+            }
+            if stop_execution {
+                self.rt.active_stop_algo_id = None;
+                self.rt.active_stop_client_algo_id = None;
+            }
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log(
+                    "ERROR",
+                    format!("马丁平仓后仍有余仓 {remaining}，已暂停等待核对"),
+                )
+                .await;
+            self.persist_runtime_state().await;
+            return false;
+        }
+        if !self
+            .cancel_open_orders_matching(symbol, false, !stop_execution, |_| true)
+            .await
+        {
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log("ERROR", "马丁仓位已归零，剩余挂单待清理")
+                .await;
+            self.persist_runtime_state().await;
+            return false;
+        }
         self.settle_round(symbol, false, outcome, est).await;
+        true
     }
 
     pub(super) async fn settle_round(

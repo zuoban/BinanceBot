@@ -134,6 +134,20 @@ pub(crate) struct BinanceOrderResponse {
 }
 
 impl BinanceOrderResponse {
+    pub(crate) fn confirms_close(&self, symbol: &str, leg: &str, side: &str) -> bool {
+        self.symbol == symbol
+            && self.position_side.as_deref() == Some(leg)
+            && self.side == side
+            && self.order_id > 0
+            && !self.client_order_id.is_empty()
+            && self.is_terminal()
+            && self.executed_qty > Decimal::ZERO
+            && self.executed_qty <= self.orig_qty
+            && (self.status != "FILLED" || self.executed_qty == self.orig_qty)
+            && (self.avg_price.is_some_and(|price| price > Decimal::ZERO)
+                || self.price > Decimal::ZERO)
+    }
+
     #[must_use]
     #[inline]
     pub(crate) fn is_terminal_status(status: &str) -> bool {
@@ -406,12 +420,34 @@ pub(crate) struct BinanceAlgoOrderResponse {
     pub(crate) close_position: bool,
     #[serde(rename = "workingType", default)]
     pub(crate) working_type: String,
-    #[serde(rename = "actualOrderId", default)]
-    pub(crate) actual_order_id: Option<String>,
+    #[serde(
+        rename = "actualOrderId",
+        default,
+        deserialize_with = "optional_order_id"
+    )]
+    pub(crate) actual_order_id: Option<i64>,
     #[serde(rename = "actualPrice", default)]
     pub(crate) actual_price: Option<Decimal>,
     #[serde(rename = "updateTime", default)]
     pub(crate) update_time: Option<i64>,
+}
+
+fn optional_order_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OrderId {
+        Number(i64),
+        Text(String),
+    }
+    match Option::<OrderId>::deserialize(deserializer)? {
+        Some(OrderId::Number(id)) => Ok(Some(id)),
+        Some(OrderId::Text(text)) if !text.is_empty() => {
+            text.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

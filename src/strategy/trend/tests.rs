@@ -80,7 +80,7 @@ fn build_test_engine(
         None => Arc::new(BinanceFuturesClient::new(&cfg.exchange)),
     };
     let state = AppState::new(cfg, db, action_tx.clone());
-    let engine = TrendTradingEngine::new_with_caches(
+    let mut engine = TrendTradingEngine::new_with_caches(
         state.clone(),
         client,
         action_rx,
@@ -90,6 +90,7 @@ fn build_test_engine(
         Arc::new(MarketCache::default()),
         None,
     );
+    engine.runtime_loaded = true;
     (engine, state, action_tx)
 }
 
@@ -399,6 +400,133 @@ async fn paper_cta_trailing_stop_debounce_exit_and_hard_stop_loss() {
     engine.step_on_mark_price("SOLUSDC", drop_px, true).await;
     assert_eq!(engine.rt.position_state, TrendPositionState::Flat);
     assert!(state.position.read().await.size.is_zero());
+}
+
+#[tokio::test]
+async fn failed_reverse_close_retains_paper_position_and_stop_until_retry() {
+    let dir = crate::test_support::TempTestDir::new("trend-close");
+    let path = dir.join("close.db");
+    let cfg = test_trend_app_config("SOLUSDC", TrendConfig::default(), false);
+    let (mut engine, state, _tx) =
+        build_test_engine(cfg, Arc::new(Database::open(&path).unwrap()), None);
+    *state.status.write().await = BotStatus::Running;
+    set_mark_price(&state, "SOLUSDC", dec!(95)).await;
+    engine.rt.record_open(
+        TrendPositionState::Long,
+        dec!(100),
+        dec!(1),
+        None,
+        Some(dec!(90)),
+        "开仓".into(),
+    );
+    state.position.write().await.size = dec!(1);
+    state.position.write().await.entry_price = dec!(100);
+    engine.refresh_paper_stop_order("SOLUSDC");
+    let stop = engine
+        .paper_stop_order
+        .as_ref()
+        .unwrap()
+        .client_algo_id
+        .clone();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_fill BEFORE INSERT ON trades BEGIN SELECT RAISE(ABORT, 'rejected'); END;").unwrap();
+    engine
+        .execute_signal_action(
+            TrendSignalAction::ReverseFlip {
+                to: GridDirection::Short,
+                reason: "反手".into(),
+            },
+            dec!(95),
+        )
+        .await;
+    assert_eq!(engine.rt.position_state, TrendPositionState::Long);
+    assert_eq!(state.position.read().await.size, dec!(1));
+    assert_eq!(
+        engine.paper_stop_order.as_ref().unwrap().client_algo_id,
+        stop
+    );
+    assert_eq!(*state.status.read().await, BotStatus::Paused);
+    conn.execute_batch("DROP TRIGGER reject_fill").unwrap();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    engine
+        .handle_control_action(BotControlAction::CloseRound {
+            expected_mode: TradingMode::Paper,
+            reply,
+        })
+        .await;
+    result.await.unwrap().unwrap();
+    assert_eq!(engine.rt.position_state, TrendPositionState::Flat);
+    assert!(state.position.read().await.size.is_zero());
+    assert!(engine.paper_stop_order.is_none());
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM trades", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_runtime_save_keeps_published_snapshot_and_can_retry() {
+    let dir = crate::test_support::TempTestDir::new("trend-runtime");
+    let path = dir.join("runtime.db");
+    let cfg = test_trend_app_config("SOLUSDC", TrendConfig::default(), false);
+    let (mut engine, state, _tx) =
+        build_test_engine(cfg, Arc::new(Database::open(&path).unwrap()), None);
+    engine.save_runtime_state().await.unwrap();
+    let prior = serde_json::to_value(&*state.strategy_runtime.read().await).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_runtime BEFORE INSERT ON strategy_runtime_state BEGIN SELECT RAISE(ABORT, 'rejected'); END;").unwrap();
+    *state.status.write().await = BotStatus::Running;
+    engine.rt.record_open(
+        TrendPositionState::Long,
+        dec!(100),
+        dec!(1),
+        None,
+        Some(dec!(90)),
+        "开仓".into(),
+    );
+    engine.rt.active_stop_algo_id = Some(42);
+    assert!(engine.save_runtime_state().await.is_err());
+    assert_eq!(*state.status.read().await, BotStatus::Paused);
+    assert_eq!(
+        serde_json::to_value(&*state.strategy_runtime.read().await).unwrap(),
+        prior
+    );
+    conn.execute_batch("DROP TRIGGER reject_runtime").unwrap();
+    let guard = state.config.write().await;
+    let mut save = Box::pin(engine.save_runtime_state());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut save)
+            .await
+            .is_err()
+    );
+    drop(guard);
+    save.await.unwrap();
+    engine.rt.active_stop_algo_id = None;
+    engine
+        .load_runtime_state_from_db(&TrendConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(engine.rt.active_stop_algo_id, Some(42));
+    assert_eq!(engine.rt.position_state, TrendPositionState::Long);
+    conn.execute(
+        "UPDATE strategy_runtime_state SET state_json = 'broken'",
+        [],
+    )
+    .unwrap();
+    assert!(engine
+        .load_runtime_state_from_db(&TrendConfig::default())
+        .await
+        .is_err());
+    engine.reconcile_initial_pause().await;
+    assert!(engine.save_runtime_state().await.is_err());
+    let persisted: String = conn
+        .query_row("SELECT state_json FROM strategy_runtime_state", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(persisted, "broken");
 }
 
 #[tokio::test]

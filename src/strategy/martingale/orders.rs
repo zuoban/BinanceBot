@@ -75,6 +75,43 @@ pub(super) fn order_role_from_cid(cid: &str) -> String {
 
 pub(super) use crate::strategy::core::execution_price;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopAlgoCancelVerdict {
+    ConfirmedCanceled,
+    Triggered,
+    Unconfirmed(&'static str),
+    IdentityMismatch,
+}
+
+pub(super) fn classify_stop_algo_cancel_response(
+    symbol: &str,
+    expected_algo_id: Option<i64>,
+    expected_client_algo_id: Option<&str>,
+    allow_empty_client_id_when_algo_id_matches: bool,
+    algo: &BinanceAlgoOrderResponse,
+) -> StopAlgoCancelVerdict {
+    let algo_id_ok = expected_algo_id.is_none_or(|id| id == algo.algo_id);
+    let client_id_ok = match expected_client_algo_id {
+        None => true,
+        Some(cid) => {
+            cid == algo.client_algo_id
+                || (allow_empty_client_id_when_algo_id_matches
+                    && expected_algo_id.is_some()
+                    && algo.client_algo_id.is_empty())
+        }
+    };
+    if algo.symbol != symbol || !algo_id_ok || !client_id_ok {
+        return StopAlgoCancelVerdict::IdentityMismatch;
+    }
+    if algo.is_triggered() {
+        return StopAlgoCancelVerdict::Triggered;
+    }
+    if algo.is_terminal() {
+        return StopAlgoCancelVerdict::ConfirmedCanceled;
+    }
+    StopAlgoCancelVerdict::Unconfirmed("马丁硬止损条件单仍处于活跃状态")
+}
+
 pub(super) fn calculate_market_quantity(
     rules: &SymbolRules,
     price: Decimal,
@@ -100,37 +137,36 @@ impl MartingaleTradingEngine {
     }
 
     pub(super) async fn persist_runtime_state(&self) {
-        self.sync_runtime_snapshot().await;
+        if let Err(err) = self.save_runtime_state().await {
+            error!(%err, "持久化马丁格尔运行时状态失败");
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log("ERROR", format!("马丁运行状态保存失败：{err}"))
+                .await;
+        }
+    }
+
+    pub(super) async fn save_runtime_state(&self) -> Result<()> {
         let (strategy_id, mode) = {
             let cfg = self.state.config.read().await;
             (cfg.resolved_strategy_id(), cfg.exchange.trading_mode())
         };
-        match serde_json::to_string(&self.rt) {
-            Ok(json) => {
-                if let Err(err) = self
-                    .state
-                    .db
-                    .run_blocking(move |db| {
-                        db.save_strategy_runtime_state(
-                            &strategy_id,
-                            mode,
-                            StrategyType::Martingale,
-                            &json,
-                        )
-                    })
-                    .await
-                {
-                    error!(%err, "持久化马丁格尔运行时状态失败");
-                }
-            }
-            Err(err) => error!(%err, "序列化马丁格尔运行时状态失败"),
-        }
+        let json = serde_json::to_string(&self.rt)?;
+        self.state
+            .db
+            .run_blocking(move |db| {
+                db.save_strategy_runtime_state(&strategy_id, mode, StrategyType::Martingale, &json)
+            })
+            .await?;
+        self.sync_runtime_snapshot().await;
+        Ok(())
     }
 
     pub(super) async fn load_runtime_state_from_db(
         &mut self,
         default_cfg: &MartingaleConfig,
     ) -> Result<()> {
+        self.runtime_load_failed = true;
         let (strategy_id, mode) = {
             let cfg = self.state.config.read().await;
             (cfg.resolved_strategy_id(), cfg.exchange.trading_mode())
@@ -155,8 +191,140 @@ impl MartingaleTradingEngine {
         } else {
             self.rt = super::state::MartingalePersistedState::new(default_cfg.clone());
         }
+        self.runtime_load_failed = false;
         self.sync_runtime_snapshot().await;
         Ok(())
+    }
+
+    pub(super) async fn try_cancel_live_stop_algo(
+        &mut self,
+        symbol: &str,
+    ) -> Result<Option<BinanceAlgoOrderResponse>> {
+        let old_algo_id = self.rt.active_stop_algo_id;
+        let old_cid = self.rt.active_stop_client_algo_id.clone();
+        if old_algo_id.is_none() && old_cid.is_none() {
+            return Ok(None);
+        }
+
+        let canceled = self
+            .client
+            .cancel_algo_order(symbol, old_algo_id, old_cid.as_deref())
+            .await;
+        if let Ok(algo) = canceled {
+            match classify_stop_algo_cancel_response(
+                symbol,
+                old_algo_id,
+                old_cid.as_deref(),
+                true,
+                &algo,
+            ) {
+                StopAlgoCancelVerdict::ConfirmedCanceled => {
+                    self.rt.active_stop_algo_id = None;
+                    self.rt.active_stop_client_algo_id = None;
+                    return Ok(None);
+                }
+                StopAlgoCancelVerdict::Triggered => {
+                    return Ok(Some(algo));
+                }
+                StopAlgoCancelVerdict::IdentityMismatch => {
+                    // If DELETE omitted clientAlgoId when canceling by clientAlgoId, verify via GET;
+                    // otherwise reject explicit identity mismatch immediately.
+                    if !(algo.symbol == symbol
+                        && old_algo_id.is_none()
+                        && algo.client_algo_id.is_empty())
+                    {
+                        anyhow::bail!("马丁硬止损撤单回报身份不一致");
+                    }
+                }
+                StopAlgoCancelVerdict::Unconfirmed(_) => {}
+            }
+        }
+
+        let existing = self
+            .client
+            .get_algo_order(symbol, old_algo_id, old_cid.as_deref())
+            .await?;
+        let Some(found) = existing else {
+            self.rt.active_stop_algo_id = None;
+            self.rt.active_stop_client_algo_id = None;
+            return Ok(None);
+        };
+        match classify_stop_algo_cancel_response(
+            symbol,
+            old_algo_id,
+            old_cid.as_deref(),
+            true,
+            &found,
+        ) {
+            StopAlgoCancelVerdict::ConfirmedCanceled => {
+                self.rt.active_stop_algo_id = None;
+                self.rt.active_stop_client_algo_id = None;
+                Ok(None)
+            }
+            StopAlgoCancelVerdict::Triggered => Ok(Some(found)),
+            StopAlgoCancelVerdict::IdentityMismatch => {
+                anyhow::bail!("马丁硬止损查询回报身份不一致")
+            }
+            StopAlgoCancelVerdict::Unconfirmed(reason) => anyhow::bail!("{reason}"),
+        }
+    }
+
+    pub(super) async fn resolve_triggered_stop_order(
+        &mut self,
+        symbol: &str,
+        algo: &BinanceAlgoOrderResponse,
+    ) -> Result<BinanceOrderResponse> {
+        let direction = self.rt.active_round_config.direction;
+        let leg = direction.leg_str();
+        let close_side = direction.closing_side().as_str();
+        anyhow::ensure!(
+            algo.is_triggered()
+                && algo.symbol == symbol
+                && algo.side == close_side
+                && algo.position_side.as_deref() == Some(leg),
+            "止损单状态或身份不一致"
+        );
+        let id = algo
+            .actual_order_id
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow::anyhow!("止损单 {} 尚无实际订单号", algo.algo_id))?;
+        let order = self.client.get_order(symbol, id).await?;
+        anyhow::ensure!(
+            order.order_id == id
+                && order.symbol == symbol
+                && order.side == close_side
+                && order.position_side.as_deref() == Some(leg),
+            "止损子订单 {id} 身份不一致"
+        );
+        if order.is_unfilled_terminal() && order.executed_qty.is_zero() {
+            self.rt.active_stop_algo_id = None;
+            self.rt.active_stop_client_algo_id = None;
+            if self
+                .rt
+                .pending_close
+                .as_ref()
+                .is_some_and(|(cid, _)| cid == &order.client_order_id)
+            {
+                self.rt.pending_close = None;
+            }
+            let _ = self.state.pause_trading().await;
+            self.state
+                .add_log(
+                    "ERROR",
+                    format!(
+                        "马丁已触发硬止损子订单 {id} 未成交即终止（status={}），已清空失效止损记录并安全暂停",
+                        order.status
+                    ),
+                )
+                .await;
+            self.persist_runtime_state().await;
+            anyhow::bail!("止损子订单 {id} 未成交已终止");
+        }
+        anyhow::ensure!(
+            order.confirms_close(symbol, leg, close_side),
+            "止损子订单 {id} 身份或成交尚未核实"
+        );
+        Ok(order)
     }
 
     pub(super) fn refresh_paper_stop_order(&mut self, symbol: &str, rules: &SymbolRules) {
@@ -190,82 +358,105 @@ impl MartingaleTradingEngine {
         });
     }
 
+    async fn cancel_or_reconcile_live_stop_algo(
+        &mut self,
+        symbol: &str,
+        err_prefix: &str,
+    ) -> Result<Option<BinanceOrderResponse>> {
+        match self.try_cancel_live_stop_algo(symbol).await {
+            Ok(None) => Ok(None),
+            Ok(Some(algo)) => {
+                let result = self.resolve_triggered_stop_order(symbol, &algo).await;
+                if let Err(err) = &result {
+                    let _ = self.state.pause_trading().await;
+                    self.state
+                        .add_log("ERROR", format!("马丁止损子订单待核对：{err}"))
+                        .await;
+                }
+                let order = result?;
+                self.rt.pending_close = Some((
+                    order.client_order_id.clone(),
+                    crate::telegram::MartingaleRoundOutcome::StopLoss,
+                ));
+                self.save_runtime_state().await?;
+                Ok(Some(order))
+            }
+            Err(err) => {
+                let _ = self.state.pause_trading().await;
+                self.state
+                    .add_log("ERROR", format!("{err_prefix}：{err}"))
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn sync_live_stop_loss(
         &mut self,
         symbol: &str,
         rules: &SymbolRules,
         mark_price: Decimal,
     ) -> Result<Option<BinanceOrderResponse>> {
-        let cfg = &self.rt.active_round_config;
-        let leg = cfg.direction.leg_str().to_string();
-        let close_side = cfg.direction.closing_side().as_str();
-        let old_algo_id = self.rt.active_stop_algo_id;
-        let old_cid = self.rt.active_stop_client_algo_id.clone();
+        if !matches!(
+            self.rt.phase,
+            crate::types::MartingalePhase::ActiveRound
+                | crate::types::MartingalePhase::TrailingTakeProfit
+        ) || self.rt.position_qty <= Decimal::ZERO
+        {
+            return self
+                .cancel_or_reconcile_live_stop_algo(symbol, "撤除旧马丁硬止损条件单失败")
+                .await;
+        }
 
         let Some(base_price) = self.rt.base_entry_price else {
             return Ok(None);
         };
-        let Some(sl_price) = compute_stop_loss_price(base_price, cfg, rules) else {
+        let Some(sl_price) =
+            compute_stop_loss_price(base_price, &self.rt.active_round_config, rules)
+        else {
             // Stop loss disabled: cancel any existing exchange algo stop.
-            if old_algo_id.is_some() || old_cid.is_some() {
-                let _ = self
-                    .client
-                    .cancel_algo_order(symbol, old_algo_id, old_cid.as_deref())
-                    .await;
-                self.rt.active_stop_algo_id = None;
-                self.rt.active_stop_client_algo_id = None;
-            }
-            return Ok(None);
+            return self
+                .cancel_or_reconcile_live_stop_algo(symbol, "关闭止损时撤除旧条件单失败")
+                .await;
         };
 
+        if self.rt.active_stop_algo_id.is_some() || self.rt.active_stop_client_algo_id.is_some() {
+            if let Some(triggered_order) = self
+                .cancel_or_reconcile_live_stop_algo(symbol, "替换马丁硬止损前撤除旧条件单失败")
+                .await?
+            {
+                return Ok(Some(triggered_order));
+            }
+        }
+
+        let direction = self.rt.active_round_config.direction;
+        let leg = direction.leg_str().to_string();
+        let close_side = direction.closing_side().as_str();
         let trigger_str = rules.format_price(sl_price);
         let new_cid = sl_client_algo_id();
         let fallback_cid = fallback_market_client_id();
         let fallback_qty_str = rules.format_market_quantity(self.rt.position_qty);
 
-        let outcome = if old_algo_id.is_some() || old_cid.is_some() {
-            self.core
-                .replace_stop_market_with_fallback(
-                    &self.client,
-                    old_algo_id,
-                    old_cid.as_deref(),
-                    NewStopMarketRequest {
-                        symbol,
-                        side: close_side,
-                        position_side: &leg,
-                        trigger_price: &trigger_str,
-                        quantity: None,
-                        close_position: true,
-                        client_algo_id: &new_cid,
-                        working_type: "MARK_PRICE",
-                    },
-                    sl_price,
-                    mark_price,
-                    &fallback_qty_str,
-                    &fallback_cid,
-                )
-                .await
-        } else {
-            self.core
-                .place_stop_market_with_fallback(
-                    &self.client,
-                    NewStopMarketRequest {
-                        symbol,
-                        side: close_side,
-                        position_side: &leg,
-                        trigger_price: &trigger_str,
-                        quantity: None,
-                        close_position: true,
-                        client_algo_id: &new_cid,
-                        working_type: "MARK_PRICE",
-                    },
-                    sl_price,
-                    mark_price,
-                    &fallback_qty_str,
-                    &fallback_cid,
-                )
-                .await
-        };
+        let outcome = self
+            .core
+            .place_stop_market_with_fallback(
+                &self.client,
+                NewStopMarketRequest {
+                    symbol,
+                    side: close_side,
+                    position_side: &leg,
+                    trigger_price: &trigger_str,
+                    quantity: None,
+                    close_position: true,
+                    client_algo_id: &new_cid,
+                    working_type: "MARK_PRICE",
+                },
+                sl_price,
+                mark_price,
+                &fallback_qty_str,
+                &fallback_cid,
+            )
+            .await;
 
         match outcome {
             StopMarketOutcome::Placed(algo) => {
@@ -276,13 +467,47 @@ impl MartingaleTradingEngine {
             StopMarketOutcome::ImmediateMarketClosed(order) => {
                 self.rt.active_stop_algo_id = None;
                 self.rt.active_stop_client_algo_id = None;
+                self.rt.pending_close = Some((
+                    fallback_cid.clone(),
+                    crate::telegram::MartingaleRoundOutcome::StopLoss,
+                ));
+                self.save_runtime_state().await?;
+                anyhow::ensure!(
+                    order.client_order_id == fallback_cid,
+                    "兜底市价平仓单号不一致"
+                );
                 Ok(Some(order))
             }
             StopMarketOutcome::AlreadyTriggered(algo) => {
-                self.rt.active_stop_algo_id = Some(algo.algo_id);
-                Ok(None)
+                let result = self.resolve_triggered_stop_order(symbol, &algo).await;
+                if let Err(err) = &result {
+                    let _ = self.state.pause_trading().await;
+                    self.state
+                        .add_log("ERROR", format!("马丁止损子订单待核对：{err}"))
+                        .await;
+                }
+                let order = result?;
+                self.rt.pending_close = Some((
+                    order.client_order_id.clone(),
+                    crate::telegram::MartingaleRoundOutcome::StopLoss,
+                ));
+                self.save_runtime_state().await?;
+                Ok(Some(order))
             }
-            StopMarketOutcome::Failed(err) => Err(anyhow::anyhow!("{err}")),
+            StopMarketOutcome::FallbackUnconfirmed(err) => {
+                self.rt.active_stop_algo_id = None;
+                self.rt.active_stop_client_algo_id = None;
+                self.rt.pending_close = Some((
+                    fallback_cid,
+                    crate::telegram::MartingaleRoundOutcome::StopLoss,
+                ));
+                self.save_runtime_state().await?;
+                anyhow::bail!("{err}");
+            }
+            StopMarketOutcome::Failed(err) => {
+                self.persist_runtime_state().await;
+                Err(anyhow::anyhow!("{err}"))
+            }
         }
     }
 
@@ -303,12 +528,15 @@ impl MartingaleTradingEngine {
         };
         let existing = open_algos.iter().find(|a| {
             a.is_open()
-                && ((self.rt.active_stop_algo_id == Some(a.algo_id))
+                && (self
+                    .rt
+                    .active_stop_algo_id
+                    .is_some_and(|id| id == a.algo_id)
                     || self
                         .rt
                         .active_stop_client_algo_id
                         .as_deref()
-                        .is_some_and(|cid| cid == a.client_algo_id))
+                        .is_some_and(|cid| !cid.is_empty() && cid == a.client_algo_id))
         });
         if let Some(found) = existing {
             if (found.trigger_price - sl_price).abs() <= rules.tick_size {
@@ -356,7 +584,13 @@ impl MartingaleTradingEngine {
                     }
                 };
                 match res {
-                    Ok(_) => {
+                    Ok(canceled)
+                        if canceled.symbol == symbol
+                            && canceled.client_order_id == order.client_order_id
+                            && order.order_id.is_none_or(|id| id == canceled.order_id)
+                            && canceled.is_unfilled_terminal()
+                            && canceled.executed_qty.is_zero() =>
+                    {
                         let cid = order.client_order_id.clone();
                         let _ = self
                             .state
@@ -369,6 +603,11 @@ impl MartingaleTradingEngine {
                             .await
                             .remove(&order.client_order_id);
                     }
+                    Ok(_) => {
+                        warn!(cid = %order.client_order_id, "马丁撤单回报存在成交或身份待核对");
+                        failed_cids.insert(order.client_order_id);
+                        all_ok = false;
+                    }
                     Err(err) => {
                         warn!(cid = %order.client_order_id, %err, "撤除马丁挂单失败");
                         failed_cids.insert(order.client_order_id);
@@ -380,41 +619,19 @@ impl MartingaleTradingEngine {
                 && (self.rt.active_stop_algo_id.is_some()
                     || self.rt.active_stop_client_algo_id.is_some())
             {
-                match self
-                    .client
-                    .cancel_algo_order(
-                        symbol,
-                        self.rt.active_stop_algo_id,
-                        self.rt.active_stop_client_algo_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        self.rt.active_stop_algo_id = None;
-                        self.rt.active_stop_client_algo_id = None;
+                match self.try_cancel_live_stop_algo(symbol).await {
+                    Ok(None) => {}
+                    Ok(Some(triggered)) => {
+                        warn!(
+                            algo_id = triggered.algo_id,
+                            status = %triggered.algo_status,
+                            "撤除硬止损条件单时发现已触发，保留记录等待核对成交"
+                        );
+                        all_ok = false;
                     }
                     Err(err) => {
-                        // Verify whether already gone/terminal before marking failure.
-                        if let Ok(Some(found)) = self
-                            .client
-                            .get_algo_order(
-                                symbol,
-                                self.rt.active_stop_algo_id,
-                                self.rt.active_stop_client_algo_id.as_deref(),
-                            )
-                            .await
-                        {
-                            if found.is_open() {
-                                warn!(%err, "撤除硬止损条件单失败且仍活跃");
-                                all_ok = false;
-                            } else {
-                                self.rt.active_stop_algo_id = None;
-                                self.rt.active_stop_client_algo_id = None;
-                            }
-                        } else {
-                            self.rt.active_stop_algo_id = None;
-                            self.rt.active_stop_client_algo_id = None;
-                        }
+                        warn!(%err, "撤除硬止损条件单失败");
+                        all_ok = false;
                     }
                 }
             }

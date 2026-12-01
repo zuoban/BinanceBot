@@ -583,8 +583,8 @@ async fn run_account_user_stream(
 
         if !listen_key.is_empty() {
             let base = inner.ws_base_url.trim_end_matches('/');
-            let ws_url = format!("{base}/ws/{listen_key}");
-            let redacted_url = format!("{base}/ws/[listenKey]");
+            let ws_url = format!("{base}/private/ws/{listen_key}");
+            let redacted_url = format!("{base}/private/ws");
             info!("Connecting to Binance User Data Stream: {redacted_url}");
 
             let connection = tokio::select! {

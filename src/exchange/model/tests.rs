@@ -5,6 +5,24 @@ use super::{
 use rust_decimal_macros::dec;
 
 #[test]
+fn closing_confirmation_requires_terminal_execution_on_the_expected_leg() {
+    let mut response: BinanceOrderResponse = serde_json::from_value(serde_json::json!({
+        "symbol":"SOLUSDC","orderId":123,"clientOrderId":"close","side":"SELL","positionSide":"LONG",
+        "type":"MARKET","timeInForce":"GTC","status":"FILLED","price":"0","avgPrice":"100","origQty":"2","executedQty":"2"
+    })).unwrap();
+    assert!(response.confirms_close("SOLUSDC", "LONG", "SELL"));
+    assert!(!response.confirms_close("SOLUSDC", "SHORT", "BUY"));
+    response.executed_qty = dec!(1);
+    assert!(!response.confirms_close("SOLUSDC", "LONG", "SELL"));
+    response.status = "PARTIALLY_FILLED".into();
+    assert!(!response.confirms_close("SOLUSDC", "LONG", "SELL"));
+    response.status = "EXPIRED".into();
+    assert!(response.confirms_close("SOLUSDC", "LONG", "SELL"));
+    response.executed_qty = dec!(0);
+    assert!(!response.confirms_close("SOLUSDC", "LONG", "SELL"));
+}
+
+#[test]
 fn premium_index_uses_mark_price_field() {
     let response = r#"{"symbol":"SOLUSDC","markPrice":"114.56873000","indexPrice":"114.57000000"}"#;
     let mark: BinanceMarkPrice = serde_json::from_str(response).unwrap();

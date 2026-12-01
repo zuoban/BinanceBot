@@ -4,17 +4,16 @@ use crate::config::AppConfig;
 use crate::exchange::ws::UserDataScope;
 use crate::strategy::core::ExecutionContext;
 use crate::telegram::TrendEventKind;
-use crate::types::{BotControlAction, BotStatus, GridDirection, TradingMode, TrendPositionState};
+use crate::types::{BotControlAction, BotStatus, TradingMode, TrendPositionState};
 use chrono::Utc;
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use std::sync::Arc;
 use tracing::error;
 
 impl TrendTradingEngine {
     pub(super) async fn sync_cycle(&mut self) {
         let cfg = self.state.config.read().await.clone();
-        if cfg.exchange.is_paper() || self.state.is_shutting_down() {
+        if cfg.exchange.is_paper() || self.state.is_shutting_down() || !self.runtime_loaded {
             return;
         }
         let symbol = cfg.exchange.symbol.clone();
@@ -29,66 +28,29 @@ impl TrendTradingEngine {
         self.pnl_reconciler
             .reconcile_unverified_trades(&self.state, &self.client)
             .await;
+        if self.rt.pending_close.is_some() {
+            if !self.reconcile_pending_close(&symbol).await.unwrap_or(false) {
+                let _ = self.state.pause_trading().await;
+            }
+            return;
+        }
         if self.rt.position_state != TrendPositionState::Flat && pos.size.is_zero() {
-            if let Some(algo_id) = self.rt.active_stop_algo_id {
-                if let Ok(Some(algo)) = self
-                    .client
-                    .get_algo_order(&symbol, Some(algo_id), None)
-                    .await
-                {
-                    if algo.is_triggered() {
-                        let dir = match self.rt.position_state {
-                            TrendPositionState::Short => GridDirection::Short,
-                            TrendPositionState::Long | TrendPositionState::Flat => {
-                                GridDirection::Long
-                            }
-                        };
-                        let exec_px = algo
-                            .actual_price
-                            .filter(|p| *p > Decimal::ZERO)
-                            .or_else(|| (pos.mark_price > Decimal::ZERO).then_some(pos.mark_price))
-                            .or(self.rt.entry_price)
-                            .unwrap_or(Decimal::ONE);
-                        let qty = self.rt.position_qty;
-                        let entry_px = self.rt.entry_price.unwrap_or(exec_px);
-                        let est_exit_fee = exec_px.saturating_mul(qty).saturating_mul(dec!(0.0005));
-                        let net = match self.rt.position_state {
-                            TrendPositionState::Long => (exec_px - entry_px).saturating_mul(qty),
-                            TrendPositionState::Short => (entry_px - exec_px).saturating_mul(qty),
-                            TrendPositionState::Flat => Decimal::ZERO,
-                        } - self.rt.entry_fees
-                            - est_exit_fee;
-                        self.record_live_algo_stop_trade(
-                            &symbol,
-                            dir,
-                            &algo,
-                            exec_px,
-                            qty,
-                            "硬止损",
-                            Some(net),
-                        )
+            match self.reconcile_triggered_stop(&symbol, true).await {
+                Ok(true) => return,
+                Err(err) => {
+                    let _ = self.state.pause_trading().await;
+                    self.state
+                        .add_log("WARN", format!("CTA 止损成交待核对：{err}"))
                         .await;
-                        self.finalize_close(
-                            &symbol,
-                            dir,
-                            TrendEventKind::StopLoss,
-                            exec_px,
-                            qty,
-                            net,
-                            "交易所 STOP_MARKET 硬止损已触发",
-                        )
-                        .await;
-                        self.persist_runtime_state().await;
-                        return;
-                    }
+                    return;
                 }
+                Ok(false) => {}
             }
             self.rt.clear_position(Some("外部已平仓，本地重置".into()));
             self.persist_runtime_state().await;
         } else if self.rt.position_state != TrendPositionState::Flat
             && !pos.size.is_zero()
             && self.rt.effective_stop_price().is_some()
-            && *self.state.status.read().await == BotStatus::Running
         {
             let open_algos = self
                 .client
@@ -106,6 +68,20 @@ impl TrendTradingEngine {
                 (None, Some(_)) => false,
             };
             if missing_stop {
+                match self.reconcile_triggered_stop(&symbol, false).await {
+                    Ok(true) => return,
+                    Err(err) => {
+                        let _ = self.state.pause_trading().await;
+                        self.state
+                            .add_log("WARN", format!("CTA 现有止损状态待核对：{err}"))
+                            .await;
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+                if *self.state.status.read().await != BotStatus::Running {
+                    return;
+                }
                 self.rt.active_stop_algo_id = None;
                 self.rt.active_stop_client_algo_id = None;
                 let mark = self
@@ -247,28 +223,17 @@ impl TrendTradingEngine {
                 expected_epoch,
                 reply,
             } => {
-                let res = self
-                    .state
-                    .resume_trading_in_mode(expected_mode, expected_epoch)
-                    .await
-                    .map_err(|e| e.to_string());
-                if res.is_ok() {
-                    if self.rt.position_state == TrendPositionState::Flat {
-                        self.rt.ignore_signals_until_close_ms = Some(
-                            Utc::now()
-                                .timestamp_millis()
-                                .max(self.rt.last_processed_kline_close_ms.unwrap_or(0)),
-                        );
-                    }
-                    self.setup_kline_subscription().await;
-                    self.persist_runtime_state().await;
-                }
-                let _ = reply.send(res);
+                let result = self.resume(expected_mode, expected_epoch).await;
+                let _ = reply.send(result.map_err(|err| err.to_string()));
             }
             BotControlAction::CloseRound {
                 expected_mode,
                 reply,
             } => {
+                if !self.runtime_loaded {
+                    let _ = reply.send(Err("CTA 运行状态尚未读取，无法确认待平仓位".into()));
+                    return;
+                }
                 let (mode, symbol, is_paper) = {
                     let cfg = self.state.config.read().await;
                     (
@@ -297,10 +262,10 @@ impl TrendTradingEngine {
                         "手动市价平仓",
                     )
                     .await;
-                let _ = self.state.pause_trading().await;
-                self.persist_runtime_state().await;
+                let paused = self.state.pause_trading().await;
+                let saved = self.save_runtime_state().await;
                 let _ = reply.send(if ok {
-                    Ok(())
+                    paused.and(saved).map_err(|err| err.to_string())
                 } else {
                     Err("手动市价平仓失败，请查看运行日志并核对交易所持仓".into())
                 });
@@ -326,6 +291,7 @@ impl TrendTradingEngine {
             BotControlAction::Shutdown { removing, reply } => {
                 self.state.request_shutdown();
                 let paused = self.state.pause_for_shutdown().await;
+                let mut cleanup = Ok(());
                 if removing {
                     let (symbol, is_paper) = {
                         let cfg = self.state.config.read().await;
@@ -335,22 +301,56 @@ impl TrendTradingEngine {
                         self.paper_stop_order = None;
                         self.state.active_orders.write().await.clear();
                     } else {
-                        self.cancel_live_stop_loss(&symbol).await;
+                        cleanup = self.cancel_live_stop_loss(&symbol).await;
                     }
                 }
-                self.persist_runtime_state().await;
-                if paused.is_ok() {
-                    let _ = self.state.commit_shutdown_recovery().await;
-                }
-                let _ = reply.send(paused.map_err(|e| e.to_string()));
+                let saved = self.save_runtime_state().await;
+                let result = match paused.and(cleanup).and(saved) {
+                    Ok(()) => self.state.commit_shutdown_recovery().await,
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(result.map_err(|e| e.to_string()));
             }
         }
+    }
+
+    async fn resume(&mut self, mode: TradingMode, epoch: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.state.config.read().await.exchange.trading_mode() == mode
+                && self.state.pause_epoch() == epoch,
+            "策略运行模式或暂停状态已改变"
+        );
+        if self.runtime_loaded && mode == TradingMode::Live {
+            self.save_runtime_state().await?;
+        }
+        if !self.runtime_loaded || mode == TradingMode::Live {
+            Box::pin(self.initialize()).await?;
+            self.state
+                .global_position_ready
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.state.check_global_position_limit().await;
+        } else {
+            self.setup_kline_subscription().await;
+        }
+        anyhow::ensure!(self.rt.pending_close.is_none(), "上次 CTA 平仓单仍待核对");
+        if self.rt.position_state == TrendPositionState::Flat {
+            self.rt.ignore_signals_until_close_ms = Some(
+                Utc::now()
+                    .timestamp_millis()
+                    .max(self.rt.last_processed_kline_close_ms.unwrap_or(0)),
+            );
+        }
+        self.save_runtime_state().await?;
+        self.state.resume_trading_in_mode(mode, epoch).await
     }
 
     pub(crate) async fn apply_config_update(
         &mut self,
         config: AppConfig,
     ) -> std::result::Result<(), String> {
+        if !self.runtime_loaded {
+            return Err("CTA 运行状态尚未读取，无法修改持仓参数".into());
+        }
         config.validate().map_err(|e| e.to_string())?;
         let next_t_cfg = config
             .trend_config()
@@ -455,13 +455,17 @@ impl TrendTradingEngine {
                     .unwrap_or_else(|| self.rt.entry_price.unwrap_or(Decimal::ONE));
                 match self.sync_live_stop_loss(&symbol, &rules, mark).await {
                     Ok(Some(fallback)) => {
-                        self.handle_live_closing_response(
-                            &symbol,
-                            fallback,
-                            TrendEventKind::StopLoss,
-                            "热修改止损立即触发兜底市价平仓",
-                        )
-                        .await;
+                        if !self
+                            .handle_live_closing_response(
+                                &symbol,
+                                fallback,
+                                TrendEventKind::StopLoss,
+                                "热修改止损立即触发兜底市价平仓",
+                            )
+                            .await
+                        {
+                            return Err("热修改止损触发平仓，成交仍待核对".into());
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -469,11 +473,14 @@ impl TrendTradingEngine {
                         self.state
                             .add_log("ERROR", format!("CTA 热修改止损挂单失败：{err}"))
                             .await;
+                        self.persist_runtime_state().await;
+                        return Err(err.to_string());
                     }
                 }
             }
         }
-        self.persist_runtime_state().await;
-        Ok(())
+        self.save_runtime_state()
+            .await
+            .map_err(|err| err.to_string())
     }
 }

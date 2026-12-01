@@ -21,8 +21,8 @@ use crate::strategy::core::{
 use crate::strategy::precision::SymbolRules;
 use crate::telegram::TrendEventKind;
 use crate::types::{
-    is_timestamp_fresh, BotControlAction, BotStatus, GridDirection, KlineBar, TickerInfo,
-    TrendPositionState, MARKET_PRICE_MAX_AGE_SECS,
+    is_timestamp_fresh, BotControlAction, BotStatus, KlineBar, TickerInfo, TrendPositionState,
+    MARKET_PRICE_MAX_AGE_SECS,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -51,6 +51,7 @@ pub struct TrendTradingEngine {
     kline_sub: Option<KlineSubscription>,
     evaluator: TrendSignalEvaluator,
     rt: state::TrendPersistedState,
+    runtime_loaded: bool,
     paper_stop_order: Option<PaperStopOrder>,
     pnl_reconciler: PnlReconciler,
     rules_loaded_symbol: Option<String>,
@@ -106,6 +107,7 @@ impl TrendTradingEngine {
             kline_sub: None,
             evaluator,
             rt: state::TrendPersistedState::new(initial_cfg),
+            runtime_loaded: false,
             paper_stop_order: None,
             pnl_reconciler: PnlReconciler::default(),
             rules_loaded_symbol: None,
@@ -210,8 +212,7 @@ impl TrendTradingEngine {
             }
             self.refresh_paper_stop_order(&symbol);
             self.setup_kline_subscription().await;
-            self.persist_runtime_state().await;
-            return Ok(());
+            return self.save_runtime_state().await;
         }
 
         match self.core.verify_hedge_mode(&self.client, true, true).await {
@@ -239,7 +240,14 @@ impl TrendTradingEngine {
             .collect();
 
         let pos_qty = pos.size.abs();
-        if self.rt.position_state == TrendPositionState::Flat {
+        if self.rt.pending_close.is_some() {
+            if !self.reconcile_pending_close(&symbol).await.unwrap_or(false) {
+                let _ = self.state.pause_trading().await;
+                self.state
+                    .add_log("WARN", "启动时 CTA 平仓单尚未结清，已暂停")
+                    .await;
+            }
+        } else if self.rt.position_state == TrendPositionState::Flat {
             if pos_qty > Decimal::ZERO {
                 let _ = self.state.pause_trading().await;
                 self.state
@@ -255,59 +263,7 @@ impl TrendTradingEngine {
                 anyhow::bail!("CTA 持仓与本地空仓状态冲突");
             }
         } else if pos_qty.is_zero() {
-            let mut triggered_algo = None;
-            if let Some(algo_id) = self.rt.active_stop_algo_id {
-                if let Ok(Some(algo)) = self
-                    .client
-                    .get_algo_order(&symbol, Some(algo_id), None)
-                    .await
-                {
-                    if algo.is_triggered() {
-                        triggered_algo = Some(algo);
-                    }
-                }
-            }
-            if let Some(algo) = triggered_algo {
-                let dir = match self.rt.position_state {
-                    TrendPositionState::Short => GridDirection::Short,
-                    TrendPositionState::Long | TrendPositionState::Flat => GridDirection::Long,
-                };
-                let exec_px = algo
-                    .actual_price
-                    .filter(|p| *p > Decimal::ZERO)
-                    .or_else(|| (pos.mark_price > Decimal::ZERO).then_some(pos.mark_price))
-                    .or(self.rt.entry_price)
-                    .unwrap_or(Decimal::ONE);
-                let qty = self.rt.position_qty;
-                let entry_px = self.rt.entry_price.unwrap_or(exec_px);
-                let est_exit_fee = exec_px.saturating_mul(qty).saturating_mul(dec!(0.0005));
-                let net = match self.rt.position_state {
-                    TrendPositionState::Long => (exec_px - entry_px).saturating_mul(qty),
-                    TrendPositionState::Short => (entry_px - exec_px).saturating_mul(qty),
-                    TrendPositionState::Flat => Decimal::ZERO,
-                } - self.rt.entry_fees
-                    - est_exit_fee;
-                self.record_live_algo_stop_trade(
-                    &symbol,
-                    dir,
-                    &algo,
-                    exec_px,
-                    qty,
-                    "离线硬止损",
-                    Some(net),
-                )
-                .await;
-                self.finalize_close(
-                    &symbol,
-                    dir,
-                    TrendEventKind::StopLoss,
-                    exec_px,
-                    qty,
-                    net,
-                    "启动核对确认 CTA 条件止损单已于离线期间触发平仓",
-                )
-                .await;
-            } else {
+            if !self.reconcile_triggered_stop(&symbol, true).await? {
                 let _ = self.state.pause_trading().await;
                 self.state
                     .add_log(
@@ -319,11 +275,17 @@ impl TrendTradingEngine {
                     .clear_position(Some("离线期间外部平仓（已暂停）".into()));
             }
         } else {
+            let algo_exists = self
+                .rt
+                .active_stop_algo_id
+                .is_some_and(|id| open_algos.iter().any(|a| a.algo_id == id && a.is_open()));
+            let existing_stop =
+                algo_exists || self.reconcile_triggered_stop(&symbol, false).await?;
             let diff = (pos_qty - self.rt.position_qty).abs();
             let tol = rules
                 .step_size
                 .max(self.rt.position_qty * SAFETY_SYNC_GRACE_EPSILON_FACTOR);
-            if diff > tol {
+            if self.rt.position_state != TrendPositionState::Flat && diff > tol {
                 let _ = self.state.pause_trading().await;
                 self.state
                     .add_log(
@@ -337,11 +299,7 @@ impl TrendTradingEngine {
                     .await;
                 anyhow::bail!("CTA 持仓数量偏差超出容差");
             }
-            let algo_exists = self
-                .rt
-                .active_stop_algo_id
-                .is_some_and(|id| open_algos.iter().any(|a| a.algo_id == id));
-            if !algo_exists {
+            if !existing_stop {
                 self.rt.active_stop_algo_id = None;
                 self.rt.active_stop_client_algo_id = None;
                 let mark = self
@@ -365,12 +323,11 @@ impl TrendTradingEngine {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.state.check_global_position_limit().await;
         self.setup_kline_subscription().await;
-        self.persist_runtime_state().await;
-        Ok(())
+        self.save_runtime_state().await
     }
 
     pub(crate) async fn reconcile_initial_pause(&mut self) {
-        if *self.state.status.read().await == BotStatus::Paused {
+        if self.runtime_loaded && *self.state.status.read().await == BotStatus::Paused {
             let symbol = self.state.config.read().await.exchange.symbol.clone();
             let _ = self.resolve_mark_price(&symbol).await;
             self.persist_runtime_state().await;

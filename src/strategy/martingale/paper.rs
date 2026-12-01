@@ -85,8 +85,6 @@ impl MartingaleTradingEngine {
                 let stop_cid = stop.client_algo_id.clone();
                 let close_side = stop.close_side;
                 let qty = self.state.position.read().await.size.abs();
-                self.cancel_open_orders_matching(symbol, true, true, |_| true)
-                    .await;
                 if qty > Decimal::ZERO {
                     let realized_est =
                         self.estimate_round_net_pnl_before_close(mark_price, qty, dec!(0.0005));
@@ -105,6 +103,8 @@ impl MartingaleTradingEngine {
                     {
                         self.rt.round_realized_pnl = self.rt.round_realized_pnl.saturating_add(pnl);
                         self.rt.round_fees = self.rt.round_fees.saturating_add(fee);
+                    } else {
+                        return;
                     }
                 }
                 let net_pnl = self.rt.round_realized_pnl - self.rt.round_fees;
@@ -148,8 +148,6 @@ impl MartingaleTradingEngine {
                     let close_cid = close_client_id();
                     let close_side = self.rt.active_round_config.direction.closing_side();
                     let qty = self.state.position.read().await.size.abs();
-                    self.cancel_open_orders_matching(symbol, true, true, |_| true)
-                        .await;
                     if qty > Decimal::ZERO {
                         let est =
                             self.estimate_round_net_pnl_before_close(mark_price, qty, dec!(0.0005));
@@ -169,6 +167,8 @@ impl MartingaleTradingEngine {
                             self.rt.round_realized_pnl =
                                 self.rt.round_realized_pnl.saturating_add(pnl);
                             self.rt.round_fees = self.rt.round_fees.saturating_add(fee);
+                        } else {
+                            return;
                         }
                     }
                     let net_pnl = self.rt.round_realized_pnl - self.rt.round_fees;
@@ -287,7 +287,6 @@ impl MartingaleTradingEngine {
             return;
         }
         if Some(cid.as_str()) == self.rt.active_tp_client_order_id.as_deref() {
-            self.rt.active_tp_client_order_id = None;
             let est = self.estimate_round_net_pnl_before_close(
                 filled.price,
                 filled.quantity,
@@ -308,6 +307,8 @@ impl MartingaleTradingEngine {
             {
                 self.rt.round_realized_pnl = self.rt.round_realized_pnl.saturating_add(pnl);
                 self.rt.round_fees = self.rt.round_fees.saturating_add(fee);
+            } else {
+                return;
             }
             let net_pnl = self.rt.round_realized_pnl - self.rt.round_fees;
             self.settle_round(symbol, true, MartingaleRoundOutcome::TakeProfit, net_pnl)

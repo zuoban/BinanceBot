@@ -62,29 +62,42 @@ pub(super) fn closing_side_for_state(side: TrendPositionState) -> OrderSide {
 }
 
 impl TrendTradingEngine {
-    pub(super) async fn persist_runtime_state(&self) {
-        let summary = self.rt.to_runtime_summary();
-        *self.state.strategy_runtime.write().await = Some(StrategyRuntimeSnapshot::Trend(summary));
-        let Ok(mode) = self
-            .state
-            .config
-            .try_read()
-            .map(|c| c.exchange.trading_mode())
-        else {
-            return;
-        };
+    pub(super) async fn save_runtime_state(&self) -> Result<()> {
+        anyhow::ensure!(self.runtime_loaded, "CTA 运行状态尚未读取，保留原快照");
+        let mode = self.state.config.read().await.exchange.trading_mode();
         let sid = self.state.strategy_id().to_string();
-        if let Ok(json) = serde_json::to_string(&self.rt) {
-            let db = self.state.db.clone();
-            let _ = db
-                .run_blocking(move |conn| {
-                    conn.save_strategy_runtime_state(&sid, mode, StrategyType::Trend, &json)
+        let saved = async {
+            let json = serde_json::to_string(&self.rt)?;
+            self.state
+                .db
+                .run_blocking(move |db| {
+                    db.save_strategy_runtime_state(&sid, mode, StrategyType::Trend, &json)
                 })
-                .await;
+                .await
         }
+        .await;
+        if let Err(err) = &saved {
+            let detail = format!(
+                "CTA 运行状态保存失败，策略已暂停（策略 {}，止损单 {:?}）：{err}",
+                self.state.strategy_id(),
+                self.rt.active_stop_algo_id
+            );
+            error!("{detail}");
+            let _ = self.state.pause_trading().await;
+            self.state.add_log("ERROR", detail).await;
+        } else {
+            *self.state.strategy_runtime.write().await =
+                Some(StrategyRuntimeSnapshot::Trend(self.rt.to_runtime_summary()));
+        }
+        saved
+    }
+
+    pub(super) async fn persist_runtime_state(&self) {
+        let _ = self.save_runtime_state().await;
     }
 
     pub(super) async fn load_runtime_state_from_db(&mut self, cfg: &TrendConfig) -> Result<()> {
+        self.runtime_loaded = false;
         let mode = self.state.config.read().await.exchange.trading_mode();
         let sid = self.state.strategy_id().to_string();
         let loaded = self
@@ -93,13 +106,12 @@ impl TrendTradingEngine {
             .run_blocking(move |db| db.load_strategy_runtime_state(&sid, mode))
             .await?;
         if let Some((StrategyType::Trend, json)) = loaded {
-            if let Ok(mut parsed) = serde_json::from_str::<super::state::TrendPersistedState>(&json)
-            {
-                parsed.active_config = cfg.clone();
-                self.rt = parsed;
-            }
+            let mut parsed = serde_json::from_str::<super::state::TrendPersistedState>(&json)?;
+            parsed.active_config = cfg.clone();
+            self.rt = parsed;
         }
         let summary = self.rt.to_runtime_summary();
+        self.runtime_loaded = true;
         *self.state.strategy_runtime.write().await = Some(StrategyRuntimeSnapshot::Trend(summary));
         Ok(())
     }
@@ -125,11 +137,11 @@ impl TrendTradingEngine {
         });
     }
 
-    pub(super) async fn cancel_live_stop_loss(&mut self, symbol: &str) {
+    pub(super) async fn cancel_live_stop_loss(&mut self, symbol: &str) -> Result<()> {
         if self.rt.active_stop_algo_id.is_none() && self.rt.active_stop_client_algo_id.is_none() {
-            return;
+            return Ok(());
         }
-        let _ = self
+        let canceled = self
             .client
             .cancel_algo_order(
                 symbol,
@@ -137,8 +149,23 @@ impl TrendTradingEngine {
                 self.rt.active_stop_client_algo_id.as_deref(),
             )
             .await;
+        if !canceled.is_ok_and(|algo| algo.is_terminal() && !algo.is_triggered()) {
+            let existing = self
+                .client
+                .get_algo_order(
+                    symbol,
+                    self.rt.active_stop_algo_id,
+                    self.rt.active_stop_client_algo_id.as_deref(),
+                )
+                .await?;
+            anyhow::ensure!(
+                !existing.is_some_and(|algo| !algo.is_terminal() || algo.is_triggered()),
+                "CTA 止损撤单待核对"
+            );
+        }
         self.rt.active_stop_algo_id = None;
         self.rt.active_stop_client_algo_id = None;
+        Ok(())
     }
 
     pub(super) async fn sync_live_stop_loss(
@@ -150,11 +177,11 @@ impl TrendTradingEngine {
         if self.rt.position_state == TrendPositionState::Flat
             || self.rt.position_qty <= Decimal::ZERO
         {
-            self.cancel_live_stop_loss(symbol).await;
+            self.cancel_live_stop_loss(symbol).await?;
             return Ok(None);
         }
         let Some(sl_price) = self.rt.effective_stop_price() else {
-            self.cancel_live_stop_loss(symbol).await;
+            self.cancel_live_stop_loss(symbol).await?;
             return Ok(None);
         };
 
@@ -220,30 +247,39 @@ impl TrendTradingEngine {
             StopMarketOutcome::ImmediateMarketClosed(resp) => {
                 self.rt.active_stop_algo_id = None;
                 self.rt.active_stop_client_algo_id = None;
+                self.rt.pending_close =
+                    Some((fallback_cid, crate::telegram::TrendEventKind::StopLoss));
+                self.save_runtime_state().await?;
                 Ok(Some(resp))
             }
             StopMarketOutcome::AlreadyTriggered(algo) => {
+                let result = self
+                    .core
+                    .triggered_stop_fill(&self.client, symbol, &algo, leg, close_side)
+                    .await;
+                if let Err(err) = &result {
+                    let _ = self.state.pause_trading().await;
+                    self.state
+                        .add_log("ERROR", format!("CTA 止损已触发，等待核实子订单：{err}"))
+                        .await;
+                }
+                let order = result?;
+                self.rt.pending_close = Some((
+                    order.client_order_id.clone(),
+                    crate::telegram::TrendEventKind::StopLoss,
+                ));
+                self.save_runtime_state().await?;
+                Ok(Some(order))
+            }
+            StopMarketOutcome::FallbackUnconfirmed(err) => {
                 self.rt.active_stop_algo_id = None;
                 self.rt.active_stop_client_algo_id = None;
-                Ok(Some(BinanceOrderResponse {
-                    order_id: algo.algo_id,
-                    client_order_id: algo.client_algo_id,
-                    symbol: algo.symbol,
-                    status: "FILLED".to_string(),
-                    price: algo.actual_price.unwrap_or(mark_price),
-                    avg_price: algo.actual_price,
-                    orig_qty: self.rt.position_qty,
-                    executed_qty: self.rt.position_qty,
-                    side: algo.side,
-                    position_side: algo.position_side,
-                    order_type: algo.order_type,
-                    time_in_force: "GTC".to_string(),
-                    update_time: algo.update_time,
-                }))
+                self.rt.pending_close =
+                    Some((fallback_cid, crate::telegram::TrendEventKind::StopLoss));
+                self.save_runtime_state().await?;
+                anyhow::bail!("{err}");
             }
             StopMarketOutcome::Failed(err) => {
-                self.rt.active_stop_algo_id = None;
-                self.rt.active_stop_client_algo_id = None;
                 error!(%symbol, %err, "CTA 条件止损单下单失败，自动暂停策略");
                 let _ = self.state.pause_trading().await;
                 self.state

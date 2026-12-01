@@ -1,6 +1,22 @@
 use super::*;
 use rust_decimal_macros::dec;
 
+struct ExpectWsTarget(&'static str);
+
+impl tokio_tungstenite::tungstenite::handshake::server::Callback for ExpectWsTarget {
+    fn on_request(
+        self,
+        request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+        response: tokio_tungstenite::tungstenite::handshake::server::Response,
+    ) -> Result<
+        tokio_tungstenite::tungstenite::handshake::server::Response,
+        tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+    > {
+        assert_eq!(request.uri().path_and_query().unwrap().as_str(), self.0);
+        Ok(response)
+    }
+}
+
 #[test]
 fn combined_streams_are_routed_and_decoded_independently() {
     assert_eq!(
@@ -351,7 +367,10 @@ async fn user_data_hub_rotates_expired_listen_key_and_wakes_symbol_on_order_upda
     let ws_server = tokio::spawn(async move {
         // First connection receives listenKeyExpired to trigger immediate rotation.
         let (sock1, _) = ws_listener.accept().await.unwrap();
-        let mut ws1 = tokio_tungstenite::accept_async(sock1).await.unwrap();
+        let mut ws1 =
+            tokio_tungstenite::accept_hdr_async(sock1, ExpectWsTarget("/private/ws/lk_1"))
+                .await
+                .unwrap();
         ws1.send(Message::Text(
             r#"{"e":"listenKeyExpired","E":1700000000000}"#.to_string(),
         ))
@@ -641,7 +660,9 @@ async fn kline_stream_hub_deduplicates_warmup_subscribes_and_backfills_gaps() {
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_server = tokio::spawn(async move {
         let (sock, _) = ws_listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(sock, ExpectWsTarget("/market/ws"))
+            .await
+            .unwrap();
         // Wait for initial SUBSCRIBE command.
         if let Some(Ok(Message::Text(txt))) = ws.next().await {
             cmds_ref

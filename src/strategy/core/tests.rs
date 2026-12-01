@@ -124,6 +124,7 @@ async fn stop_market_with_fallback_executes_market_close_on_2021_and_pre_breach(
                         "side": "SELL",
                         "positionSide": "LONG",
                         "algoStatus": "TRIGGERED",
+                        "actualOrderId": "889",
                         "orderType": "STOP_MARKET",
                         "triggerPrice": "94",
                         "closePosition": true
@@ -155,7 +156,14 @@ async fn stop_market_with_fallback_executes_market_close_on_2021_and_pre_breach(
                         "timeInForce": "GTC"
                     }))
                 },
-            ),
+            ).get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query.get("orderId").map(String::as_str), Some("889"));
+                Json(json!({
+                    "orderId": 889, "clientOrderId": "stop_child", "symbol": "SOLUSDC",
+                    "status": "FILLED", "price": "0", "avgPrice": "94.5", "origQty": "1",
+                    "executedQty": "1", "side": "SELL", "positionSide": "LONG", "type": "MARKET", "timeInForce": "GTC"
+                }))
+            }),
         )
         .with_state(mock.clone());
 
@@ -283,7 +291,21 @@ async fn stop_market_with_fallback_executes_market_close_on_2021_and_pre_breach(
             "msl_mkt_4",
         )
         .await;
-    assert!(matches!(already, StopMarketOutcome::AlreadyTriggered(a) if a.algo_id == 556));
+    let StopMarketOutcome::AlreadyTriggered(mut algo) = already else {
+        panic!("expected triggered stop");
+    };
+    assert_eq!(algo.algo_id, 556);
+    let fill = ctx
+        .triggered_stop_fill(&client, "SOLUSDC", &algo, "LONG", "SELL")
+        .await
+        .unwrap();
+    assert_eq!(fill.order_id, 889);
+    assert_eq!(fill.client_order_id, "stop_child");
+    algo.actual_order_id = None;
+    assert!(ctx
+        .triggered_stop_fill(&client, "SOLUSDC", &algo, "LONG", "SELL")
+        .await
+        .is_err());
 
     // 5. Invalid close side returns Failed with message.
     let invalid_side = ctx

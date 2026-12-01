@@ -21,6 +21,7 @@ pub(crate) struct MartingalePersistedState {
     pub(crate) active_base_client_order_id: Option<String>,
     pub(crate) active_stop_algo_id: Option<i64>,
     pub(crate) active_stop_client_algo_id: Option<String>,
+    pub(crate) pending_close: Option<(String, crate::telegram::MartingaleRoundOutcome)>,
     pub(crate) trailing_extreme_price: Option<Decimal>,
     pub(crate) active_round_config: MartingaleConfig,
     pub(crate) next_round_config: Option<MartingaleConfig>,
@@ -63,6 +64,7 @@ impl MartingalePersistedState {
             active_base_client_order_id: None,
             active_stop_algo_id: None,
             active_stop_client_algo_id: None,
+            pending_close: None,
             trailing_extreme_price: None,
             active_round_config: config,
             next_round_config: None,
@@ -196,6 +198,7 @@ impl MartingalePersistedState {
         self.active_base_client_order_id = None;
         self.active_stop_algo_id = None;
         self.active_stop_client_algo_id = None;
+        self.pending_close = None;
         self.trailing_extreme_price = None;
         self.round_started_at = None;
         self.round_realized_pnl = Decimal::ZERO;

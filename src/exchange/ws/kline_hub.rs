@@ -645,7 +645,7 @@ async fn run_kline_worker(inner: Arc<HubInner>, mut notify_rx: watch::Receiver<u
             continue 'connect;
         }
         let base = inner.ws_base_url.trim_end_matches('/');
-        let ws_url = format!("{base}/ws");
+        let ws_url = format!("{base}/market/ws");
         info!(
             streams = initial_keys.len(),
             "Starting Binance kline WebSocket stream: {ws_url}"

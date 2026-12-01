@@ -57,6 +57,7 @@ pub struct MartingaleTradingEngine {
     paper_stop_order: Option<PaperStopOrder>,
     pnl_reconciler: PnlReconciler,
     rules_loaded_symbol: Option<String>,
+    runtime_load_failed: bool,
     last_tick_persist_at: Option<std::time::Instant>,
     sync_interval_secs: u64,
     sync_interval_changed: bool,
@@ -110,6 +111,7 @@ impl MartingaleTradingEngine {
             paper_stop_order: None,
             pnl_reconciler: PnlReconciler::default(),
             rules_loaded_symbol: None,
+            runtime_load_failed: false,
             last_tick_persist_at: None,
             sync_interval_secs,
             sync_interval_changed: false,
@@ -290,7 +292,45 @@ impl MartingaleTradingEngine {
             .filter(|a| a.matches_leg(cfg.leg_scope()))
             .collect();
 
-        let pos_qty = pos.size.abs();
+        let mut rules = rules;
+        let mut pos = pos;
+        let mut open_algos = open_algos;
+        let mut pos_qty = pos.size.abs();
+        self.adopt_open_live_orders(&open_orders).await;
+        if self.rt.pending_close.is_some() {
+            if let Err(err) = self.reconcile_pending_close(&symbol).await {
+                let _ = self.state.pause_trading().await;
+                self.state
+                    .add_log("WARN", format!("启动时马丁平仓单待核对：{err}"))
+                    .await;
+            }
+            if self.rt.pending_close.is_some() {
+                self.state
+                    .global_position_ready
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.state.check_global_position_limit().await;
+                self.setup_kline_subscription().await;
+                return self.save_runtime_state().await;
+            }
+            let (fresh_rules, fresh_pos, _) = self
+                .sync_rules_and_leg_position(&symbol, cfg.leg_scope(), false)
+                .await?;
+            let fresh_open_orders = ExecutionContext::filter_open_orders_for_leg(
+                self.client.get_open_orders(&symbol).await?,
+                cfg.leg_scope(),
+            );
+            open_algos = self
+                .client
+                .get_open_algo_orders(&symbol)
+                .await?
+                .into_iter()
+                .filter(|a| a.matches_leg(cfg.leg_scope()))
+                .collect();
+            rules = fresh_rules;
+            pos = fresh_pos;
+            pos_qty = pos.size.abs();
+            self.adopt_open_live_orders(&fresh_open_orders).await;
+        }
         match self.rt.phase {
             MartingalePhase::Idle | MartingalePhase::WaitingEntry => {
                 if pos_qty > Decimal::ZERO {
@@ -312,8 +352,8 @@ impl MartingaleTradingEngine {
                 if pos_qty.is_zero() {
                     // Check if TP or algo SL closed offline while stopped.
                     let settled_offline = self
-                        .check_and_handle_offline_exit(&symbol, &rules, &open_orders, &open_algos)
-                        .await;
+                        .check_and_handle_offline_exit(&symbol, &open_algos)
+                        .await?;
                     if !settled_offline {
                         let _ = self
                             .cancel_open_orders_matching(&symbol, false, true, |_| true)
@@ -346,7 +386,6 @@ impl MartingaleTradingEngine {
                             .await;
                         anyhow::bail!("马丁持仓数量偏差超出容差");
                     }
-                    self.adopt_open_live_orders(&open_orders).await;
                     let mark = self
                         .resolve_mark_price(&symbol)
                         .await

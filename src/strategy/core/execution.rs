@@ -40,6 +40,7 @@ pub(crate) enum StopMarketOutcome {
     Placed(BinanceAlgoOrderResponse),
     ImmediateMarketClosed(BinanceOrderResponse),
     AlreadyTriggered(BinanceAlgoOrderResponse),
+    FallbackUnconfirmed(String),
     Failed(String),
 }
 
@@ -345,6 +346,33 @@ impl ExecutionContext {
         }
     }
 
+    pub(crate) async fn triggered_stop_fill(
+        &self,
+        client: &BinanceFuturesClient,
+        symbol: &str,
+        algo: &BinanceAlgoOrderResponse,
+        leg: &str,
+        side: &str,
+    ) -> anyhow::Result<BinanceOrderResponse> {
+        anyhow::ensure!(
+            algo.is_triggered()
+                && algo.symbol == symbol
+                && algo.side == side
+                && algo.position_side.as_deref() == Some(leg),
+            "止损单状态或身份不一致"
+        );
+        let id = algo
+            .actual_order_id
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow::anyhow!("止损单 {} 尚无实际订单号", algo.algo_id))?;
+        let order = client.get_order(symbol, id).await?;
+        anyhow::ensure!(
+            order.order_id == id && order.confirms_close(symbol, leg, side),
+            "止损子订单 {id} 身份或成交尚未核实"
+        );
+        Ok(order)
+    }
+
     pub(crate) async fn place_stop_market_with_fallback(
         &self,
         client: &BinanceFuturesClient,
@@ -442,7 +470,11 @@ impl ExecutionContext {
                         format!("触发止损降级市价平仓失败（已安全暂停）：{}", msg),
                     )
                     .await;
-                StopMarketOutcome::Failed(msg)
+                if err.execution_status_unknown() {
+                    StopMarketOutcome::FallbackUnconfirmed(msg)
+                } else {
+                    StopMarketOutcome::Failed(msg)
+                }
             }
         }
     }
@@ -460,19 +492,40 @@ impl ExecutionContext {
         fallback_market_cid: &str,
     ) -> StopMarketOutcome {
         if old_algo_id.is_some() || old_client_algo_id.is_some() {
-            if let Err(cancel_err) = client
+            let canceled = client
                 .cancel_algo_order(new_request.symbol, old_algo_id, old_client_algo_id)
-                .await
-            {
-                match client
+                .await;
+            let canceled = canceled.and_then(|algo| {
+                anyhow::ensure!(
+                    old_algo_id.is_none_or(|id| id == algo.algo_id)
+                        && old_client_algo_id.is_none_or(|cid| cid == algo.client_algo_id)
+                        && algo.is_terminal(),
+                    "止损撤单回报待核对"
+                );
+                Ok(algo)
+            });
+            match canceled {
+                Ok(algo) if algo.is_triggered() => {
+                    return StopMarketOutcome::AlreadyTriggered(algo)
+                }
+                Ok(_) => {}
+                Err(cancel_err) => match client
                     .get_algo_order(new_request.symbol, old_algo_id, old_client_algo_id)
                     .await
                 {
+                    Ok(Some(existing))
+                        if old_algo_id.is_some_and(|id| id != existing.algo_id)
+                            || old_client_algo_id
+                                .is_some_and(|cid| cid != existing.client_algo_id) =>
+                    {
+                        let _ = self.state.pause_trading().await;
+                        return StopMarketOutcome::Failed("旧止损单身份不一致".into());
+                    }
                     Ok(Some(existing)) if existing.is_triggered() => {
                         return StopMarketOutcome::AlreadyTriggered(existing);
                     }
-                    Ok(Some(existing)) if existing.is_open() => {
-                        let msg = format!("旧止损单撤销失败且仍处于活跃状态：{cancel_err}");
+                    Ok(Some(existing)) if !existing.is_terminal() => {
+                        let msg = format!("旧止损单撤销失败且未确认终止：{cancel_err}");
                         let _ = self.state.pause_trading().await;
                         self.state.add_log("ERROR", &msg).await;
                         return StopMarketOutcome::Failed(msg);
@@ -486,7 +539,7 @@ impl ExecutionContext {
                         self.state.add_log("ERROR", &msg).await;
                         return StopMarketOutcome::Failed(msg);
                     }
-                }
+                },
             }
         }
         self.place_stop_market_with_fallback(

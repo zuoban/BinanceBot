@@ -17,6 +17,9 @@ pub(crate) struct TrendPersistedState {
     pub(crate) trailing_extreme_price: Option<Decimal>,
     pub(crate) active_stop_algo_id: Option<i64>,
     pub(crate) active_stop_client_algo_id: Option<String>,
+    pub(crate) pending_close: Option<(String, crate::telegram::TrendEventKind)>,
+    #[serde(default)]
+    pub(crate) partial_close_net: Decimal,
     pub(crate) last_signal: Option<String>,
     pub(crate) last_processed_kline_close_ms: Option<i64>,
     pub(crate) ignore_signals_until_close_ms: Option<i64>,
@@ -40,6 +43,8 @@ impl TrendPersistedState {
             trailing_extreme_price: None,
             active_stop_algo_id: None,
             active_stop_client_algo_id: None,
+            pending_close: None,
+            partial_close_net: Decimal::ZERO,
             last_signal: None,
             last_processed_kline_close_ms: None,
             ignore_signals_until_close_ms: None,
@@ -81,6 +86,8 @@ impl TrendPersistedState {
         self.trailing_extreme_price = None;
         self.active_stop_algo_id = None;
         self.active_stop_client_algo_id = None;
+        self.pending_close = None;
+        self.partial_close_net = Decimal::ZERO;
         if let Some(sig) = signal {
             self.last_signal = Some(sig);
         }

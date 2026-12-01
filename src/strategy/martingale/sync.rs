@@ -4,7 +4,6 @@ use crate::config::{AppConfig, StrategyType};
 use crate::exchange::ws::UserDataScope;
 use crate::exchange::{BinanceAlgoOrderResponse, BinanceOrderResponse};
 use crate::strategy::core::ExecutionContext;
-use crate::strategy::precision::SymbolRules;
 use crate::telegram::MartingaleRoundOutcome;
 use crate::types::{
     BotControlAction, BotStatus, MartingalePhase, OrderPurpose, TradeRecord, TradingMode,
@@ -54,98 +53,81 @@ impl MartingaleTradingEngine {
     pub(super) async fn check_and_handle_offline_exit(
         &mut self,
         symbol: &str,
-        _rules: &SymbolRules,
-        _open_orders: &[BinanceOrderResponse],
         open_algos: &[BinanceAlgoOrderResponse],
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         if let Some(tp_cid) = self.rt.active_tp_client_order_id.clone() {
-            if let Ok(Some(ord)) = self.client.lookup_order_by_client_id(symbol, &tp_cid).await {
-                if ord.status == "FILLED" && ord.executed_qty > Decimal::ZERO {
-                    self.handle_live_closing_order(
-                        symbol,
-                        ord,
-                        MartingaleRoundOutcome::TakeProfit,
-                        "固定止盈",
-                    )
-                    .await;
-                    return true;
+            if let Some(ord) = self
+                .client
+                .lookup_order_by_client_id(symbol, &tp_cid)
+                .await?
+            {
+                if ord.is_terminal() && ord.executed_qty > Decimal::ZERO {
+                    anyhow::ensure!(
+                        self.handle_live_closing_order(
+                            symbol,
+                            ord,
+                            MartingaleRoundOutcome::TakeProfit,
+                            "固定止盈",
+                        )
+                        .await,
+                        "马丁止盈成交待核对"
+                    );
+                    return Ok(true);
                 }
             }
         }
-        if let Some(sl_cid) = self.rt.active_stop_client_algo_id.clone() {
-            let still_open = open_algos
-                .iter()
-                .any(|a| a.client_algo_id == sl_cid && a.is_open());
+        let tracked_algo_id = self.rt.active_stop_algo_id;
+        let tracked_sl_cid = self.rt.active_stop_client_algo_id.clone();
+        if tracked_algo_id.is_some() || tracked_sl_cid.is_some() {
+            let still_open = open_algos.iter().any(|a| {
+                a.is_open()
+                    && (tracked_algo_id.is_some_and(|id| id == a.algo_id)
+                        || tracked_sl_cid
+                            .as_deref()
+                            .is_some_and(|cid| !cid.is_empty() && cid == a.client_algo_id))
+            });
             if !still_open {
-                if let Ok(Some(algo)) = self
+                if let Some(algo) = self
                     .client
-                    .get_algo_order(symbol, self.rt.active_stop_algo_id, Some(&sl_cid))
-                    .await
+                    .get_algo_order(symbol, tracked_algo_id, tracked_sl_cid.as_deref())
+                    .await?
                 {
-                    if algo.is_triggered() {
-                        let _ = self
-                            .cancel_open_orders_matching(symbol, false, false, |_| true)
-                            .await;
-                        let exit_price = algo
-                            .actual_price
-                            .filter(|p| *p > Decimal::ZERO)
-                            .or(self.rt.avg_entry_price)
-                            .unwrap_or(Decimal::ONE);
-                        let qty = self.rt.position_qty;
-                        let est_pnl = if qty > Decimal::ZERO {
-                            self.estimate_round_net_pnl_before_close(exit_price, qty, dec!(0.0005))
-                        } else {
-                            self.rt.round_realized_pnl - self.rt.round_fees
-                        };
-                        if qty > Decimal::ZERO {
-                            let direction = self.rt.active_round_config.direction;
-                            let close_side = direction.closing_side();
-                            if let Some(oid) = algo
-                                .actual_order_id
+                    anyhow::ensure!(
+                        algo.symbol == symbol
+                            && tracked_algo_id.is_none_or(|id| id == algo.algo_id)
+                            && tracked_sl_cid
                                 .as_deref()
-                                .and_then(|s| s.parse::<i64>().ok())
-                            {
-                                self.pnl_reconciler.record_order_id(sl_cid.clone(), oid);
-                            }
-                            let trade = TradeRecord {
-                                strategy_id: Some(self.state.strategy_id().to_string()),
-                                strategy_type: Some(StrategyType::Martingale),
-                                position_side: Some(direction.leg_str().to_string()),
-                                trade_id: format!("live_algo_{}_{}", algo.algo_id, sl_cid),
-                                symbol: symbol.to_string(),
-                                mode: TradingMode::Live,
-                                side: close_side,
-                                price: exit_price,
-                                quantity: qty,
-                                amount_usdc: exit_price.saturating_mul(qty),
-                                realized_pnl: Decimal::ZERO,
-                                commission: Decimal::ZERO,
-                                commission_asset: None,
-                                pnl_verified: false,
-                                is_maker: false,
-                                timestamp: Utc::now(),
-                                note: "离线硬止损".to_string(),
-                                client_order_id: sl_cid.clone(),
-                            };
-                            let _ = self
-                                .state
-                                .record_trade_with_paper_state(
-                                    trade,
-                                    Some(est_pnl),
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                        }
-                        self.settle_round(symbol, false, MartingaleRoundOutcome::StopLoss, est_pnl)
-                            .await;
-                        return true;
+                                .is_none_or(|cid| cid == algo.client_algo_id),
+                        "马丁硬止损单身份不一致"
+                    );
+                    if algo.is_triggered() {
+                        self.reconcile_stop_fill(symbol, &algo).await?;
+                        return Ok(true);
                     }
+                    anyhow::ensure!(algo.is_terminal() || algo.is_open(), "马丁止损单状态待核对");
                 }
             }
         }
-        false
+        Ok(false)
+    }
+
+    async fn reconcile_stop_fill(
+        &mut self,
+        symbol: &str,
+        algo: &BinanceAlgoOrderResponse,
+    ) -> anyhow::Result<()> {
+        let order = self.resolve_triggered_stop_order(symbol, algo).await?;
+        anyhow::ensure!(
+            self.handle_live_closing_order(
+                symbol,
+                order,
+                MartingaleRoundOutcome::StopLoss,
+                "硬止损"
+            )
+            .await,
+            "马丁硬止损成交待核对"
+        );
+        Ok(())
     }
 
     pub(super) async fn sync_cycle(&mut self) {
@@ -169,6 +151,14 @@ impl MartingaleTradingEngine {
             return;
         };
         let leg_open = ExecutionContext::filter_open_orders_for_leg(open_orders, leg);
+        if self.rt.pending_close.is_some() {
+            self.adopt_open_live_orders(&leg_open).await;
+            if let Err(err) = self.reconcile_pending_close(&symbol).await {
+                let _ = self.state.pause_trading().await;
+                tracing::warn!(%symbol, %err, "马丁平仓单待核对");
+            }
+            return;
+        }
         let open_algos_res = self.client.get_open_algo_orders(&symbol).await;
         let open_algos: Vec<_> = open_algos_res
             .as_ref()
@@ -250,122 +240,127 @@ impl MartingaleTradingEngine {
             self.rt.phase,
             MartingalePhase::ActiveRound | MartingalePhase::TrailingTakeProfit
         ) {
-            if let Some(sl_cid) = self.rt.active_stop_client_algo_id.clone() {
-                if open_algos_res.is_ok()
-                    && !open_algos
-                        .iter()
-                        .any(|a| a.client_algo_id == sl_cid && a.is_open())
-                {
-                    if let Ok(Some(algo)) = self
+            let tracked_algo_id = self.rt.active_stop_algo_id;
+            let tracked_sl_cid = self.rt.active_stop_client_algo_id.clone();
+            if tracked_algo_id.is_some() || tracked_sl_cid.is_some() {
+                let tracked_open = open_algos.iter().any(|a| {
+                    a.is_open()
+                        && (tracked_algo_id.is_some_and(|id| id == a.algo_id)
+                            || tracked_sl_cid
+                                .as_deref()
+                                .is_some_and(|cid| !cid.is_empty() && cid == a.client_algo_id))
+                });
+                if open_algos_res.is_ok() && !tracked_open {
+                    match self
                         .client
-                        .get_algo_order(&symbol, self.rt.active_stop_algo_id, Some(&sl_cid))
+                        .get_algo_order(&symbol, tracked_algo_id, tracked_sl_cid.as_deref())
                         .await
                     {
-                        if algo.is_triggered() {
-                            let _ = self
-                                .cancel_open_orders_matching(&symbol, false, false, |_| true)
-                                .await;
-                            let _ = self.sync_rules_and_leg_position(&symbol, leg, false).await;
-                            let exit_price = algo
-                                .actual_price
-                                .filter(|p| *p > Decimal::ZERO)
-                                .or_else(|| {
-                                    (pos.mark_price > Decimal::ZERO).then_some(pos.mark_price)
-                                })
-                                .or(self.rt.avg_entry_price)
-                                .unwrap_or(Decimal::ONE);
-                            let qty = self.rt.position_qty;
-                            let est_pnl = if qty > Decimal::ZERO {
-                                self.estimate_round_net_pnl_before_close(
-                                    exit_price,
-                                    qty,
-                                    dec!(0.0005),
-                                )
-                            } else {
-                                self.rt.round_realized_pnl - self.rt.round_fees
-                            };
-                            if qty > Decimal::ZERO {
-                                let direction = self.rt.active_round_config.direction;
-                                let close_side = direction.closing_side();
-                                if let Some(oid) = algo
-                                    .actual_order_id
+                        Ok(Some(algo)) => {
+                            if algo.symbol != symbol
+                                || tracked_algo_id.is_some_and(|id| id != algo.algo_id)
+                                || tracked_sl_cid
                                     .as_deref()
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                {
-                                    self.pnl_reconciler.record_order_id(sl_cid.clone(), oid);
-                                }
-                                let trade = TradeRecord {
-                                    strategy_id: Some(self.state.strategy_id().to_string()),
-                                    strategy_type: Some(StrategyType::Martingale),
-                                    position_side: Some(direction.leg_str().to_string()),
-                                    trade_id: format!("live_algo_{}_{}", algo.algo_id, sl_cid),
-                                    symbol: symbol.clone(),
-                                    mode: TradingMode::Live,
-                                    side: close_side,
-                                    price: exit_price,
-                                    quantity: qty,
-                                    amount_usdc: exit_price.saturating_mul(qty),
-                                    realized_pnl: Decimal::ZERO,
-                                    commission: Decimal::ZERO,
-                                    commission_asset: None,
-                                    pnl_verified: false,
-                                    is_maker: false,
-                                    timestamp: Utc::now(),
-                                    note: "硬止损".to_string(),
-                                    client_order_id: sl_cid.clone(),
-                                };
-                                let _ = self
-                                    .state
-                                    .record_trade_with_paper_state(
-                                        trade,
-                                        Some(est_pnl),
-                                        None,
-                                        None,
-                                        None,
-                                    )
-                                    .await;
-                            }
-                            self.settle_round(
-                                &symbol,
-                                false,
-                                MartingaleRoundOutcome::StopLoss,
-                                est_pnl,
-                            )
-                            .await;
-                            return;
-                        } else if !algo.is_open() && !pos.size.is_zero() {
-                            // Hard SL was externally canceled/expired; re-place immediately.
-                            self.rt.active_stop_algo_id = None;
-                            self.rt.active_stop_client_algo_id = None;
-                            let mark = self
-                                .resolve_mark_price(&symbol)
-                                .await
-                                .unwrap_or(pos.mark_price);
-                            if let Ok(Some(fallback_order)) = self
-                                .ensure_live_algo_sl_present(&symbol, &rules, mark, &open_algos)
-                                .await
+                                    .is_some_and(|cid| cid != algo.client_algo_id)
                             {
-                                self.handle_live_closing_order(
-                                    &symbol,
-                                    fallback_order,
-                                    MartingaleRoundOutcome::StopLoss,
-                                    "硬止损",
-                                )
-                                .await;
+                                let _ = self.state.pause_trading().await;
+                                self.state
+                                    .add_log("ERROR", "马丁硬止损条件单身份不一致，已安全暂停")
+                                    .await;
                                 return;
                             }
-                            self.persist_runtime_state().await;
+                            if algo.is_triggered() {
+                                if let Err(err) = self.reconcile_stop_fill(&symbol, &algo).await {
+                                    let _ = self.state.pause_trading().await;
+                                    self.state
+                                        .add_log("ERROR", format!("马丁止损成交待核对：{err}"))
+                                        .await;
+                                }
+                                return;
+                            } else if algo.is_terminal() {
+                                self.rt.active_stop_algo_id = None;
+                                self.rt.active_stop_client_algo_id = None;
+                                if *self.state.status.read().await != BotStatus::Running
+                                    || pos.size.is_zero()
+                                {
+                                    self.persist_runtime_state().await;
+                                }
+                            }
                         }
+                        Ok(None) => {
+                            self.rt.active_stop_algo_id = None;
+                            self.rt.active_stop_client_algo_id = None;
+                            if *self.state.status.read().await != BotStatus::Running
+                                || pos.size.is_zero()
+                            {
+                                self.persist_runtime_state().await;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            if open_algos_res.is_ok()
+                && !pos.size.is_zero()
+                && self.rt.active_stop_algo_id.is_none()
+                && self.rt.active_stop_client_algo_id.is_none()
+                && *self.state.status.read().await == BotStatus::Running
+                && super::ladder::compute_stop_loss_price(
+                    self.rt.base_entry_price.unwrap_or(Decimal::ZERO),
+                    &self.rt.active_round_config,
+                    &rules,
+                )
+                .is_some()
+            {
+                let mark = self
+                    .resolve_mark_price(&symbol)
+                    .await
+                    .unwrap_or(pos.mark_price);
+                match self
+                    .ensure_live_algo_sl_present(&symbol, &rules, mark, &open_algos)
+                    .await
+                {
+                    Ok(Some(fallback_order)) => {
+                        self.handle_live_closing_order(
+                            &symbol,
+                            fallback_order,
+                            MartingaleRoundOutcome::StopLoss,
+                            "硬止损",
+                        )
+                        .await;
+                        return;
+                    }
+                    Ok(None) => {
+                        self.persist_runtime_state().await;
+                    }
+                    Err(err) => {
+                        tracing::error!(%symbol, %err, "马丁周期对账补挂硬止损单失败");
+                        self.persist_runtime_state().await;
+                        return;
                     }
                 }
             }
 
             // Detect external liquidation or manual position closure while in an active round.
             if pos.size.is_zero() {
-                let _ = self
-                    .cancel_open_orders_matching(&symbol, false, true, |_| true)
-                    .await;
                 let _ = self.state.pause_trading().await;
+                let Ok(_) = open_algos_res else {
+                    return;
+                };
+                match self
+                    .check_and_handle_offline_exit(&symbol, &open_algos)
+                    .await
+                {
+                    Ok(false) => {}
+                    _ => return,
+                }
+                if !self
+                    .cancel_open_orders_matching(&symbol, false, true, |_| true)
+                    .await
+                {
+                    return;
+                }
                 self.state
                     .add_log(
                         "WARN",
@@ -424,16 +419,11 @@ impl MartingaleTradingEngine {
         is_maker: bool,
         role: &str,
         cycle_profit: Option<Decimal>,
-    ) {
+    ) -> bool {
         let direction = self.rt.active_round_config.direction;
         if resp.order_id > 0 {
             self.pnl_reconciler
                 .record_order_id(resp.client_order_id.clone(), resp.order_id);
-        }
-        if cycle_profit.is_none() {
-            let est_fee_rate = if is_maker { dec!(0.0002) } else { dec!(0.0005) };
-            let est_fee = price.saturating_mul(qty).saturating_mul(est_fee_rate);
-            self.rt.round_fees = self.rt.round_fees.saturating_add(est_fee);
         }
         let trade = TradeRecord {
             strategy_id: Some(self.state.strategy_id().to_string()),
@@ -455,9 +445,15 @@ impl MartingaleTradingEngine {
             note: role.to_string(),
             client_order_id: resp.client_order_id.clone(),
         };
-        self.state
+        let recorded = self
+            .state
             .record_trade_with_paper_state(trade, cycle_profit, None, None, None)
             .await;
+        if recorded && cycle_profit.is_none() {
+            let rate = if is_maker { dec!(0.0002) } else { dec!(0.0005) };
+            self.rt.round_fees += price.saturating_mul(qty).saturating_mul(rate);
+        }
+        recorded
     }
 
     pub(crate) async fn handle_control_action(&mut self, action: BotControlAction) {
@@ -540,25 +536,7 @@ impl MartingaleTradingEngine {
                 expected_epoch,
                 reply,
             } => {
-                let res = self
-                    .state
-                    .resume_trading_in_mode(expected_mode, expected_epoch)
-                    .await
-                    .map_err(|e| e.to_string());
-                if res.is_ok() {
-                    let (symbol, is_paper, rules) = {
-                        let cfg = self.state.config.read().await;
-                        (
-                            cfg.exchange.symbol.clone(),
-                            cfg.exchange.is_paper(),
-                            self.state.rules.read().await.clone(),
-                        )
-                    };
-                    if self.rt.phase == MartingalePhase::ActiveRound {
-                        self.replenish_safety_and_tp(&symbol, &rules, is_paper)
-                            .await;
-                    }
-                }
+                let res = self.handle_resume(expected_mode, expected_epoch).await;
                 let _ = reply.send(res);
             }
             BotControlAction::CloseRound {
@@ -602,10 +580,12 @@ impl MartingaleTradingEngine {
         if expected_mode == TradingMode::Unknown || expected_mode != mode {
             return Err("策略运行模式已改变，无法结清当前轮次".into());
         }
-        if matches!(
-            self.rt.phase,
-            MartingalePhase::Idle | MartingalePhase::WaitingEntry
-        ) && self.rt.position_qty.is_zero()
+        if is_paper
+            && matches!(
+                self.rt.phase,
+                MartingalePhase::Idle | MartingalePhase::WaitingEntry
+            )
+            && self.rt.position_qty.is_zero()
         {
             let _ = self
                 .cancel_open_orders_matching(&symbol, is_paper, true, |_| true)
@@ -629,11 +609,9 @@ impl MartingaleTradingEngine {
             };
             let close_side = self.rt.active_round_config.direction.closing_side();
             let cid = close_client_id();
-            self.cancel_open_orders_matching(&symbol, true, true, |_| true)
-                .await;
             if qty > Decimal::ZERO {
                 let est = self.estimate_round_net_pnl_before_close(close_price, qty, dec!(0.0005));
-                if let Some((pnl, fee)) = self
+                let (pnl, fee) = self
                     .simulate_paper_fill_and_record(
                         &symbol,
                         close_side,
@@ -645,20 +623,184 @@ impl MartingaleTradingEngine {
                         Some(est),
                     )
                     .await
-                {
-                    self.rt.round_realized_pnl = self.rt.round_realized_pnl.saturating_add(pnl);
-                    self.rt.round_fees = self.rt.round_fees.saturating_add(fee);
-                }
+                    .ok_or_else(|| "模拟平仓成交未能保存，保留当前轮次".to_string())?;
+                self.rt.round_realized_pnl = self.rt.round_realized_pnl.saturating_add(pnl);
+                self.rt.round_fees = self.rt.round_fees.saturating_add(fee);
             }
+            self.cancel_open_orders_matching(&symbol, true, true, |_| true)
+                .await;
             let net_pnl = self.rt.round_realized_pnl - self.rt.round_fees;
             self.settle_round(&symbol, true, MartingaleRoundOutcome::ManualClose, net_pnl)
                 .await;
             Ok(())
         } else {
-            self.close_live_leg_market(&symbol, MartingaleRoundOutcome::ManualClose, "手动结清")
+            let result = self
+                .close_live_leg_market(&symbol, MartingaleRoundOutcome::ManualClose, "手动结清")
                 .await
-                .map_err(|e| format!("手动结清本轮失败：{e}"))
+                .map_err(|e| format!("手动结清本轮失败：{e}"));
+            let paused = self.state.pause_trading().await;
+            let saved = self.save_runtime_state().await;
+            result.and(paused.and(saved).map_err(|err| err.to_string()))
         }
+    }
+
+    pub(super) async fn handle_resume(
+        &mut self,
+        expected_mode: TradingMode,
+        expected_epoch: u64,
+    ) -> std::result::Result<(), String> {
+        let cfg = self.state.config.read().await.clone();
+        if expected_mode == TradingMode::Unknown
+            || cfg.exchange.trading_mode() != expected_mode
+            || self.state.pause_epoch() != expected_epoch
+        {
+            return Err("策略运行模式或暂停状态已改变".into());
+        }
+        if self.runtime_load_failed {
+            let m_cfg = cfg.martingale_config().cloned().unwrap_or_default();
+            self.load_runtime_state_from_db(&m_cfg)
+                .await
+                .map_err(|e| format!("读取马丁运行状态失败：{e}"))?;
+        }
+        if self.rt.pending_close.is_some() {
+            return Err("上次马丁平仓单仍待核对".into());
+        }
+
+        let symbol = cfg.exchange.symbol.clone();
+        if cfg.exchange.is_paper() {
+            self.state
+                .resume_trading_in_mode(expected_mode, expected_epoch)
+                .await
+                .map_err(|e| e.to_string())?;
+            let rules = self.state.rules.read().await.clone();
+            self.refresh_paper_stop_order(&symbol, &rules);
+            if self.rt.phase == MartingalePhase::ActiveRound {
+                self.replenish_safety_and_tp(&symbol, &rules, true).await;
+            } else {
+                self.persist_runtime_state().await;
+            }
+            return Ok(());
+        }
+
+        let leg = cfg.leg_scope();
+        let (rules, pos, _) = self
+            .sync_rules_and_leg_position(&symbol, leg, false)
+            .await
+            .map_err(|e| format!("恢复前同步持仓与交易规则失败：{e}"))?;
+        let open_orders = ExecutionContext::filter_open_orders_for_leg(
+            self.client
+                .get_open_orders(&symbol)
+                .await
+                .map_err(|e| format!("恢复前查询挂单失败：{e}"))?,
+            leg,
+        );
+        let open_algos: Vec<_> = self
+            .client
+            .get_open_algo_orders(&symbol)
+            .await
+            .map_err(|e| format!("恢复前查询条件止损单失败：{e}"))?
+            .into_iter()
+            .filter(|a| a.matches_leg(leg))
+            .collect();
+        self.adopt_open_live_orders(&open_orders).await;
+        self.state
+            .global_position_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.check_global_position_limit().await;
+
+        let pos_qty = pos.size.abs();
+        match self.rt.phase {
+            MartingalePhase::Idle | MartingalePhase::WaitingEntry => {
+                if pos_qty > Decimal::ZERO {
+                    return Err(format!(
+                        "恢复核对发现 {symbol} {} 腿存在未记录马丁持仓 ({})，请先人工核对",
+                        leg.as_str(),
+                        pos_qty.normalize()
+                    ));
+                }
+            }
+            MartingalePhase::ActiveRound | MartingalePhase::TrailingTakeProfit => {
+                if pos_qty.is_zero() {
+                    let settled_offline = self
+                        .check_and_handle_offline_exit(&symbol, &open_algos)
+                        .await
+                        .map_err(|e| format!("恢复核对离线平仓失败：{e}"))?;
+                    if !settled_offline {
+                        let _ = self
+                            .cancel_open_orders_matching(&symbol, false, true, |_| true)
+                            .await;
+                        return Err(format!(
+                            "恢复核对发现 {symbol} 交易所已空仓但本地仍处于持仓轮次，请先核对"
+                        ));
+                    }
+                    if self.state.pause_epoch() != expected_epoch {
+                        self.save_runtime_state().await.map_err(|e| e.to_string())?;
+                        return Err("离线平仓已结清本轮并触发暂停规则，策略保持暂停".into());
+                    }
+                } else {
+                    let diff = (pos_qty - self.rt.position_qty).abs();
+                    let tol = rules
+                        .step_size
+                        .max(self.rt.position_qty * super::SAFETY_SYNC_GRACE_EPSILON_FACTOR);
+                    if diff > tol {
+                        return Err(format!(
+                            "恢复核对发现 {symbol} 持仓数量偏差过大（交易所={}, 本地={}）",
+                            pos_qty.normalize(),
+                            self.rt.position_qty.normalize()
+                        ));
+                    }
+                    let mark = self
+                        .resolve_mark_price(&symbol)
+                        .await
+                        .unwrap_or(pos.mark_price);
+                    match self
+                        .ensure_live_algo_sl_present(&symbol, &rules, mark, &open_algos)
+                        .await
+                    {
+                        Ok(Some(fallback_order)) => {
+                            let settled = self
+                                .handle_live_closing_order(
+                                    &symbol,
+                                    fallback_order,
+                                    MartingaleRoundOutcome::StopLoss,
+                                    "硬止损",
+                                )
+                                .await;
+                            if !settled {
+                                return Err(
+                                    "恢复时触发硬止损兜底平仓但尚未结清，策略保持暂停".into()
+                                );
+                            }
+                            if self.state.pause_epoch() != expected_epoch {
+                                return Err("恢复时已触发硬止损结清并按配置保持暂停".into());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.persist_runtime_state().await;
+                            return Err(format!("恢复时补挂硬止损单失败：{err}"));
+                        }
+                    }
+                }
+            }
+            MartingalePhase::RoundSettling => {
+                if pos_qty.is_zero() {
+                    self.rt.reset_for_next_round();
+                } else {
+                    return Err("上次马丁结清尚未完成且仍有持仓，无法恢复".into());
+                }
+            }
+        }
+
+        self.save_runtime_state().await.map_err(|e| e.to_string())?;
+        self.state
+            .resume_trading_in_mode(expected_mode, expected_epoch)
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.rt.phase == MartingalePhase::ActiveRound {
+            self.replenish_safety_and_tp(&symbol, &rules, false).await;
+        }
+        Ok(())
     }
 
     pub(super) async fn apply_config_update(

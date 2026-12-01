@@ -197,7 +197,7 @@ pub(crate) struct TradeNotificationContext {
     max_age_secs: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum MartingaleRoundOutcome {
     TakeProfit,
     TrailingTakeProfit,
@@ -239,7 +239,7 @@ pub(crate) struct MartingaleRoundNotification {
     pub(crate) timestamp: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum TrendEventKind {
     Entry,
     SignalExit,
