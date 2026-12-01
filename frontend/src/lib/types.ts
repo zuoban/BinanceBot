@@ -312,7 +312,7 @@ export interface TrendSweepRow {
 export interface BacktestRequest {
   symbol: string;
   strategy_type?: StrategyType;
-  direction: GridConfig['direction'];
+  direction: GridConfig['direction'] | TrendDirectionMode;
   grid_interval?: Decimal;
   order_amount_usdc?: Decimal;
   buy_window?: number;
@@ -377,7 +377,7 @@ export interface BacktestCurvePoint {
 export interface BacktestResult {
   symbol: string;
   strategy_type: StrategyType;
-  direction: GridConfig['direction'];
+  direction: GridConfig['direction'] | TrendDirectionMode;
   interval: string;
   days: number;
   capital: Decimal;

@@ -1,9 +1,14 @@
 /** Exact decimal preview for Martingale DCA ladder, average entry, take-profit and stop-loss levels. */
 import {
-  formatDecimal,
+  addFixed,
+  cmpFixed,
+  divFixed,
+  mulFixed,
   parseUnsignedDecimal,
   rescaleDecimal,
+  roundToPrecision,
   scaleDecimalPair,
+  trimFixed,
   type Fixed,
 } from './decimal';
 import type { MartingaleConfig } from './types';
@@ -66,50 +71,6 @@ export function defaultMartingaleConfig(direction: 'LONG' | 'SHORT' = 'LONG'): M
     max_position_usdc: null,
     min_liquidation_distance_pct: null,
   };
-}
-
-function mulFixed(a: Fixed, b: Fixed): Fixed {
-  return { n: a.n * b.n, s: a.s + b.s };
-}
-
-function addFixed(a: Fixed, b: Fixed): Fixed {
-  const [la, rb, scale] = scaleDecimalPair(a, b);
-  return { n: la + rb, s: scale };
-}
-
-function divFixed(a: Fixed, b: Fixed, resultScale: number): Fixed {
-  if (b.n === 0n) return { n: 0n, s: resultScale };
-  const shift = resultScale + b.s - a.s;
-  if (shift >= 0) {
-    const num = a.n * 10n ** BigInt(shift);
-    return { n: (num + b.n / 2n) / b.n, s: resultScale };
-  }
-  const den = b.n * 10n ** BigInt(-shift);
-  return { n: (a.n + den / 2n) / den, s: resultScale };
-}
-
-function roundToPrecision(value: Fixed, step: Fixed | null, mode: 'floor' | 'round', fallbackScale: number): Fixed {
-  if (!step || step.n === 0n) {
-    if (value.s <= fallbackScale) return value;
-    const factor = 10n ** BigInt(value.s - fallbackScale);
-    return { n: (value.n + factor / 2n) / factor, s: fallbackScale };
-  }
-  const [valScaled, stepScaled, scale] = scaleDecimalPair(value, step);
-  const units = mode === 'floor'
-    ? valScaled / stepScaled
-    : (valScaled + stepScaled / 2n) / stepScaled;
-  return { n: units * stepScaled, s: scale };
-}
-
-function trimFixed(value: Fixed, maxDecimals: number): string {
-  if (value.s <= maxDecimals) return formatDecimal(value.n, value.s);
-  const factor = 10n ** BigInt(value.s - maxDecimals);
-  return formatDecimal((value.n + factor / 2n) / factor, maxDecimals);
-}
-
-function cmpFixed(a: Fixed, b: Fixed): number {
-  const [la, rb] = scaleDecimalPair(a, b);
-  return la < rb ? -1 : la > rb ? 1 : 0;
 }
 
 export function validateMartingaleConfigFieldErrors(config: MartingaleConfig): Record<string, string> {

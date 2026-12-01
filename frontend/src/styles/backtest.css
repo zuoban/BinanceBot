@@ -196,9 +196,22 @@
   color: var(--text-secondary);
   border-top-style: dashed;
 }
+.backtest-legend-benchmark {
+  color: var(--text-muted);
+  border-top-style: dotted;
+}
 .backtest-legend-pause {
   color: var(--sig-yellow);
   border-top-style: dashed;
+}
+.backtest-result-actions {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.backtest-history-active td {
+  background: var(--accent-soft);
 }
 
 @media (pointer: coarse), (max-width: 600px) {

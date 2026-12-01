@@ -1,6 +1,6 @@
 import { formatDecimal, parseSignedDecimal } from './decimal';
 import { number } from './format';
-import type { GridConfig, MartingaleConfig, StrategyType, TrendConfig } from './types';
+import type { GridConfig, MartingaleConfig, StrategyType, TrendConfig, TrendDirectionMode } from './types';
 
 export const MAX_WEB_BACKTEST_DAYS = 365;
 export const MAX_WEB_BACKTEST_CANDLES = 45_000;
@@ -12,7 +12,10 @@ export const BACKTEST_INTERVAL_OPTIONS = [
   { value: '15m', label: '15 分钟' },
   { value: '30m', label: '30 分钟' },
   { value: '1h', label: '1 小时' },
+  { value: '2h', label: '2 小时' },
   { value: '4h', label: '4 小时' },
+  { value: '6h', label: '6 小时' },
+  { value: '12h', label: '12 小时' },
   { value: '1d', label: '1 天' },
 ] as const;
 
@@ -58,7 +61,7 @@ export function formatFundingImpact(funding: string): { text: string; tone: 'pos
 export interface BacktestRoutePrefill {
   strategy_type?: StrategyType;
   symbol?: string;
-  direction?: GridConfig['direction'];
+  direction?: TrendDirectionMode;
   grid_interval?: string;
   order_amount_usdc?: string;
   buy_window?: number;
@@ -107,7 +110,7 @@ export function buildBacktestPrefillFromTrend(symbolInput: string | undefined, c
   return {
     strategy_type: 'trend',
     symbol: symbol || undefined,
-    direction: config.direction === 'SHORT' ? 'SHORT' : 'LONG',
+    direction: config.direction,
     trend_config: config,
   };
 }

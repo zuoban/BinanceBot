@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { Alert, App, Button, Card, Col, Descriptions, Empty, Form, Input, InputNumber, Modal, Row, Segmented, Select, Space, Switch, Table } from 'antd';
-import { CopyOutlined, DownloadOutlined, ExperimentOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, StopOutlined, UploadOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Card, Col, Empty, Form, Input, InputNumber, Modal, Row, Segmented, Select, Space, Switch } from 'antd';
+import { CopyOutlined, DownloadOutlined, ExperimentOutlined, PlayCircleOutlined, PlusOutlined, StopOutlined, UploadOutlined } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
-import { api, post, strategyKey } from '../lib/api';
+import { activeDirection, api, post, strategyKey } from '../lib/api';
 import {
   BACKTEST_DAY_PRESETS,
   BACKTEST_INTERVAL_OPTIONS,
@@ -13,11 +13,10 @@ import {
   buildBacktestPrefillFromMartingale,
   buildBacktestPrefillFromTrend,
   estimateBacktestCandles,
-  formatFundingImpact,
   type BacktestRoutePrefill,
 } from '../lib/backtest';
-import { parseSignedDecimal, percentToDecimalRate } from '../lib/decimal';
-import { compactNumber, number, positiveDecimalText, positivePrice, quantity, supertrendStopModeLabel, time } from '../lib/format';
+import { parseSignedDecimal, parseUnsignedDecimal, percentToDecimalRate } from '../lib/decimal';
+import { positiveDecimalText, supertrendStopModeLabel, trendTemplateLabel } from '../lib/format';
 import {
   MAX_CONFIG_NOTIONAL_OR_PRICE,
   defaultGridInterval,
@@ -38,6 +37,7 @@ import {
 } from '../lib/backtestPreset';
 import { quoteAsset } from '../lib/portfolio';
 import { usePairs } from '../lib/queries';
+import { toMartingaleConfig, toTrendConfig } from '../lib/strategyFormMappers';
 import type {
   BacktestRequest,
   BacktestResult,
@@ -53,10 +53,9 @@ import type {
   TrendTemplateConfig,
 } from '../lib/types';
 import { useDocumentTitle } from '../lib/documentTitle';
-import { BacktestCharts } from '../components/BacktestCharts';
-import { DirectionTag, PageBreadcrumb, PageTitle, Pnl, SignalChip, StrategyTypeTag } from '../components/Common';
+import { BacktestResults, type ExecutedBacktestRun } from '../components/BacktestResults';
+import { PageBreadcrumb, PageTitle } from '../components/Common';
 import { ErrorNotice } from '../components/ErrorNotice';
-import { toMartingaleConfig, toTrendConfig } from '../components/PairConfigSections';
 
 type PositionPolicy = 'limit' | 'pause' | 'cancel_opening';
 
@@ -203,21 +202,66 @@ const rsiIntervalOptions = [
   { value: '15m', label: '15m' },
   { value: '30m', label: '30m' },
   { value: '1h', label: '1h' },
+  { value: '2h', label: '2h' },
   { value: '4h', label: '4h' },
+  { value: '6h', label: '6h' },
+  { value: '12h', label: '12h' },
   { value: '1d', label: '1d' },
 ];
 
-function parseDecimalCsv(text: string): string[] {
-  return text
+const MAX_SWEEP_COMBINATIONS = 24;
+const MAX_RUN_HISTORY = 10;
+
+function parseDecimalCsvStrict(text: string): { values: string[]; invalid: string[] } {
+  const tokens = text
     .split(/[\s,，]+/)
     .map(item => item.trim())
     .filter(item => item.length > 0);
+  const values: string[] = [];
+  const invalid: string[] = [];
+  for (const token of tokens) {
+    const parsed = parseUnsignedDecimal(token);
+    if (parsed && parsed.n > 0n) values.push(token);
+    else invalid.push(token);
+  }
+  return { values, invalid };
 }
 
-function parseIntCsv(text: string): number[] {
-  return parseDecimalCsv(text)
-    .map(item => Number.parseInt(item, 10))
-    .filter(n => Number.isInteger(n) && n > 0);
+function parseIntCsvStrict(text: string): { values: number[]; invalid: string[] } {
+  const tokens = text
+    .split(/[\s,，]+/)
+    .map(item => item.trim())
+    .filter(item => item.length > 0);
+  const values: number[] = [];
+  const invalid: string[] = [];
+  for (const token of tokens) {
+    if (/^\d+$/.test(token)) {
+      const n = Number.parseInt(token, 10);
+      if (Number.isInteger(n) && n > 0) {
+        values.push(n);
+        continue;
+      }
+    }
+    invalid.push(token);
+  }
+  return { values, invalid };
+}
+
+function summarizeBacktestRun(values: BacktestFormValues): string {
+  const st = values.strategy_type ?? 'grid';
+  if (st === 'martingale') {
+    return `首单 ${values.base_order_usdc} / 安全单 ${values.safety_order_usdc} × ${values.max_safety_orders} · 间距 ${values.price_deviation_pct}% · 止盈 ${values.take_profit_pct}%`;
+  }
+  if (st === 'trend') {
+    const tpl = values.template;
+    const tplText = tpl.template === 'donchian'
+      ? `${trendTemplateLabel('donchian')} ${tpl.entry_period}/${tpl.exit_period}`
+      : tpl.template === 'dual_ema'
+        ? `${trendTemplateLabel('dual_ema')} ${tpl.fast_period}/${tpl.slow_period}`
+        : `${trendTemplateLabel('supertrend')} (${tpl.atr_period}, ×${tpl.multiplier})`;
+    return `${tplText}${values.stop_atr_mult ? ` · SL ${values.stop_atr_mult}×ATR` : ''}`;
+  }
+  return `间距 ${values.grid_interval} · 每格 ${values.order_amount_usdc} · 窗口 ${values.buy_window}/${values.sell_window}`;
 }
 
 const directionOptions = [
@@ -339,12 +383,12 @@ export default function Backtest() {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
-  const [executedRun, setExecutedRun] = useState<{
-    data: BacktestResult;
-    minPrice: string | null;
-    maxPrice: string | null;
-  } | null>(null);
-  const result = executedRun?.data ?? null;
+  const [runHistory, setRunHistory] = useState<ExecutedBacktestRun[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const activeRun = useMemo(
+    () => (activeRunId ? runHistory.find(item => item.id === activeRunId) : undefined) ?? runHistory[0] ?? null,
+    [activeRunId, runHistory],
+  );
 
   useEffect(() => {
     if (prefillApplied.current) return;
@@ -438,14 +482,10 @@ export default function Backtest() {
 
   const pairImportOptions = useMemo(
     () => (pairs.data ?? []).map((pair: Pair) => {
-      const dir = (pair.strategy_type === 'martingale'
-        ? pair.martingale_config?.direction
-        : pair.strategy_type === 'trend'
-          ? pair.trend_config?.direction
-          : undefined) ?? pair.grid_config.direction;
+      const dir = activeDirection(pair);
       const tag = pair.strategy_type === 'martingale' ? '马丁' : pair.strategy_type === 'trend' ? '趋势' : '网格';
       const dirText = dir === 'SHORT' ? '做空' : dir === 'BOTH' ? '双向' : '做多';
-      return { value: strategyKey(pair), label: `${pair.symbol} · ${tag} · ${dirText}` };
+      return { value: strategyKey(pair), label: `${pair.symbol} · ${tag} · ${dirText}${pair.strategy_name ? ` · ${pair.strategy_name}` : ''}` };
     }),
     [pairs.data],
   );
@@ -619,26 +659,55 @@ export default function Backtest() {
     const strategyType = values.strategy_type ?? 'grid';
     let martingaleSweep: MartingaleSweepInput | null = null;
     if (strategyType === 'martingale' && values.sweep_enabled) {
-      const priceDeviations = parseDecimalCsv(values.sweep_price_deviation_pct);
-      const stepScales = parseDecimalCsv(values.sweep_step_scale);
-      const volumeScales = parseDecimalCsv(values.sweep_volume_scale);
-      const takeProfits = parseDecimalCsv(values.sweep_take_profit_pct);
-      if (priceDeviations.length && stepScales.length && volumeScales.length && takeProfits.length) {
-        martingaleSweep = {
-          price_deviation_pct: priceDeviations,
-          step_scale: stepScales,
-          volume_scale: volumeScales,
-          take_profit_pct: takeProfits,
-        };
+      const dev = parseDecimalCsvStrict(values.sweep_price_deviation_pct || '');
+      const step = parseDecimalCsvStrict(values.sweep_step_scale || '');
+      const vol = parseDecimalCsvStrict(values.sweep_volume_scale || '');
+      const tp = parseDecimalCsvStrict(values.sweep_take_profit_pct || '');
+      const invalidTokens = [...dev.invalid, ...step.invalid, ...vol.invalid, ...tp.invalid];
+      if (invalidTokens.length > 0) {
+        setRunError(new Error(`马丁扫描参数包含非法数值：${invalidTokens.join(', ')}`));
+        return;
       }
+      if (!dev.values.length || !step.values.length || !vol.values.length || !tp.values.length) {
+        setRunError(new Error('马丁参数扫描每项至少需要填写一个正数'));
+        return;
+      }
+      const combos = dev.values.length * step.values.length * vol.values.length * tp.values.length;
+      if (combos > MAX_SWEEP_COMBINATIONS) {
+        setRunError(new Error(`马丁扫描组合数为 ${combos} 组，超出 ${MAX_SWEEP_COMBINATIONS} 组上限`));
+        return;
+      }
+      martingaleSweep = {
+        price_deviation_pct: dev.values,
+        step_scale: step.values,
+        volume_scale: vol.values,
+        take_profit_pct: tp.values,
+      };
     }
     let trendSweep: TrendSweepInput | null = null;
     if (strategyType === 'trend' && values.trend_sweep_enabled) {
+      const primary = parseIntCsvStrict(values.sweep_primary_periods || '');
+      const secondary = parseDecimalCsvStrict(values.sweep_secondary_params || '');
+      const stopAtr = parseDecimalCsvStrict(values.sweep_stop_atr_mults || '');
+      const trailAtr = parseDecimalCsvStrict(values.sweep_trailing_atr_mults || '');
+      const invalidTokens = [...primary.invalid, ...secondary.invalid, ...stopAtr.invalid, ...trailAtr.invalid];
+      if (invalidTokens.length > 0) {
+        setRunError(new Error(`CTA 扫描参数包含非法数值：${invalidTokens.join(', ')}`));
+        return;
+      }
+      const combos = Math.max(1, primary.values.length)
+        * Math.max(1, secondary.values.length)
+        * Math.max(1, stopAtr.values.length)
+        * Math.max(1, trailAtr.values.length);
+      if (combos > MAX_SWEEP_COMBINATIONS) {
+        setRunError(new Error(`CTA 扫描组合数为 ${combos} 组，超出 ${MAX_SWEEP_COMBINATIONS} 组上限`));
+        return;
+      }
       trendSweep = {
-        primary_periods: parseIntCsv(values.sweep_primary_periods || ''),
-        secondary_params: parseDecimalCsv(values.sweep_secondary_params || ''),
-        stop_atr_mults: parseDecimalCsv(values.sweep_stop_atr_mults || ''),
-        trailing_atr_mults: parseDecimalCsv(values.sweep_trailing_atr_mults || ''),
+        primary_periods: primary.values,
+        secondary_params: secondary.values,
+        stop_atr_mults: stopAtr.values,
+        trailing_atr_mults: trailAtr.values,
       };
     }
 
@@ -671,7 +740,7 @@ export default function Backtest() {
         ? {
           symbol,
           strategy_type: 'trend',
-          direction: trendCfg.direction === 'SHORT' ? 'SHORT' : 'LONG',
+          direction: trendCfg.direction,
           trend_config: trendCfg,
           ...(trendSweep ? { trend_sweep: trendSweep } : {}),
           interval: values.interval,
@@ -686,23 +755,23 @@ export default function Backtest() {
           symbol,
           strategy_type: 'grid',
           direction: values.direction === 'SHORT' ? 'SHORT' : 'LONG',
-        grid_interval: String(values.grid_interval).trim(),
-        order_amount_usdc: String(values.order_amount_usdc).trim(),
-        buy_window: Number(values.buy_window),
-        sell_window: Number(values.sell_window),
-        min_price: values.min_price ? String(values.min_price).trim() : null,
-        max_price: values.max_price ? String(values.max_price).trim() : null,
-        max_position_usdc: values.max_position_usdc ? String(values.max_position_usdc).trim() : null,
-        pause_on_max_position: values.max_position_policy === 'pause',
-        cancel_opening_on_max_position: values.max_position_policy === 'cancel_opening',
-        interval: values.interval,
-        days: Number(values.days),
-        maker_fee_rate: makerFeeRate,
-        taker_fee_rate: takerFeeRate,
-        slippage_bps: String(values.slippage_bps ?? '2').trim(),
-        funding_rate_8h: fundingRate8h,
-        capital: String(values.capital).trim(),
-      };
+          grid_interval: String(values.grid_interval).trim(),
+          order_amount_usdc: String(values.order_amount_usdc).trim(),
+          buy_window: Number(values.buy_window),
+          sell_window: Number(values.sell_window),
+          min_price: values.min_price ? String(values.min_price).trim() : null,
+          max_price: values.max_price ? String(values.max_price).trim() : null,
+          max_position_usdc: values.max_position_usdc ? String(values.max_position_usdc).trim() : null,
+          pause_on_max_position: values.max_position_policy === 'pause',
+          cancel_opening_on_max_position: values.max_position_policy === 'cancel_opening',
+          interval: values.interval,
+          days: Number(values.days),
+          maker_fee_rate: makerFeeRate,
+          taker_fee_rate: takerFeeRate,
+          slippage_bps: String(values.slippage_bps ?? '2').trim(),
+          funding_rate_8h: fundingRate8h,
+          capital: String(values.capital).trim(),
+        };
 
     try {
       const response = await post<BacktestResult>('/api/backtest', req, {
@@ -711,7 +780,17 @@ export default function Backtest() {
         signal: controller.signal,
       });
       if (runSeq.current !== seq) return;
-      setExecutedRun({ data: response, minPrice: req.min_price ?? null, maxPrice: req.max_price ?? null });
+      const runEntry: ExecutedBacktestRun = {
+        id: `${Date.now()}-${seq}`,
+        ranAt: Date.now(),
+        label: summarizeBacktestRun(values),
+        data: response,
+        minPrice: req.min_price ?? null,
+        maxPrice: req.max_price ?? null,
+        trendTemplate: trendCfg ? trendCfg.template : null,
+      };
+      setRunHistory(prev => [runEntry, ...prev].slice(0, MAX_RUN_HISTORY));
+      setActiveRunId(runEntry.id);
     } catch (error) {
       if (controller.signal.aborted || runSeq.current !== seq) return;
       setRunError(error instanceof Error ? error : new Error(String(error)));
@@ -723,10 +802,41 @@ export default function Backtest() {
     }
   };
 
-  const resultQuote = result ? quoteAsset(result.symbol) : quote;
-  const fundingImpact = result ? formatFundingImpact(result.report.funding) : null;
-  const finalPositionParsed = result ? parseSignedDecimal(result.report.final_position) : null;
-  const hasFinalPosition = Boolean(finalPositionParsed && finalPositionParsed.n !== 0n);
+  const handleApplyMartingaleSweep = (row: MartingaleSweepRow) => {
+    form.setFieldsValue({
+      price_deviation_pct: row.price_deviation_pct,
+      step_scale: row.step_scale,
+      volume_scale: row.volume_scale,
+      take_profit_pct: row.take_profit_pct,
+    });
+    message.success('已应用马丁扫描参数到表单');
+  };
+
+  const handleApplyTrendSweep = (row: TrendSweepRow, executedTemplate: TrendTemplateConfig | null) => {
+    const baseTpl = executedTemplate ?? (form.getFieldValue('template') as TrendTemplateConfig | undefined);
+    const nextTpl: TrendTemplateConfig = baseTpl?.template === 'dual_ema'
+      ? { ...baseTpl, fast_period: row.primary_period, slow_period: Math.round(Number(row.secondary_param)) }
+      : baseTpl?.template === 'supertrend'
+        ? { ...baseTpl, atr_period: row.primary_period, multiplier: row.secondary_param }
+        : {
+          template: 'donchian',
+          entry_period: row.primary_period,
+          exit_period: Math.round(Number(row.secondary_param)),
+          filter_ema_period: baseTpl?.template === 'donchian' ? baseTpl.filter_ema_period : 100,
+        };
+    form.setFieldsValue({
+      template: nextTpl,
+      stop_atr_mult: row.stop_atr_mult,
+      trailing_atr_mult: row.trailing_atr_mult,
+    });
+    message.success('已应用 CTA 扫描参数到表单');
+  };
+
+  const strategyDisclaimer = watchedStrategyType === 'trend'
+    ? '回放模型说明：信号在 K 线收盘触发，市价开平仓计入 Taker 费率与滑点，支持盘中硬止损与移动止损及跳空滑点；不模拟杠杆强平与盘口深度，仅用于参数对比。'
+    : watchedStrategyType === 'martingale'
+      ? '回放模型说明：限价安全单触价按 Maker 成交，市价首单、追踪止盈与硬止损计入 Taker 费率与滑点；不模拟排队位置、杠杆强平与部分成交，仅用于参数对比。'
+      : '回放模型说明：挂单触价即按挂单价成交，不模拟排队位置、部分成交、杠杆与强平，结果偏乐观，仅用于对比参数。';
 
   return (
     <div className="backtest-page">
@@ -757,7 +867,7 @@ export default function Backtest() {
         type="info"
         showIcon
         className="backtest-disclaimer"
-        title="回放模型说明：挂单触价即按挂单价成交，不模拟排队位置、部分成交、杠杆与强平，结果偏乐观，仅用于对比参数。"
+        title={strategyDisclaimer}
       />
 
       <Form<BacktestFormValues>
@@ -924,56 +1034,56 @@ export default function Backtest() {
                   </Form.Item>
                 </Col>
                 {watchedTrendTemplate === 'donchian' && <>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'entry_period']} label="突破入场周期" rules={[{ required: true }]}>
                       <InputNumber min={2} max={500} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'exit_period']} label="反向离场周期" rules={[{ required: true }]}>
                       <InputNumber min={1} max={500} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'filter_ema_period']} label="过滤 EMA（可选）">
                       <InputNumber min={5} max={500} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
                 </>}
                 {watchedTrendTemplate === 'dual_ema' && <>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['template', 'fast_period']} label="快线周期" rules={[{ required: true }]}>
                       <InputNumber min={2} max={100} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['template', 'slow_period']} label="慢线周期" rules={[{ required: true }]}>
                       <InputNumber min={3} max={500} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['template', 'min_spread_pct']} label="最小差值 (%)" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0" max="10" className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['template', 'cooldown_bars']} label="冷却柱数" rules={[{ required: true }]}>
                       <InputNumber min={0} max={20} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
                 </>}
                 {watchedTrendTemplate === 'supertrend' && <>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'atr_period']} label="Supertrend ATR" rules={[{ required: true }]}>
                       <InputNumber min={2} max={100} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'multiplier']} label="通道乘数" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0.5" max="10" className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name={['template', 'stop_mode']} label="止损联动" rules={[{ required: true }]}>
                       <Select
                         options={[
@@ -986,28 +1096,28 @@ export default function Backtest() {
                   </Col>
                 </>}
                 {watchedTrendSizing === 'fixed_notional' ? (
-                  <Col xs={12}>
+                  <Col xs={24} sm={12}>
                     <Form.Item name={['sizing', 'order_usdc']} label="单笔名义价值" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0" className="full-width-input" />
                     </Form.Item>
                   </Col>
                 ) : <>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['sizing', 'risk_usdc']} label="单笔风险" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0" className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['sizing', 'atr_period']} label="定仓 ATR" rules={[{ required: true }]}>
                       <InputNumber min={2} max={100} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['sizing', 'stop_atr_mult']} label="止损 ATR 倍数" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0.5" max="10" className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={6}>
+                  <Col xs={12} sm={6}>
                     <Form.Item name={['sizing', 'max_position_usdc']} label="单笔仓位上限" rules={[{ required: true }]}>
                       <InputNumber stringMode min="0" className="full-width-input" />
                     </Form.Item>
@@ -1086,6 +1196,26 @@ export default function Backtest() {
                   </Form.Item>
                 </Col>
                 <Col xs={12} sm={8}>
+                  <Form.Item
+                    name="active_safety_window"
+                    label="前置安全单窗口"
+                    dependencies={['max_safety_orders']}
+                    rules={[
+                      { required: true },
+                      ({ getFieldValue }) => ({
+                        validator: (_, value) => {
+                          const maxOrders = Number(getFieldValue('max_safety_orders') ?? 15);
+                          return Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= maxOrders
+                            ? Promise.resolve()
+                            : Promise.reject(new Error(`窗口须在 1–${maxOrders} 之间`));
+                        },
+                      }),
+                    ]}
+                  >
+                    <InputNumber min={1} max={15} precision={0} className="full-width-input" />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} sm={8}>
                   <Form.Item name="price_deviation_pct" label="初始间距 (%)" rules={[{ required: true }]}>
                     <InputNumber stringMode min="0" className="full-width-input" />
                   </Form.Item>
@@ -1126,6 +1256,11 @@ export default function Backtest() {
                   </Form.Item>
                 </Col>
                 <Col xs={12} sm={8}>
+                  <Form.Item name="post_only_safety" label="安全单仅 Maker" valuePropName="checked">
+                    <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} sm={8}>
                   <Form.Item name="auto_restart" label="止盈自动新轮" valuePropName="checked">
                     <Switch checkedChildren="开启" unCheckedChildren="关闭" />
                   </Form.Item>
@@ -1146,17 +1281,17 @@ export default function Backtest() {
                   </Form.Item>
                 </Col>
                 {watchedRsiEnabled && <>
-                  <Col xs={8}>
+                  <Col xs={24} sm={8}>
                     <Form.Item name="entry_rsi_interval" label="RSI 周期 K 线">
                       <Select options={rsiIntervalOptions} />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={12} sm={8}>
                     <Form.Item name="entry_rsi_period" label="周期长度">
                       <InputNumber min={2} max={100} precision={0} className="full-width-input" />
                     </Form.Item>
                   </Col>
-                  <Col xs={8}>
+                  <Col xs={12} sm={8}>
                     <Form.Item name="entry_rsi_threshold" label="触发阈值">
                       <InputNumber stringMode min="1" max="99" className="full-width-input" />
                     </Form.Item>
@@ -1273,12 +1408,43 @@ export default function Backtest() {
                 </Form.Item>
               </Col>
               <Col xs={12} sm={6}>
-                <Form.Item name="taker_fee_pct" label="Taker 费率（%）" rules={[{ required: true, message: '请输入 Taker 费率' }]}>
+                <Form.Item
+                  name="taker_fee_pct"
+                  label="Taker 费率（%）"
+                  rules={[
+                    { required: true, message: '请输入 Taker 费率' },
+                    () => ({
+                      validator: (_, value) => {
+                        const rate = percentToDecimalRate(value);
+                        const parsed = parseSignedDecimal(rate);
+                        if (!parsed || parsed.n < 0n || parsed.n >= 10n ** BigInt(parsed.s)) {
+                          return Promise.reject(new Error('费率需在 0–100% 之间'));
+                        }
+                        return Promise.resolve();
+                      },
+                    }),
+                  ]}
+                >
                   <InputNumber stringMode min="0" max="99.99" className="full-width-input" />
                 </Form.Item>
               </Col>
               <Col xs={12} sm={6}>
-                <Form.Item name="slippage_bps" label="滑点 (bps)" rules={[{ required: true, message: '请输入滑点' }]}>
+                <Form.Item
+                  name="slippage_bps"
+                  label="滑点 (bps)"
+                  rules={[
+                    { required: true, message: '请输入滑点' },
+                    () => ({
+                      validator: (_, value) => {
+                        const parsed = parseUnsignedDecimal(value);
+                        if (!parsed || parsed.n > 500n * 10n ** BigInt(parsed.s)) {
+                          return Promise.reject(new Error('滑点需在 0–500 bps 之间'));
+                        }
+                        return Promise.resolve();
+                      },
+                    }),
+                  ]}
+                >
                   <InputNumber stringMode min="0" max="500" className="full-width-input" />
                 </Form.Item>
               </Col>
@@ -1309,7 +1475,14 @@ export default function Backtest() {
           </Card>
         </div>
 
-        <Card title={watchedStrategyType === 'martingale' ? '仓位上限与参数网格扫描 (Sweep)' : '可选价格范围与仓位上限'} className="backtest-limits-card">
+        <Card
+          title={watchedStrategyType === 'martingale'
+            ? '仓位上限与马丁参数扫描 (Sweep)'
+            : watchedStrategyType === 'trend'
+              ? '仓位上限与 CTA 参数扫描 (Sweep)'
+              : '可选价格范围与仓位上限'}
+          className="backtest-limits-card"
+        >
           <Row gutter={[16, 16]} align="top">
             {watchedStrategyType === 'grid' && <>
               <Col xs={24} sm={12} md={6}>
@@ -1458,257 +1631,24 @@ export default function Backtest() {
 
       <ErrorNotice error={runError} />
 
-      {!result ? (
+      {!activeRun ? (
         <Card className="backtest-empty-card">
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={running ? '正在下载历史 K 线并执行网格回放…' : '配置交易对与网格参数后点击「运行回测」，即可查看净收益、回撤曲线与统计指标'}
+            description={running ? '正在下载历史 K 线并执行策略回放…' : '配置交易对与策略参数后点击「运行回测」，即可查看净收益、回撤曲线与统计指标'}
           >
             {!running && <span className="muted"><ExperimentOutlined aria-hidden="true" /> 支持从策略参数页一键导入当前参数</span>}
           </Empty>
         </Card>
       ) : (
-        <div className="backtest-results">
-          <div className="backtest-result-meta">
-            <strong className="numeric">{result.symbol}</strong>
-            <StrategyTypeTag type={result.strategy_type} />
-            <DirectionTag direction={result.direction} />
-            <span className="muted numeric">
-              {time(result.start_ms)} 至 {time(result.end_ms)} · {result.report.candles.toLocaleString('en-US')} 根 {result.interval} K 线
-            </span>
-            {result.cached_klines && <SignalChip tier="blue" compact>命中行情缓存</SignalChip>}
-            {result.report.paused_at_ms !== null && (
-              <SignalChip tier="yellow" icon={<PauseCircleOutlined />}>
-                于 {time(result.report.paused_at_ms)} 暂停{result.report.pause_reason ? `：${result.report.pause_reason}` : ''}
-              </SignalChip>
-            )}
-          </div>
-
-          {result.warnings.map((warning, idx) => (
-            <Alert key={idx} type="warning" showIcon title={warning} className="backtest-warning-alert" />
-          ))}
-
-          <section className="backtest-summary-band" aria-label="回测核心指标">
-            <div className="backtest-summary-cell">
-              <span className="backtest-summary-label">净收益合计</span>
-              <strong className="backtest-summary-value">
-                <Pnl value={result.report.net_total} />
-                {resultQuote && <small>{resultQuote}</small>}
-              </strong>
-              <span className="backtest-summary-sub numeric">
-                收益率 {compactNumber(result.report.return_pct)}% · 参考资金 {compactNumber(result.capital)}
-              </span>
-            </div>
-            <div className="backtest-summary-cell">
-              <span className="backtest-summary-label">最大回撤</span>
-              <strong className="backtest-summary-value negative numeric">
-                {number(result.report.max_drawdown)}
-                {resultQuote && <small>{resultQuote}</small>}
-              </strong>
-              <span className="backtest-summary-sub numeric">回撤率 {compactNumber(result.report.max_drawdown_pct)}%</span>
-            </div>
-            <div className="backtest-summary-cell">
-              <span className="backtest-summary-label">胜率 / 盈亏比</span>
-              <strong className="backtest-summary-value numeric">{compactNumber(result.report.win_rate)}%</strong>
-              <span className="backtest-summary-sub numeric">
-                盈亏比 {result.report.profit_factor != null ? compactNumber(result.report.profit_factor) : '--'} · 轮/笔 {result.report.rounds_or_trades}
-              </span>
-            </div>
-            <div className="backtest-summary-cell">
-              <span className="backtest-summary-label">同期持有对比 (Buy & Hold)</span>
-              <strong className="backtest-summary-value numeric">{compactNumber(result.report.buy_hold_return_pct)}%</strong>
-              <span className="backtest-summary-sub numeric">
-                持有最大回撤 {compactNumber(result.report.buy_hold_max_drawdown_pct)}% · 止损 {result.report.stop_loss_hits} 次
-              </span>
-            </div>
-          </section>
-
-          <Card title="收益与期末拆解" className="backtest-breakdown-card">
-            <Descriptions column={{ xs: 1, sm: 2, md: 3 }} size="small">
-              <Descriptions.Item label="已实现盈亏">
-                <Pnl value={result.report.realized_pnl} /> {resultQuote}
-              </Descriptions.Item>
-              <Descriptions.Item label="手续费 (Maker / Taker)">
-                <span className={parseSignedDecimal(result.report.fees)?.n ? 'negative numeric' : 'numeric'}>
-                  {parseSignedDecimal(result.report.fees)?.n ? `-${number(result.report.fees, 4)}` : '0.0000'} {resultQuote}
-                </span>
-                <span className="muted numeric">（M {number(result.report.total_maker_fees, 4)} / T {number(result.report.total_taker_fees, 4)}）</span>
-              </Descriptions.Item>
-              <Descriptions.Item label="资金费影响">
-                <span className={fundingImpact?.tone === 'negative' ? 'negative numeric' : fundingImpact?.tone === 'positive' ? 'positive numeric' : 'numeric'}>
-                  {fundingImpact?.text} {resultQuote}
-                </span>
-              </Descriptions.Item>
-              <Descriptions.Item label="净已实现">
-                <Pnl value={result.report.net_realized} /> {resultQuote}
-              </Descriptions.Item>
-              <Descriptions.Item label="期末未实现盈亏">
-                <Pnl value={result.report.unrealized_pnl} /> {resultQuote}
-              </Descriptions.Item>
-              <Descriptions.Item label="成交与持仓名义价值">
-                <span className="numeric">
-                  成交 {result.report.fills} 笔（买 {result.report.buys} / 卖 {result.report.sells}）· 峰值 {compactNumber(result.report.peak_position_notional)} {resultQuote}
-                </span>
-              </Descriptions.Item>
-              <Descriptions.Item label="期末状态">
-                <span className="numeric">
-                  期末价 {positivePrice(result.report.final_price, true)} · 持仓 {quantity(result.report.final_position)}
-                  {hasFinalPosition ? ` · 均价 ${positivePrice(result.report.final_entry_price, true)}` : ''}
-                </span>
-              </Descriptions.Item>
-            </Descriptions>
-          </Card>
-
-          {result.sweep_rows && result.sweep_rows.length > 0 && (
-            <Card title={`参数组合扫描结果（共 ${result.sweep_rows.length} 组）`} className="backtest-breakdown-card">
-              <Table<MartingaleSweepRow>
-                size="small"
-                pagination={{ pageSize: 10 }}
-                rowKey={(row) => `${row.price_deviation_pct}-${row.step_scale}-${row.volume_scale}-${row.take_profit_pct}`}
-                dataSource={result.sweep_rows}
-                scroll={{ x: true }}
-                columns={[
-                  { title: '初始间距%', dataIndex: 'price_deviation_pct', key: 'dev', render: (v: string) => compactNumber(v) },
-                  { title: '间距倍数', dataIndex: 'step_scale', key: 'step', render: (v: string) => compactNumber(v) },
-                  { title: '金额倍数', dataIndex: 'volume_scale', key: 'vol', render: (v: string) => compactNumber(v) },
-                  { title: '止盈%', dataIndex: 'take_profit_pct', key: 'tp', render: (v: string) => compactNumber(v) },
-                  {
-                    title: '净收益',
-                    key: 'net_total',
-                    sorter: (a, b) => Number(a.report.net_total) - Number(b.report.net_total),
-                    render: (_, row) => <Pnl value={row.report.net_total} compact />,
-                  },
-                  {
-                    title: '收益率%',
-                    key: 'return_pct',
-                    sorter: (a, b) => Number(a.report.return_pct) - Number(b.report.return_pct),
-                    render: (_, row) => `${compactNumber(row.report.return_pct)}%`,
-                  },
-                  {
-                    title: '最大回撤%',
-                    key: 'max_dd',
-                    sorter: (a, b) => Number(a.report.max_drawdown_pct) - Number(b.report.max_drawdown_pct),
-                    render: (_, row) => `${compactNumber(row.report.max_drawdown_pct)}%`,
-                  },
-                  {
-                    title: '胜率%',
-                    key: 'win_rate',
-                    render: (_, row) => `${compactNumber(row.report.win_rate)}%`,
-                  },
-                  {
-                    title: '止损次',
-                    key: 'sl_hits',
-                    render: (_, row) => row.report.stop_loss_hits,
-                  },
-                  {
-                    title: '操作',
-                    key: 'apply',
-                    render: (_, row) => (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() => {
-                          form.setFieldsValue({
-                            price_deviation_pct: row.price_deviation_pct,
-                            step_scale: row.step_scale,
-                            volume_scale: row.volume_scale,
-                            take_profit_pct: row.take_profit_pct,
-                          });
-                        }}
-                      >
-                        应用参数
-                      </Button>
-                    ),
-                  },
-                ]}
-              />
-            </Card>
-          )}
-
-          {result.trend_sweep_rows && result.trend_sweep_rows.length > 0 && (
-            <Card title={`CTA 趋势参数扫描结果（共 ${result.trend_sweep_rows.length} 组）`} className="backtest-breakdown-card">
-              <Table<TrendSweepRow>
-                size="small"
-                pagination={{ pageSize: 10 }}
-                rowKey={(row) => `${row.primary_period}-${row.secondary_param}-${row.stop_atr_mult ?? 'none'}-${row.trailing_atr_mult ?? 'none'}`}
-                dataSource={result.trend_sweep_rows}
-                scroll={{ x: true }}
-                columns={[
-                  { title: '主周期', dataIndex: 'primary_period', key: 'primary' },
-                  { title: '次参数', dataIndex: 'secondary_param', key: 'secondary', render: (v: string) => compactNumber(v) },
-                  { title: '止损 ATR', dataIndex: 'stop_atr_mult', key: 'sl_atr', render: (v: string | null) => v ? compactNumber(v) : '关闭' },
-                  { title: '吊灯 ATR', dataIndex: 'trailing_atr_mult', key: 'trail_atr', render: (v: string | null) => v ? compactNumber(v) : '关闭' },
-                  {
-                    title: '净收益',
-                    key: 'net_total',
-                    sorter: (a, b) => Number(a.report.net_total) - Number(b.report.net_total),
-                    render: (_, row) => <Pnl value={row.report.net_total} compact />,
-                  },
-                  {
-                    title: '收益率%',
-                    key: 'return_pct',
-                    sorter: (a, b) => Number(a.report.return_pct) - Number(b.report.return_pct),
-                    render: (_, row) => `${compactNumber(row.report.return_pct)}%`,
-                  },
-                  {
-                    title: '最大回撤%',
-                    key: 'max_dd',
-                    sorter: (a, b) => Number(a.report.max_drawdown_pct) - Number(b.report.max_drawdown_pct),
-                    render: (_, row) => `${compactNumber(row.report.max_drawdown_pct)}%`,
-                  },
-                  {
-                    title: '胜率%',
-                    key: 'win_rate',
-                    render: (_, row) => `${compactNumber(row.report.win_rate)}%`,
-                  },
-                  {
-                    title: '止损次',
-                    key: 'sl_hits',
-                    render: (_, row) => row.report.stop_loss_hits,
-                  },
-                  {
-                    title: '操作',
-                    key: 'apply',
-                    render: (_, row) => (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() => {
-                          const curTpl = form.getFieldValue('template') as TrendTemplateConfig | undefined;
-                          const nextTpl: TrendTemplateConfig = curTpl?.template === 'dual_ema'
-                            ? { ...curTpl, fast_period: row.primary_period, slow_period: Math.round(Number(row.secondary_param)) }
-                            : curTpl?.template === 'supertrend'
-                              ? { ...curTpl, atr_period: row.primary_period, multiplier: row.secondary_param }
-                              : {
-                                template: 'donchian',
-                                entry_period: row.primary_period,
-                                exit_period: Math.round(Number(row.secondary_param)),
-                                filter_ema_period: curTpl?.template === 'donchian' ? curTpl.filter_ema_period : 100,
-                              };
-                          form.setFieldsValue({
-                            template: nextTpl,
-                            stop_atr_mult: row.stop_atr_mult,
-                            trailing_atr_mult: row.trailing_atr_mult,
-                          });
-                        }}
-                      >
-                        应用参数
-                      </Button>
-                    ),
-                  },
-                ]}
-              />
-            </Card>
-          )}
-
-          <BacktestCharts
-            curve={result.curve}
-            quote={resultQuote}
-            minPrice={executedRun?.minPrice ?? null}
-            maxPrice={executedRun?.maxPrice ?? null}
-            pausedAtMs={result.report.paused_at_ms}
-          />
-        </div>
+        <BacktestResults
+          run={activeRun}
+          history={runHistory}
+          onSelectHistory={setActiveRunId}
+          onClearHistory={() => { setRunHistory([]); setActiveRunId(null); }}
+          onApplyMartingaleSweep={handleApplyMartingaleSweep}
+          onApplyTrendSweep={handleApplyTrendSweep}
+        />
       )}
 
       <Modal

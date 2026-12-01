@@ -1,9 +1,14 @@
 /** Exact decimal preview for CTA Trend single-trade sizing, ATR stop loss, and initial margin estimate. */
 import {
+  addFixed,
+  cmpFixed,
+  divFixed,
   formatDecimal,
+  mulFixed,
   parseUnsignedDecimal,
-  rescaleDecimal,
-  scaleDecimalPair,
+  rescaleFixed,
+  roundToPrecision,
+  subFixed,
   type Fixed,
 } from './decimal';
 import type { TrendConfig, TrendDirectionMode } from './types';
@@ -56,59 +61,6 @@ export function defaultTrendConfig(direction: TrendDirectionMode = 'BOTH'): Tren
     min_liquidation_distance_pct: null,
     adx_filter: { period: 14, min_adx: '20' },
   };
-}
-
-function mulFixed(a: Fixed, b: Fixed): Fixed {
-  return { n: a.n * b.n, s: a.s + b.s };
-}
-
-function addFixed(a: Fixed, b: Fixed): Fixed {
-  const [la, rb, scale] = scaleDecimalPair(a, b);
-  return { n: la + rb, s: scale };
-}
-
-function subFixed(a: Fixed, b: Fixed): Fixed {
-  const [la, rb, scale] = scaleDecimalPair(a, b);
-  return { n: la - rb, s: scale };
-}
-
-function divFixed(a: Fixed, b: Fixed, resultScale: number): Fixed {
-  if (b.n === 0n) return { n: 0n, s: resultScale };
-  const shift = resultScale + b.s - a.s;
-  if (shift >= 0) {
-    const num = a.n * 10n ** BigInt(shift);
-    return { n: (num + b.n / 2n) / b.n, s: resultScale };
-  }
-  const den = b.n * 10n ** BigInt(-shift);
-  return { n: (a.n + den / 2n) / den, s: resultScale };
-}
-
-function cmpFixed(a: Fixed, b: Fixed): number {
-  const [la, rb] = scaleDecimalPair(a, b);
-  return la < rb ? -1 : la > rb ? 1 : 0;
-}
-
-function rescaleFixed(value: Fixed, targetScale: number): Fixed {
-  if (targetScale >= value.s) {
-    return { n: rescaleDecimal(value, targetScale), s: targetScale };
-  }
-  const factor = 10n ** BigInt(value.s - targetScale);
-  const half = factor / 2n;
-  const rounded = value.n >= 0n ? (value.n + half) / factor : (value.n - half) / factor;
-  return { n: rounded, s: targetScale };
-}
-
-function roundToPrecision(value: Fixed, step: Fixed | null, mode: 'floor' | 'round', fallbackScale: number): Fixed {
-  if (!step || step.n === 0n) {
-    if (value.s <= fallbackScale) return value;
-    const factor = 10n ** BigInt(value.s - fallbackScale);
-    return { n: (value.n + factor / 2n) / factor, s: fallbackScale };
-  }
-  const [valScaled, stepScaled, scale] = scaleDecimalPair(value, step);
-  const units = mode === 'floor'
-    ? valScaled / stepScaled
-    : (valScaled + stepScaled / 2n) / stepScaled;
-  return { n: units * stepScaled, s: scale };
 }
 
 export function validateTrendConfigFieldErrors(config: TrendConfig): Record<string, string> {

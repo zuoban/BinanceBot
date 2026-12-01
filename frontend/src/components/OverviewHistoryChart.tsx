@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type TouchEvent } from 'react';
 import { buildMonotoneCurve, estimateYAxisWidth, niceLinearTicks, useChartWidth, type PlotPoint } from '../lib/chartMath';
 import { isValidEpochMs } from '../lib/format';
 
@@ -115,10 +115,10 @@ export default memo(function OverviewHistoryChart({ data, ticks, asset, formatVa
     [activeIndex, plottedPoints],
   );
 
-  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+  const updateHoverFromClientX = (clientX: number, svgEl: SVGSVGElement) => {
     if (!plottedPoints.length) return;
-    const rect = rectRef.current ?? (rectRef.current = event.currentTarget.getBoundingClientRect());
-    const cursorX = event.clientX - rect.left;
+    const rect = rectRef.current ?? (rectRef.current = svgEl.getBoundingClientRect());
+    const cursorX = clientX - rect.left;
     if (cursorX < plotLeft - 8 || cursorX > plotRight + 8) {
       setHoverIndex(null);
       return;
@@ -133,6 +133,17 @@ export default memo(function OverviewHistoryChart({ data, ticks, asset, formatVa
       }
     }
     setHoverIndex(bestPoint.index);
+  };
+
+  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+    updateHoverFromClientX(event.clientX, event.currentTarget);
+  };
+
+  const handleTouchScrub = (event: TouchEvent<SVGSVGElement>) => {
+    const touch = event.touches[0];
+    if (!touch) return;
+    rectRef.current = null;
+    updateHoverFromClientX(touch.clientX, event.currentTarget);
   };
 
   const handleKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
@@ -169,6 +180,9 @@ export default memo(function OverviewHistoryChart({ data, ticks, asset, formatVa
       viewBox={`0 0 ${width} ${chartHeight}`}
       tabIndex={0}
       onMouseMove={handleMouseMove}
+      onTouchStart={handleTouchScrub}
+      onTouchMove={handleTouchScrub}
+      onTouchEnd={() => { rectRef.current = null; setHoverIndex(null); }}
       onKeyDown={handleKeyDown}
       onBlur={() => setFocusIndex(null)}
     >

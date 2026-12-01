@@ -191,3 +191,62 @@ export function formatDecimalDisplay(value: unknown, options: DecimalDisplayOpti
   if (cacheKey !== null) setDecimalCache(decimalDisplayCache, cacheKey, formatted);
   return formatted;
 }
+
+export function mulFixed(a: Fixed, b: Fixed): Fixed {
+  return { n: a.n * b.n, s: a.s + b.s };
+}
+
+export function addFixed(a: Fixed, b: Fixed): Fixed {
+  const [la, rb, scale] = scaleDecimalPair(a, b);
+  return { n: la + rb, s: scale };
+}
+
+export function subFixed(a: Fixed, b: Fixed): Fixed {
+  const [la, rb, scale] = scaleDecimalPair(a, b);
+  return { n: la - rb, s: scale };
+}
+
+export function divFixed(a: Fixed, b: Fixed, resultScale: number): Fixed {
+  if (b.n === 0n) return { n: 0n, s: resultScale };
+  const shift = resultScale + b.s - a.s;
+  if (shift >= 0) {
+    const num = a.n * 10n ** BigInt(shift);
+    return { n: (num + b.n / 2n) / b.n, s: resultScale };
+  }
+  const den = b.n * 10n ** BigInt(-shift);
+  return { n: (a.n + den / 2n) / den, s: resultScale };
+}
+
+export function cmpFixed(a: Fixed, b: Fixed): number {
+  const [la, rb] = scaleDecimalPair(a, b);
+  return la < rb ? -1 : la > rb ? 1 : 0;
+}
+
+export function rescaleFixed(value: Fixed, targetScale: number): Fixed {
+  if (targetScale >= value.s) {
+    return { n: rescaleDecimal(value, targetScale), s: targetScale };
+  }
+  const factor = 10n ** BigInt(value.s - targetScale);
+  const half = factor / 2n;
+  const rounded = value.n >= 0n ? (value.n + half) / factor : (value.n - half) / factor;
+  return { n: rounded, s: targetScale };
+}
+
+export function roundToPrecision(value: Fixed, step: Fixed | null, mode: 'floor' | 'round', fallbackScale: number): Fixed {
+  if (!step || step.n === 0n) {
+    if (value.s <= fallbackScale) return value;
+    const factor = 10n ** BigInt(value.s - fallbackScale);
+    return { n: (value.n + factor / 2n) / factor, s: fallbackScale };
+  }
+  const [valScaled, stepScaled, scale] = scaleDecimalPair(value, step);
+  const units = mode === 'floor'
+    ? valScaled / stepScaled
+    : (valScaled + stepScaled / 2n) / stepScaled;
+  return { n: units * stepScaled, s: scale };
+}
+
+export function trimFixed(value: Fixed, maxDecimals: number): string {
+  if (value.s <= maxDecimals) return formatDecimal(value.n, value.s);
+  const factor = 10n ** BigInt(value.s - maxDecimals);
+  return formatDecimal((value.n + factor / 2n) / factor, maxDecimals);
+}

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type TouchEvent } from 'react';
 import { estimateYAxisWidth, niceIntegerTicks, topRoundedBarPath, useChartWidth } from '../lib/chartMath';
 
 export type HourlyChartPoint = { hour: string; 买入: number | null; 卖出: number | null };
@@ -72,16 +72,27 @@ export default memo(function HourlyChartView({ data }: { data: HourlyChartPoint[
   const activePoint = activeIndex !== null ? data[activeIndex] : undefined;
   const hasActiveValues = Boolean(activePoint && (activePoint.买入 !== null || activePoint.卖出 !== null));
 
-  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+  const updateHoverFromClientX = (clientX: number, svgEl: SVGSVGElement) => {
     if (!data.length) return;
-    const rect = rectRef.current ?? (rectRef.current = event.currentTarget.getBoundingClientRect());
-    const offsetX = event.clientX - rect.left - plotLeft;
+    const rect = rectRef.current ?? (rectRef.current = svgEl.getBoundingClientRect());
+    const offsetX = clientX - rect.left - plotLeft;
     if (offsetX < 0 || offsetX > plotWidth) {
       setHoverIndex(null);
       return;
     }
     const nextIdx = Math.min(data.length - 1, Math.max(0, Math.floor(offsetX / slotWidth)));
     setHoverIndex(nextIdx);
+  };
+
+  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+    updateHoverFromClientX(event.clientX, event.currentTarget);
+  };
+
+  const handleTouchScrub = (event: TouchEvent<SVGSVGElement>) => {
+    const touch = event.touches[0];
+    if (!touch) return;
+    rectRef.current = null;
+    updateHoverFromClientX(touch.clientX, event.currentTarget);
   };
 
   const handleKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
@@ -119,6 +130,9 @@ export default memo(function HourlyChartView({ data }: { data: HourlyChartPoint[
       viewBox={`0 0 ${width} ${CHART_HEIGHT}`}
       tabIndex={0}
       onMouseMove={handleMouseMove}
+      onTouchStart={handleTouchScrub}
+      onTouchMove={handleTouchScrub}
+      onTouchEnd={() => { rectRef.current = null; setHoverIndex(null); }}
       onKeyDown={handleKeyDown}
       onBlur={() => setFocusIndex(null)}
     >

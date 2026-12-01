@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type TouchEvent } from 'react';
 import { Card } from 'antd';
 import { buildMonotoneCurve, estimateYAxisWidth, fmtCoord, niceLinearTicks, useChartWidth, type PlotPoint } from '../lib/chartMath';
 import { compactNumber, number, numeric, positivePrice, time } from '../lib/format';
@@ -12,6 +12,7 @@ interface ParsedPoint {
   price: number;
   netTotal: number;
   realizedNet: number;
+  buyHoldNet: number | null;
   unrealizedPnl: number;
   drawdown: number;
   drawdownPct: number;
@@ -92,6 +93,9 @@ function SyncedTooltip({ point, quote, width, activeX, marginTop }: {
       <div className="chart-tooltip-title">{time(point.timeMs)} · 北京时间</div>
       <div className="chart-tooltip-row"><span>净收益合计</span><strong className={point.netTotal < 0 ? 'negative' : 'positive'}>{number(point.raw.net_total)}{unit}</strong></div>
       <div className="chart-tooltip-row"><span>净已实现</span><strong>{number(point.raw.realized_net)}{unit}</strong></div>
+      {point.buyHoldNet !== null && (
+        <div className="chart-tooltip-row"><span>同期持有基准</span><strong className={point.buyHoldNet < 0 ? 'negative' : 'positive'}>{number(point.buyHoldNet)}{unit}</strong></div>
+      )}
       <div className="chart-tooltip-row"><span>未实现盈亏</span><strong>{number(point.raw.unrealized_pnl)}{unit}</strong></div>
       <div className="chart-tooltip-row"><span>当前回撤</span><strong className={point.drawdown > 0 ? 'negative' : undefined}>{number(point.raw.drawdown)}{unit} ({compactNumber(point.raw.drawdown_pct)}%)</strong></div>
       <div className="chart-tooltip-row"><span>标的价格</span><strong>{positivePrice(point.raw.price, true)}{unit}</strong></div>
@@ -209,10 +213,10 @@ const SingleSyncChart = memo(function SingleSyncChart({
   const activePoint = activeIndex !== null && activeIndex >= 0 && activeIndex < points.length ? points[activeIndex] : null;
   const activeX = activePoint ? xForIndex(activePoint.index) : null;
 
-  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+  const updateHoverFromClientX = (clientX: number, svgEl: SVGSVGElement) => {
     if (!points.length) return;
-    const rect = rectRef.current ?? (rectRef.current = event.currentTarget.getBoundingClientRect());
-    const cursorX = event.clientX - rect.left;
+    const rect = rectRef.current ?? (rectRef.current = svgEl.getBoundingClientRect());
+    const cursorX = clientX - rect.left;
     if (cursorX < plotLeft - 8 || cursorX > plotRight + 8) {
       onHover(chartId, null);
       return;
@@ -224,6 +228,17 @@ const SingleSyncChart = memo(function SingleSyncChart({
     const ratio = Math.min(1, Math.max(0, (cursorX - plotLeft) / plotWidth));
     const idx = Math.min(points.length - 1, Math.max(0, Math.round(ratio * (points.length - 1))));
     onHover(chartId, idx);
+  };
+
+  const handleMouseMove = (event: MouseEvent<SVGSVGElement>) => {
+    updateHoverFromClientX(event.clientX, event.currentTarget);
+  };
+
+  const handleTouchScrub = (event: TouchEvent<SVGSVGElement>) => {
+    const touch = event.touches[0];
+    if (!touch) return;
+    rectRef.current = null;
+    updateHoverFromClientX(touch.clientX, event.currentTarget);
   };
 
   const handleKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
@@ -262,6 +277,9 @@ const SingleSyncChart = memo(function SingleSyncChart({
         role="img"
         aria-label={ariaLabel}
         onMouseMove={handleMouseMove}
+        onTouchStart={handleTouchScrub}
+        onTouchMove={handleTouchScrub}
+        onTouchEnd={() => { rectRef.current = null; onHover(chartId, null); }}
         onKeyDown={handleKeyDown}
         onBlur={() => onFocusIndex(chartId, null)}
       >
@@ -317,12 +335,14 @@ const SingleSyncChart = memo(function SingleSyncChart({
 export const BacktestCharts = memo(function BacktestCharts({
   curve,
   quote,
+  capital,
   minPrice,
   maxPrice,
   pausedAtMs,
 }: {
   curve: readonly BacktestCurvePoint[];
   quote: string;
+  capital?: string | null;
   minPrice?: string | null;
   maxPrice?: string | null;
   pausedAtMs: number | null;
@@ -341,8 +361,11 @@ export const BacktestCharts = memo(function BacktestCharts({
   const activeIndex = hoverState?.index ?? focusState?.index ?? null;
   const activeChart = hoverState?.chart ?? focusState?.chart ?? null;
 
+  const capitalNum = numeric(capital);
   const points = useMemo<ParsedPoint[]>(() => {
-    return curve.flatMap((raw, index) => {
+    let firstPrice: number | null = null;
+    const parsed: ParsedPoint[] = [];
+    for (const raw of curve) {
       const price = numeric(raw.price);
       const netTotal = numeric(raw.net_total);
       const realizedNet = numeric(raw.realized_net);
@@ -350,26 +373,35 @@ export const BacktestCharts = memo(function BacktestCharts({
       const drawdown = numeric(raw.drawdown);
       const drawdownPct = numeric(raw.drawdown_pct);
       const positionNotional = numeric(raw.position_notional);
-      if (price === null || netTotal === null || realizedNet === null || drawdown === null) return [];
-      return [{
-        index,
+      if (price === null || netTotal === null || realizedNet === null || drawdown === null) continue;
+      if (firstPrice === null && price > 0) firstPrice = price;
+      const buyHoldNet = capitalNum !== null && capitalNum > 0 && firstPrice !== null && firstPrice > 0
+        ? capitalNum * ((price - firstPrice) / firstPrice)
+        : null;
+      parsed.push({
+        index: parsed.length,
         timeMs: raw.time_ms,
         price,
         netTotal,
         realizedNet,
+        buyHoldNet,
         unrealizedPnl: unrealizedPnl ?? 0,
         drawdown,
         drawdownPct: drawdownPct ?? 0,
         positionNotional: positionNotional ?? 0,
         raw,
-      }];
-    });
-  }, [curve]);
+      });
+    }
+    return parsed;
+  }, [curve, capitalNum]);
 
+  const hasBuyHold = points.some(p => p.buyHoldNet !== null);
   const parsedMinBound = numeric(minPrice);
   const parsedMaxBound = numeric(maxPrice);
 
-  const netDomain = useCallback((p: ParsedPoint) => [p.netTotal, p.realizedNet], []);
+  const netDomain = useCallback((p: ParsedPoint) => (
+    p.buyHoldNet !== null ? [p.netTotal, p.realizedNet, p.buyHoldNet] : [p.netTotal, p.realizedNet]
+  ), []);
   const ddDomain = useCallback((p: ParsedPoint) => [-Math.max(0, p.drawdown)], []);
   const priceDomain = useCallback((p: ParsedPoint) => [p.price], []);
 
@@ -395,6 +427,7 @@ export const BacktestCharts = memo(function BacktestCharts({
           <div className="chart-legend" aria-label="净收益图例">
             <span className="chart-legend-item"><span className="backtest-legend-line backtest-legend-equity" aria-hidden="true" />净收益合计</span>
             <span className="chart-legend-item"><span className="backtest-legend-line backtest-legend-realized" aria-hidden="true" />净已实现</span>
+            {hasBuyHold && <span className="chart-legend-item"><span className="backtest-legend-line backtest-legend-benchmark" aria-hidden="true" />同期持有</span>}
             {pausedAtMs !== null && <span className="chart-legend-item"><span className="backtest-legend-line backtest-legend-pause" aria-hidden="true" />触发暂停</span>}
           </div>
         }
@@ -416,9 +449,13 @@ export const BacktestCharts = memo(function BacktestCharts({
             renderContent={({ plotLeft, plotRight, plotBottom, yFor, xForIndex, minVal, maxVal, gradId }) => {
               const netPts: PlotPoint[] = points.map(p => ({ x: xForIndex(p.index), y: yFor(p.netTotal) }));
               const realizedPts: PlotPoint[] = points.map(p => ({ x: xForIndex(p.index), y: yFor(p.realizedNet) }));
+              const buyHoldPts: PlotPoint[] = hasBuyHold
+                ? points.flatMap(p => (p.buyHoldNet !== null ? [{ x: xForIndex(p.index), y: yFor(p.buyHoldNet) }] : []))
+                : [];
               const zeroY = minVal <= 0 && maxVal >= 0 ? yFor(0) : plotBottom;
               const netCurve = buildMonotoneCurve(netPts, Math.min(plotBottom, zeroY));
               const realizedCurve = buildMonotoneCurve(realizedPts);
+              const buyHoldCurve = buyHoldPts.length >= 2 ? buildMonotoneCurve(buyHoldPts) : null;
               const activePt = activeIndex !== null ? points[activeIndex] : null;
               return (
                 <>
@@ -432,6 +469,9 @@ export const BacktestCharts = memo(function BacktestCharts({
                     <line x1={plotLeft} x2={plotRight} y1={zeroY} y2={zeroY} stroke="var(--border-strong)" strokeDasharray="2 3" />
                   )}
                   {netCurve.areaPath && <path d={netCurve.areaPath} fill={`url(#${gradId})`} />}
+                  {buyHoldCurve?.linePath && (
+                    <path d={buyHoldCurve.linePath} fill="none" stroke="var(--text-muted)" strokeWidth={1.35} strokeDasharray="2 3" opacity={0.8} />
+                  )}
                   {realizedCurve.linePath && (
                     <path d={realizedCurve.linePath} fill="none" stroke="var(--text-secondary)" strokeWidth={1.5} strokeDasharray="4 3" />
                   )}
@@ -443,6 +483,9 @@ export const BacktestCharts = memo(function BacktestCharts({
                   )}
                   {activePt && (
                     <>
+                      {activePt.buyHoldNet !== null && (
+                        <circle cx={xForIndex(activePt.index)} cy={yFor(activePt.buyHoldNet)} r={2.8} fill="var(--text-muted)" />
+                      )}
                       <circle cx={xForIndex(activePt.index)} cy={yFor(activePt.realizedNet)} r={3} fill="var(--text-secondary)" />
                       <circle cx={xForIndex(activePt.index)} cy={yFor(activePt.netTotal)} r={4} fill="var(--history-equity)" />
                     </>
