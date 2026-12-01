@@ -283,6 +283,9 @@ async fn failed_removal_rebuilds_with_configuration_committed_during_shutdown() 
     })
     .await
     .expect("配置写入应在退休前提交");
+    // Ensure the writer parks on `state.config.write().await` so `admit_pair_removal`
+    // must retire without contending on `state.config.read().await`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let mut retirement = state.subscribe_retirement();
     let removal = async move {
         let result = runtime.remove_pair("SOLUSDC").await;

@@ -227,14 +227,17 @@ impl TradingRuntime {
             "策略引擎已退出，请重启程序并核实交易所状态"
         );
         let strategy_id = self.pairs[index].state.strategy_id().to_string();
-        let symbol = self.pairs[index]
-            .state
-            .config
-            .read()
-            .await
-            .exchange
-            .symbol
-            .clone();
+        let symbol = match self.pairs[index].state.pair_scope() {
+            Some(scope) => scope.to_string(),
+            None => self.pairs[index]
+                .state
+                .config
+                .read()
+                .await
+                .exchange
+                .symbol
+                .clone(),
+        };
         let pair = &mut self.pairs[index];
         let control_lock = pair.state.socket_control_lock.clone();
         let control = control_lock.write().await;
