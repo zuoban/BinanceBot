@@ -112,7 +112,18 @@ impl GridTradingEngine {
         log_prefix: &str,
         reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
     ) {
-        let result = Box::pin(self.apply_config(config)).await;
+        self.apply_and_reply_config_with_options(config, false, log_prefix, reply)
+            .await;
+    }
+
+    pub(super) async fn apply_and_reply_config_with_options(
+        &mut self,
+        config: crate::config::AppConfig,
+        force_skip_old_cancel: bool,
+        log_prefix: &str,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    ) {
+        let result = Box::pin(self.apply_config_with_options(config, force_skip_old_cancel)).await;
         if let Err(error) = &result {
             self.state
                 .add_log("ERROR", format!("{}: {}", log_prefix, error))
@@ -244,19 +255,51 @@ impl GridTradingEngine {
         }))
     }
 
+    async fn force_abandon_old_scope_orders(&mut self, old_mode: TradingMode) -> Result<()> {
+        self.state.pause_trading().await?;
+        if let Some(mut plan) = self.load_remainder_plan().await? {
+            plan.phase = RemainderPhase::Abandoned;
+            self.persist_remainder_plan(&plan).await?;
+        }
+        self.state.active_orders.write().await.clear();
+        if old_mode != TradingMode::Paper {
+            let strategy_id = self.state.strategy_id().to_string();
+            self.state
+                .db
+                .run_blocking(move |db| {
+                    db.clear_managed_orders_for_strategy(&strategy_id)?;
+                    db.clear_pair_intents_for_strategy(&strategy_id, old_mode)
+                })
+                .await?;
+        }
+        self.state
+            .global_cancel_pending
+            .store(false, Ordering::SeqCst);
+        let msg = "旧 API 凭证无法撤销或核实历史挂单，已按用户确认强制清除本地挂单记录并暂停策略；请务必在交易所后台手动确认旧挂单已全部撤除";
+        warn!(strategy_id = %self.state.strategy_id(), "{msg}");
+        self.state.add_log("WARN", msg).await;
+        Ok(())
+    }
+
     async fn commit_config_transition(
         &mut self,
         new_config: &crate::config::AppConfig,
         mut prepared: ConfigScopeReset,
+        force_skip_old_cancel: bool,
     ) -> Result<ConfigTransitionFlags> {
         let flags = prepared.flags;
+        let old_mode = self.state.config.read().await.exchange.trading_mode();
         // Resizing uses ordinary window pruning so existing exits keep their
         // prices and queue priority. Other changes cancel in the old scope first.
         if (!flags.only_window_changed || flags.scope_changed()) && !self.cancel_all_orders().await
         {
-            return Err(anyhow!(
-                "Could not cancel old managed orders; configuration unchanged"
-            ));
+            if force_skip_old_cancel && (flags.credentials_changed || flags.mode_changed) {
+                self.force_abandon_old_scope_orders(old_mode).await?;
+            } else {
+                return Err(anyhow!(
+                    "Could not cancel old managed orders; configuration unchanged"
+                ));
+            }
         }
         // Cancellation may reveal a racing fill. Recheck the old account before
         // committing the new direction so an exit cannot become an opening order.
@@ -341,9 +384,18 @@ impl GridTradingEngine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn apply_config(
         &mut self,
         new_config: crate::config::AppConfig,
+    ) -> Result<()> {
+        Box::pin(self.apply_config_with_options(new_config, false)).await
+    }
+
+    pub(super) async fn apply_config_with_options(
+        &mut self,
+        new_config: crate::config::AppConfig,
+        force_skip_old_cancel: bool,
     ) -> Result<()> {
         let Some(prepared) = Box::pin(self.prepare_config_transition(&new_config)).await? else {
             let sync_secs = new_config.exchange.sync_interval_secs.max(1);
@@ -354,7 +406,9 @@ impl GridTradingEngine {
                 .await;
             return Ok(());
         };
-        let flags = Box::pin(self.commit_config_transition(&new_config, prepared)).await?;
+        let flags =
+            Box::pin(self.commit_config_transition(&new_config, prepared, force_skip_old_cancel))
+                .await?;
         let reconcile_fut = self.reconcile_committed_config_transition(
             &new_config,
             flags.market_changed,

@@ -97,7 +97,7 @@ pub(super) fn fixture_with_unresponsive_engine(
                                 .map_err(|error| error.to_string());
                             let _ = reply.send(result);
                         }
-                        BotControlAction::UpdateGlobalConfig { config, reply } => {
+                        BotControlAction::UpdateGlobalConfig { config, reply, .. } => {
                             assert!(
                                 engine_state.try_order_submission().is_none(),
                                 "submissions must remain blocked through propagation and rollback"

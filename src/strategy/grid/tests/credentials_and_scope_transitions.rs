@@ -715,3 +715,303 @@ async fn scope_transition_blocks_submissions_without_spurious_global_risk_alert_
         .iter()
         .any(|entry| entry.message.contains("全局风控数据不可用或已过期")));
 }
+
+#[tokio::test]
+async fn expired_api_key_blocks_default_transition_until_force_skip_old_cancel_confirmed() {
+    use axum::http::{HeaderMap, StatusCode};
+    use std::sync::atomic::AtomicBool;
+
+    let old_key_revoked = Arc::new(AtomicBool::new(false));
+    let new_key_revoked = Arc::new(AtomicBool::new(false));
+    let check_auth = {
+        let old_revoked = Arc::clone(&old_key_revoked);
+        let new_revoked = Arc::clone(&new_key_revoked);
+        move |headers: &HeaderMap| -> bool {
+            match headers.get("X-MBX-APIKEY").and_then(|v| v.to_str().ok()) {
+                Some("old-key") => !old_revoked.load(Ordering::SeqCst),
+                Some("new-key") => !new_revoked.load(Ordering::SeqCst),
+                _ => false,
+            }
+        }
+    };
+    let unauthorized = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "code": -2015,
+                "msg": "Invalid API-key, IP, or permissions for action"
+            })),
+        )
+    };
+
+    let auth_dual = check_auth.clone();
+    let auth_open = check_auth.clone();
+    let auth_order = check_auth.clone();
+    let auth_batch = check_auth.clone();
+    let auth_pos = check_auth.clone();
+    let auth_acc = check_auth;
+
+    let app = Router::new()
+        .route(
+            "/fapi/v1/time",
+            get(|| async { Json(serde_json::json!({ "serverTime": Utc::now().timestamp_millis() })) }),
+        )
+        .route(
+            "/fapi/v1/exchangeInfo",
+            get(|| async {
+                Json(serde_json::json!({
+                    "symbols": [{
+                        "symbol": "SOLUSDC",
+                        "status": "TRADING",
+                        "contractType": "PERPETUAL",
+                        "filters": [
+                            {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "100000", "tickSize": "0.01"},
+                            {"filterType": "LOT_SIZE", "minQty": "0.01", "maxQty": "100000", "stepSize": "0.01"},
+                            {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                        ]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/fapi/v1/ticker/price",
+            get(|| async { Json(serde_json::json!({"symbol": "SOLUSDC", "price": "100"})) }),
+        )
+        .route(
+            "/fapi/v1/premiumIndex",
+            get(|| async { Json(serde_json::json!({"symbol": "SOLUSDC", "markPrice": "100"})) }),
+        )
+        .route(
+            "/fapi/v1/ticker/24hr",
+            get(|| async {
+                Json(serde_json::json!({
+                    "symbol": "SOLUSDC", "lastPrice": "100", "priceChange": "0", "priceChangePercent": "0",
+                    "highPrice": "101", "lowPrice": "99", "volume": "10"
+                }))
+            }),
+        )
+        .route(
+            "/fapi/v1/positionSide/dual",
+            get(move |headers: HeaderMap| {
+                let ok = auth_dual(&headers);
+                async move {
+                    if ok {
+                        (StatusCode::OK, Json(serde_json::json!({"dualSidePosition": true})))
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fapi/v1/openOrders",
+            get(move |headers: HeaderMap| {
+                let ok = auth_open(&headers);
+                async move {
+                    if ok {
+                        (StatusCode::OK, Json(serde_json::json!([])))
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fapi/v1/order",
+            axum::routing::delete(move |headers: HeaderMap| {
+                let ok = auth_order(&headers);
+                async move {
+                    if ok {
+                        (StatusCode::OK, Json(serde_json::json!({"status": "CANCELED"})))
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fapi/v1/batchOrders",
+            axum::routing::delete(move |headers: HeaderMap| {
+                let ok = auth_batch(&headers);
+                async move {
+                    if ok {
+                        (StatusCode::OK, Json(serde_json::json!([])))
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fapi/v2/positionRisk",
+            get(move |headers: HeaderMap| {
+                let ok = auth_pos(&headers);
+                async move {
+                    if ok {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!([{
+                                "symbol": "SOLUSDC", "positionSide": "LONG", "positionAmt": "0",
+                                "entryPrice": "0", "markPrice": "100", "unRealizedProfit": "0",
+                                "liquidationPrice": "0", "leverage": "10"
+                            }])),
+                        )
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fapi/v2/account",
+            get(move |headers: HeaderMap| {
+                let ok = auth_acc(&headers);
+                async move {
+                    if ok {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "assets": [{
+                                    "asset": "USDC", "walletBalance": "1000", "unrealizedProfit": "0",
+                                    "marginBalance": "1000", "availableBalance": "1000"
+                                }]
+                            })),
+                        )
+                    } else {
+                        unauthorized()
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = AppConfig::default();
+    config.exchange.api_key = "old-key".into();
+    config.exchange.api_secret = "old-secret".into();
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let mut engine = pair_recovery_engine(&config, db.clone(), url).await;
+    let state = Arc::clone(&engine.state);
+    state.resume_trading().await.unwrap();
+
+    let stale_order = GridOrder {
+        client_order_id: "gb_b_stale_revoked".into(),
+        order_id: Some(77001),
+        symbol: "SOLUSDC".into(),
+        side: OrderSide::Buy,
+        price: dec!(99),
+        quantity: dec!(1),
+        amount_usdc: dec!(99),
+        status: OrderStatus::New,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        grid_level: -1,
+        paired_client_order_id: None,
+        is_take_profit: false,
+        purpose: OrderPurpose::Grid,
+        merge_sources: Vec::new(),
+    };
+    db.save_managed_order_for_strategy(state.strategy_id(), Some("LONG"), &stale_order)
+        .unwrap();
+    state
+        .active_orders
+        .write()
+        .await
+        .insert(stale_order.client_order_id.clone(), stale_order.clone());
+
+    // Revoke old-key so live cancellation fails with -2015.
+    old_key_revoked.store(true, Ordering::SeqCst);
+
+    // 1. Default credential rotation (force_skip_old_cancel = false) must fail closed and keep managed_orders.
+    let mut rotated_global = crate::config::GlobalConfig::from_app(&config);
+    rotated_global.api_key = "new-key".into();
+    rotated_global.api_secret = "new-secret".into();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    engine
+        .handle_control_action(BotControlAction::UpdateGlobalConfig {
+            config: Box::new(rotated_global.clone()),
+            force_skip_old_cancel: false,
+            reply,
+        })
+        .await;
+    let err = rx.await.unwrap().unwrap_err();
+    assert!(err.contains("Could not cancel old managed orders"));
+    assert_eq!(state.config.read().await.exchange.api_key, "old-key");
+    assert_eq!(
+        db.load_managed_orders_for_strategy(state.strategy_id())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Rotating to an invalid new key must still fail pre-validation even with force_skip_old_cancel = true.
+    let mut bad_new_global = rotated_global.clone();
+    bad_new_global.api_key = "invalid-new-key".into();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    engine
+        .handle_control_action(BotControlAction::UpdateGlobalConfig {
+            config: Box::new(bad_new_global),
+            force_skip_old_cancel: true,
+            reply,
+        })
+        .await;
+    assert!(rx.await.unwrap().is_err());
+    assert_eq!(state.config.read().await.exchange.api_key, "old-key");
+    assert_eq!(
+        db.load_managed_orders_for_strategy(state.strategy_id())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Forced rotation to valid new-key succeeds, clears stale managed_orders, and pauses the strategy.
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    engine
+        .handle_control_action(BotControlAction::UpdateGlobalConfig {
+            config: Box::new(rotated_global),
+            force_skip_old_cancel: true,
+            reply,
+        })
+        .await;
+    rx.await.unwrap().unwrap();
+    assert_eq!(state.config.read().await.exchange.api_key, "new-key");
+    assert_eq!(*state.status.read().await, BotStatus::Paused);
+    assert!(state.active_orders.read().await.is_empty());
+    assert!(db
+        .load_managed_orders_for_strategy(state.strategy_id())
+        .unwrap()
+        .is_empty());
+
+    // 4. If new-key is also revoked later with a tracked order, forced clear_api_credentials switches cleanly to Paper.
+    db.save_managed_order_for_strategy(state.strategy_id(), Some("LONG"), &stale_order)
+        .unwrap();
+    state
+        .active_orders
+        .write()
+        .await
+        .insert(stale_order.client_order_id.clone(), stale_order);
+    new_key_revoked.store(true, Ordering::SeqCst);
+
+    let mut cleared_global = crate::config::GlobalConfig::from_app(&*state.config.read().await);
+    cleared_global.api_key.clear();
+    cleared_global.api_secret.clear();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    engine
+        .handle_control_action(BotControlAction::UpdateGlobalConfig {
+            config: Box::new(cleared_global),
+            force_skip_old_cancel: true,
+            reply,
+        })
+        .await;
+    rx.await.unwrap().unwrap();
+    assert!(state.config.read().await.exchange.is_paper());
+    assert_eq!(*state.status.read().await, BotStatus::Paused);
+    assert!(state.active_orders.read().await.is_empty());
+    assert!(db
+        .load_managed_orders_for_strategy(state.strategy_id())
+        .unwrap()
+        .is_empty());
+    server.abort();
+}

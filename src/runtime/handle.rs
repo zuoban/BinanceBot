@@ -118,12 +118,14 @@ impl RuntimeHandle {
     async fn send_global_config(
         state: &Arc<AppState>,
         config: &GlobalConfig,
+        force_skip_old_cancel: bool,
     ) -> anyhow::Result<()> {
         let (reply, response) = oneshot::channel();
         state
             .action_tx
             .send(crate::types::BotControlAction::UpdateGlobalConfig {
                 config: Box::new(config.clone()),
+                force_skip_old_cancel,
                 reply,
             })
             .await
@@ -152,6 +154,7 @@ impl RuntimeHandle {
             .into());
         }
         payload.validate_credential_updates()?;
+        let force_skip_old_cancel = payload.force_skip_old_cancel;
         payload.apply_to(&mut config);
         // Retired members remain published for risk accounting, but their engines
         // are no longer available to validate or apply configuration changes.
@@ -164,7 +167,7 @@ impl RuntimeHandle {
         for state in &states {
             submission_guards.push(state.order_submission_lock.clone().write_owned().await);
         }
-        self.propagate_and_persist_global_config(&states, &config)
+        self.propagate_and_persist_global_config(&states, &config, force_skip_old_cancel)
             .await?;
         self.global_position_limit
             .commit_config(config.clone())
@@ -189,13 +192,15 @@ impl RuntimeHandle {
         &self,
         states: &[Arc<AppState>],
         config: &GlobalConfig,
+        force_skip_old_cancel: bool,
     ) -> anyhow::Result<()> {
         let mut attempted = Vec::new();
         let mut failure = None;
         for state in states {
             let old = GlobalConfig::from_app(&*state.config.read().await);
             attempted.push((state.clone(), old));
-            if let Err(error) = Self::send_global_config(state, config).await {
+            if let Err(error) = Self::send_global_config(state, config, force_skip_old_cancel).await
+            {
                 failure = Some(error);
                 break;
             }
@@ -226,7 +231,7 @@ impl RuntimeHandle {
             if GlobalConfig::from_app(&*state.config.read().await) == old {
                 continue;
             }
-            if let Err(rollback) = Self::send_global_config(&state, &old).await {
+            if let Err(rollback) = Self::send_global_config(&state, &old, false).await {
                 let symbol = state.config.read().await.exchange.symbol.clone();
                 rollback_errors.push(format!("{}: {}", symbol, rollback));
             }

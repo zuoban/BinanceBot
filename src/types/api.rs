@@ -145,6 +145,8 @@ pub(crate) struct UpdateGlobalConfigPayload {
     #[serde(default)]
     pub(crate) clear_api_credentials: bool,
     #[serde(default)]
+    pub(crate) force_skip_old_cancel: bool,
+    #[serde(default)]
     pub(crate) clear_telegram_credentials: bool,
     pub(crate) telegram_enabled: Option<bool>,
     pub(crate) telegram_bot_token: Option<String>,
@@ -179,6 +181,7 @@ impl std::fmt::Debug for UpdateGlobalConfigPayload {
             api_key,
             api_secret,
             clear_api_credentials,
+            force_skip_old_cancel,
             clear_telegram_credentials,
             telegram_enabled,
             telegram_bot_token,
@@ -202,6 +205,7 @@ impl std::fmt::Debug for UpdateGlobalConfigPayload {
                 &crate::config::redact_optional_secret(api_secret),
             )
             .field("clear_api_credentials", clear_api_credentials)
+            .field("force_skip_old_cancel", force_skip_old_cancel)
             .field("clear_telegram_credentials", clear_telegram_credentials)
             .field("telegram_enabled", telegram_enabled)
             .field(
@@ -268,6 +272,12 @@ impl UpdateGlobalConfigPayload {
             self.clear_api_credentials
                 || (has_non_blank(&self.api_key) == has_non_blank(&self.api_secret)),
             "更换或配置 API 凭证时请同时填写 API Key 和 Secret"
+        );
+        let changing_or_clearing_api = self.clear_api_credentials
+            || (has_non_blank(&self.api_key) && has_non_blank(&self.api_secret));
+        anyhow::ensure!(
+            !self.force_skip_old_cancel || changing_or_clearing_api,
+            "仅在更换或清除 API 凭证时允许强制跳过旧凭证撤单"
         );
         Ok(())
     }

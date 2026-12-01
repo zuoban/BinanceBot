@@ -76,11 +76,20 @@ impl GridTradingEngine {
                 self.apply_and_reply_config(*config, "Configuration update rejected", reply)
                     .await;
             }
-            BotControlAction::UpdateGlobalConfig { config, reply } => {
+            BotControlAction::UpdateGlobalConfig {
+                config,
+                force_skip_old_cancel,
+                reply,
+            } => {
                 let mut updated = self.state.config.read().await.clone();
                 config.apply_to(&mut updated);
-                self.apply_and_reply_config(updated, "Global configuration update rejected", reply)
-                    .await;
+                self.apply_and_reply_config_with_options(
+                    updated,
+                    force_skip_old_cancel,
+                    "Global configuration update rejected",
+                    reply,
+                )
+                .await;
             }
         }
     }

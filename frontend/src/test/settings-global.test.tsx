@@ -434,3 +434,47 @@ it('校验 ntfy 服务地址、Topic、访问令牌与开启通知及清除冲�
   expect(screen.getByRole('button', { name: '发送 ntfy 测试消息' })).toBeEnabled();
   expect(mocks.post).not.toHaveBeenCalled();
 }, 40000);
+
+it('旧 API 凭证撤单失败时弹出危险二次确认，取消保留输入、确认后携带 force_skip_old_cancel 重试成功', async () => {
+  mocks.api.mockResolvedValue(globalConfig({ has_api_key: true, has_api_secret: true, api_key_preview: 'abcd...wxyz' }));
+  const cancelFailure = new Error('全局配置更新失败，已恢复原配置: Could not cancel old managed orders; configuration unchanged');
+  mocks.post
+    .mockRejectedValueOnce(cancelFailure)
+    .mockRejectedValueOnce(cancelFailure)
+    .mockResolvedValueOnce(globalConfig({ version: 'version-2', has_api_key: true, has_api_secret: true, api_key_preview: 'rota...ekey' }));
+  // 1st save: normal confirm = true, danger force confirm = false
+  // 2nd save: normal confirm = true, danger force confirm = true
+  mocks.confirm
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(false)
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(true);
+
+  setup();
+  const user = userEvent.setup();
+  const keyInput = await screen.findByLabelText('API Key');
+  await waitFor(() => expect(keyInput).toBeEnabled());
+  const secretInput = screen.getByLabelText('API Secret');
+  await user.type(keyInput, 'rotated-live-key');
+  await user.type(secretInput, 'rotated-live-secret');
+
+  await user.click(screen.getByRole('button', { name: '保存全局设置' }));
+  await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(2));
+  expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({
+    title: '旧 API 凭证无法撤单，是否强制覆盖？',
+    okButtonProps: { danger: true },
+  }));
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(mocks.post.mock.calls[0][1]).not.toHaveProperty('force_skip_old_cancel');
+  expect(keyInput).toHaveValue('rotated-live-key');
+  expect(secretInput).toHaveValue('rotated-live-secret');
+
+  await user.click(screen.getByRole('button', { name: '保存全局设置' }));
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(3));
+  expect(mocks.post).toHaveBeenLastCalledWith('/api/global/config', expect.objectContaining({
+    api_key: 'rotated-live-key',
+    api_secret: 'rotated-live-secret',
+    force_skip_old_cancel: true,
+  }));
+  await waitFor(() => expect(mocks.success).toHaveBeenCalled());
+}, 40000);

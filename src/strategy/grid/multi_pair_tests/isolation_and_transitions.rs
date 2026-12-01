@@ -200,6 +200,7 @@ async fn global_transition_cancels_old_orders_but_cannot_replenish_before_commit
     engine
         .handle_control_action(BotControlAction::UpdateGlobalConfig {
             config: Box::new(global.clone()),
+            force_skip_old_cancel: false,
             reply,
         })
         .await;
@@ -294,6 +295,7 @@ async fn running_engine_reschedules_sync_after_global_updates_and_keeps_rejected
                 .action_tx
                 .send(BotControlAction::UpdateGlobalConfig {
                     config: Box::new(config),
+                    force_skip_old_cancel: false,
                     reply,
                 })
                 .await
@@ -342,6 +344,7 @@ async fn running_engine_reschedules_sync_after_global_updates_and_keeps_rejected
             .action_tx
             .send(BotControlAction::UpdateGlobalConfig {
                 config: Box::new(rejected),
+                force_skip_old_cancel: false,
                 reply,
             })
             .await

@@ -282,10 +282,16 @@ impl TrendTradingEngine {
                 let res = self.apply_config_update(*config).await;
                 let _ = reply.send(res);
             }
-            BotControlAction::UpdateGlobalConfig { config, reply } => {
+            BotControlAction::UpdateGlobalConfig {
+                config,
+                force_skip_old_cancel,
+                reply,
+            } => {
                 let mut updated = self.state.config.read().await.clone();
                 config.apply_to(&mut updated);
-                let res = self.apply_config_update(updated).await;
+                let res = self
+                    .apply_config_update_with_options(updated, force_skip_old_cancel)
+                    .await;
                 let _ = reply.send(res);
             }
             BotControlAction::Shutdown { removing, reply } => {
@@ -348,6 +354,14 @@ impl TrendTradingEngine {
         &mut self,
         config: AppConfig,
     ) -> std::result::Result<(), String> {
+        self.apply_config_update_with_options(config, false).await
+    }
+
+    pub(crate) async fn apply_config_update_with_options(
+        &mut self,
+        config: AppConfig,
+        force_skip_old_cancel: bool,
+    ) -> std::result::Result<(), String> {
         if !self.runtime_loaded {
             return Err("CTA 运行状态尚未读取，无法修改持仓参数".into());
         }
@@ -359,13 +373,18 @@ impl TrendTradingEngine {
         let prev_cfg = self.state.config.read().await.clone();
         let mode_changed = prev_cfg.exchange.is_paper() != config.exchange.is_paper();
         let symbol_changed = prev_cfg.exchange.symbol != config.exchange.symbol;
-        let credentials_changed = prev_cfg.exchange.api_key != config.exchange.api_key
-            || prev_cfg.exchange.api_secret != config.exchange.api_secret
-            || prev_cfg.exchange.recv_window != config.exchange.recv_window;
+        let api_credentials_changed = prev_cfg.exchange.api_key != config.exchange.api_key
+            || prev_cfg.exchange.api_secret != config.exchange.api_secret;
+        let credentials_changed =
+            api_credentials_changed || prev_cfg.exchange.recv_window != config.exchange.recv_window;
         let current = &self.rt.active_config;
+        let allow_forced_mode_clear = force_skip_old_cancel
+            && mode_changed
+            && !prev_cfg.exchange.is_paper()
+            && !symbol_changed;
 
         if self.rt.position_state != TrendPositionState::Flat
-            && (mode_changed
+            && ((mode_changed && !allow_forced_mode_clear)
                 || symbol_changed
                 || current.template != next_t_cfg.template
                 || current.kline_interval != next_t_cfg.kline_interval
@@ -398,6 +417,31 @@ impl TrendTradingEngine {
             self.sync_interval_changed = true;
         }
         if mode_changed || symbol_changed || credentials_changed {
+            if (mode_changed || api_credentials_changed)
+                && !prev_cfg.exchange.is_paper()
+                && (self.rt.active_stop_algo_id.is_some()
+                    || !self.state.active_orders.read().await.is_empty())
+            {
+                if let Err(err) = self.cancel_live_stop_loss(&prev_cfg.exchange.symbol).await {
+                    if !force_skip_old_cancel {
+                        tracing::warn!(
+                            symbol = %prev_cfg.exchange.symbol,
+                            %err,
+                            "CTA 旧凭证止损单撤销失败"
+                        );
+                        return Err(
+                            "Could not cancel old managed orders; configuration unchanged".into(),
+                        );
+                    }
+                    self.rt.active_stop_algo_id = None;
+                    self.rt.active_stop_client_algo_id = None;
+                    self.state.active_orders.write().await.clear();
+                    let _ = self.state.pause_trading().await;
+                    let msg = "旧 API 凭证无法撤销 CTA 条件止损单，已按用户确认强制清除本地挂单记录并暂停策略；请务必手动核实交易所挂单";
+                    tracing::warn!(symbol = %prev_cfg.exchange.symbol, "{msg}");
+                    self.state.add_log("WARN", msg).await;
+                }
+            }
             self.client = Arc::new(self.client.reconfig(&config.exchange));
             self.pnl_reconciler.reset();
             self.core.reset_hedge_alert();
@@ -416,8 +460,15 @@ impl TrendTradingEngine {
                 });
             }
             if mode_changed {
+                if self.rt.position_state != TrendPositionState::Flat {
+                    self.rt
+                        .clear_position(Some("强制切换运行模式重置本地状态".into()));
+                }
                 self.paper_stop_order = None;
                 self.state.active_orders.write().await.clear();
+                *self.state.position.write().await = crate::types::PositionInfo::default();
+                let _ = self.state.pause_trading().await;
+            } else if api_credentials_changed {
                 let _ = self.state.pause_trading().await;
             }
         }

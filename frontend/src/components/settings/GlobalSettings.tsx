@@ -249,6 +249,17 @@ function NtfySettingsCard({ form, hasNtfyToken, version, formDisabled, armed }: 
   </Card>;
 }
 
+function isForceOverrideEligibleError(error: unknown, clearApiCredentials: boolean): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.message.includes('Could not cancel old managed orders') || error.message.includes('无法撤销旧托管挂单')) {
+    return true;
+  }
+  return clearApiCredentials && (
+    error.message.includes('马丁策略持仓轮次进行中')
+    || error.message.includes('修改趋势模板、K线周期、方向、交易对或模式需先平仓')
+  );
+}
+
 export function GlobalSettings() {
   const [form] = Form.useForm<GlobalForm>(), { message } = App.useApp(), { confirm } = useConfirmDialog(), client = useQueryClient();
   const query = useQuery({ queryKey: ['global-config'], queryFn: ({ signal }) => api<GlobalConfig>('/api/global/config', { signal }), refetchOnWindowFocus: false });
@@ -264,7 +275,7 @@ export function GlobalSettings() {
     });
   });
   const mutation = useMutation({
-    mutationFn: async (v: GlobalForm) => {
+    mutationFn: async ({ values: v, forceSkipOldCancel = false }: { values: GlobalForm; forceSkipOldCancel?: boolean }) => {
       if (!baseline.current?.version) throw new Error('无法确认设置版本，请重新加载设置');
       return post<GlobalConfig>('/api/global/config', {
         baseline_version: baseline.current.version, recv_window: v.recv_window, sync_interval_secs: v.sync_interval_secs,
@@ -277,10 +288,11 @@ export function GlobalSettings() {
         ntfy_topic: v.clear_ntfy_credentials ? '' : v.ntfy_topic?.trim() || '',
         ntfy_token: v.clear_ntfy_credentials ? '' : v.ntfy_token?.trim() || null,
         clear_api_credentials: !!v.clear_api_credentials, clear_telegram_credentials: !!v.clear_telegram_credentials, clear_ntfy_credentials: !!v.clear_ntfy_credentials,
+        ...(forceSkipOldCancel ? { force_skip_old_cancel: true } : {}),
       });
     },
     onMutate: () => edit.setSaving(true),
-    onSuccess: (data, values) => {
+    onSuccess: (data, { values }) => {
       client.setQueryData(['global-config'], data);
       if (mounted.current) { fill(data); edit.setDirty(false); }
       message.success('全局设置已保存，所有交易对立即生效');
@@ -304,7 +316,35 @@ export function GlobalSettings() {
         if (submitting.current === token) submitting.current = null;
         return;
       }
-      edit.setSaving(true); mutation.mutate(values);
+      edit.setSaving(true);
+      try {
+        await mutation.mutateAsync({ values });
+      } catch (error) {
+        const changingOrClearingApi = Boolean(values.clear_api_credentials || (values.api_key?.trim() && values.api_secret?.trim()));
+        if (!mounted.current || !changingOrClearingApi || !isForceOverrideEligibleError(error, Boolean(values.clear_api_credentials))) return;
+        const forceToken = {};
+        submitting.current = forceToken;
+        const confirmedForce = await confirm({
+          title: '旧 API 凭证无法撤单，是否强制覆盖？',
+          okText: '我已手动处理，强制保存',
+          okButtonProps: { danger: true },
+          cancelText: '取消',
+          content: <div className="confirm-changes">
+            <p>旧 API Key 无法连接币安撤销挂单或核实状态（例如密钥已过期、被删除或 IP 受限）。</p>
+            <ul>
+              <li>请先登录币安合约后台，手动检查并撤销所有遗留挂单（如有持仓请一并确认）；</li>
+              <li>强制继续将清除本地旧挂单托管记录，并将受影响策略全部置为暂停状态；</li>
+              <li>{values.clear_api_credentials ? '清除后所有策略将切换为模拟盘模式。' : '保存后将切换至新 API 凭证，需核对持仓后再手动恢复运行。'}</li>
+            </ul>
+          </div>,
+        });
+        if (!confirmedForce || !mounted.current || submitting.current !== forceToken) {
+          if (submitting.current === forceToken) submitting.current = null;
+          return;
+        }
+        edit.setSaving(true);
+        await mutation.mutateAsync({ values, forceSkipOldCancel: true }).catch(() => {});
+      }
     } catch (error) { if (submitting.current === token) submitting.current = null; throw error; }
   };
   const activeData = baseline.current ?? query.data;

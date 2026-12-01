@@ -556,10 +556,16 @@ impl MartingaleTradingEngine {
                 let res = self.apply_config_update(*config).await;
                 let _ = reply.send(res);
             }
-            BotControlAction::UpdateGlobalConfig { config, reply } => {
+            BotControlAction::UpdateGlobalConfig {
+                config,
+                force_skip_old_cancel,
+                reply,
+            } => {
                 let mut updated = self.state.config.read().await.clone();
                 config.apply_to(&mut updated);
-                let res = self.apply_config_update(updated).await;
+                let res = self
+                    .apply_config_update_with_options(updated, force_skip_old_cancel)
+                    .await;
                 let _ = reply.send(res);
             }
         }
@@ -807,6 +813,14 @@ impl MartingaleTradingEngine {
         &mut self,
         config: AppConfig,
     ) -> std::result::Result<(), String> {
+        self.apply_config_update_with_options(config, false).await
+    }
+
+    pub(super) async fn apply_config_update_with_options(
+        &mut self,
+        config: AppConfig,
+        force_skip_old_cancel: bool,
+    ) -> std::result::Result<(), String> {
         config.validate().map_err(|e| e.to_string())?;
         let m_cfg = config
             .martingale_config()
@@ -815,10 +829,17 @@ impl MartingaleTradingEngine {
         let prev_cfg = self.state.config.read().await.clone();
         let mode_changed = prev_cfg.exchange.is_paper() != config.exchange.is_paper();
         let symbol_changed = prev_cfg.exchange.symbol != config.exchange.symbol;
-        let credentials_changed = prev_cfg.exchange.api_key != config.exchange.api_key
-            || prev_cfg.exchange.api_secret != config.exchange.api_secret
-            || prev_cfg.exchange.recv_window != config.exchange.recv_window;
-        if (mode_changed || symbol_changed) && self.rt.position_qty > Decimal::ZERO {
+        let api_credentials_changed = prev_cfg.exchange.api_key != config.exchange.api_key
+            || prev_cfg.exchange.api_secret != config.exchange.api_secret;
+        let credentials_changed =
+            api_credentials_changed || prev_cfg.exchange.recv_window != config.exchange.recv_window;
+        let allow_forced_mode_clear = force_skip_old_cancel
+            && mode_changed
+            && !prev_cfg.exchange.is_paper()
+            && !symbol_changed;
+        if (symbol_changed || (mode_changed && !allow_forced_mode_clear))
+            && self.rt.position_qty > Decimal::ZERO
+        {
             return Err(
                 "马丁策略持仓轮次进行中，禁止切换交易对或模拟/实盘模式，请先结清本轮".into(),
             );
@@ -831,6 +852,37 @@ impl MartingaleTradingEngine {
             self.sync_interval_changed = true;
         }
         if mode_changed || symbol_changed || credentials_changed {
+            let has_tracked_orders = !self.state.active_orders.read().await.is_empty()
+                || self.rt.active_stop_algo_id.is_some();
+            if (mode_changed || api_credentials_changed)
+                && (prev_cfg.exchange.is_paper() || has_tracked_orders || mode_changed)
+            {
+                let canceled = self
+                    .cancel_open_orders_matching(
+                        &prev_cfg.exchange.symbol,
+                        prev_cfg.exchange.is_paper(),
+                        true,
+                        |_| true,
+                    )
+                    .await;
+                if !canceled && !prev_cfg.exchange.is_paper() {
+                    if !force_skip_old_cancel {
+                        return Err(
+                            "Could not cancel old managed orders; configuration unchanged".into(),
+                        );
+                    }
+                    self.state.active_orders.write().await.clear();
+                    self.rt.active_safety_client_order_ids.clear();
+                    self.rt.active_tp_client_order_id = None;
+                    self.rt.active_base_client_order_id = None;
+                    self.rt.active_stop_algo_id = None;
+                    self.rt.active_stop_client_algo_id = None;
+                    let _ = self.state.pause_trading().await;
+                    let msg = "旧 API 凭证无法撤销马丁历史挂单，已按用户确认强制清除本地挂单记录并暂停策略；请务必手动核实交易所挂单";
+                    tracing::warn!(symbol = %prev_cfg.exchange.symbol, "{msg}");
+                    self.state.add_log("WARN", msg).await;
+                }
+            }
             self.client = Arc::new(self.client.reconfig(&config.exchange));
             self.pnl_reconciler.reset();
             self.core.reset_hedge_alert();
@@ -849,16 +901,12 @@ impl MartingaleTradingEngine {
                 });
             }
             if mode_changed {
-                let _ = self
-                    .cancel_open_orders_matching(
-                        &prev_cfg.exchange.symbol,
-                        prev_cfg.exchange.is_paper(),
-                        true,
-                        |_| true,
-                    )
-                    .await;
                 self.rt.reset_for_next_round();
                 self.paper_stop_order = None;
+                self.state.active_orders.write().await.clear();
+                *self.state.position.write().await = crate::types::PositionInfo::default();
+                let _ = self.state.pause_trading().await;
+            } else if api_credentials_changed {
                 let _ = self.state.pause_trading().await;
             }
         }

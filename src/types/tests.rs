@@ -433,4 +433,33 @@ fn validate_credential_updates_rejects_contradictory_or_half_configured_payloads
         partial_api,
         "更换或配置 API 凭证时请同时填写 API Key 和 Secret"
     );
+
+    let invalid_force = UpdateGlobalConfigPayload {
+        recv_window: Some(9_000),
+        force_skip_old_cancel: true,
+        ..Default::default()
+    }
+    .validate_credential_updates()
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        invalid_force,
+        "仅在更换或清除 API 凭证时允许强制跳过旧凭证撤单"
+    );
+
+    assert!(UpdateGlobalConfigPayload {
+        clear_api_credentials: true,
+        force_skip_old_cancel: true,
+        ..Default::default()
+    }
+    .validate_credential_updates()
+    .is_ok());
+    assert!(UpdateGlobalConfigPayload {
+        api_key: Some("rotated-key".into()),
+        api_secret: Some("rotated-secret".into()),
+        force_skip_old_cancel: true,
+        ..Default::default()
+    }
+    .validate_credential_updates()
+    .is_ok());
 }

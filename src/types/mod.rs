@@ -383,6 +383,7 @@ pub enum BotControlAction {
     },
     UpdateGlobalConfig {
         config: Box<crate::config::GlobalConfig>,
+        force_skip_old_cancel: bool,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
 }
