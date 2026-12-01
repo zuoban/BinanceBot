@@ -731,3 +731,142 @@ async fn kline_stream_hub_deduplicates_warmup_subscribes_and_backfills_gaps() {
     ws_server.abort();
     http_server.abort();
 }
+
+#[tokio::test]
+async fn user_data_stream_times_out_even_when_ping_interval_is_shorter_than_read_timeout() {
+    use crate::exchange::account_cache::AccountCache;
+    use crate::exchange::position_cache::PositionCache;
+    use axum::{routing::post, Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_ref = Arc::clone(&connections);
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_server = tokio::spawn(async move {
+        while let Ok((socket, _)) = ws_listener.accept().await {
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let idx = conn_ref.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                // Accept pings without ever sending Pong or any frame back:
+                // simulates a blackholed socket while ping_timer ticks repeatedly.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else {
+                let _ = ws.close(None).await;
+            }
+        }
+    });
+
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/fapi/v1/listenKey",
+        post(|| async { Json(json!({"listenKey": "test_listen_key_timeout_123456"})) })
+            .put(|| async { Json(json!({})) })
+            .delete(|| async { Json(json!({})) }),
+    );
+    let http_server = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    let cfg = crate::config::ExchangeConfig {
+        api_key: "test-key".into(),
+        api_secret: "test-secret".into(),
+        ..Default::default()
+    };
+    let client = Arc::new(crate::exchange::BinanceFuturesClient::with_base_url(
+        &cfg,
+        format!("http://{http_addr}"),
+    ));
+    let hub = UserDataHub::with_options(
+        Arc::new(AccountCache::default()),
+        Arc::new(PositionCache::default()),
+        format!("ws://{ws_addr}"),
+        Duration::from_secs(60),
+        Duration::from_millis(40),  // ping every 40ms
+        Duration::from_millis(140), // read timeout 140ms (> 3 pings!)
+    );
+    let (_scope_tx, scope_rx) = tokio::sync::watch::channel(UserDataScope {
+        client,
+        symbol: "BTCUSDC".into(),
+        leg_scope: crate::config::PositionLegScope::Long,
+        is_paper: false,
+    });
+    let (_sub, reg_task) = hub.register(scope_rx);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while connections.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("user_data stream should time out and reconnect despite shorter ping interval");
+
+    reg_task.abort();
+    ws_server.abort();
+    http_server.abort();
+}
+
+#[tokio::test]
+async fn kline_hub_warmup_cancellation_does_not_deadlock_next_subscriber() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/fapi/v1/klines",
+        get(move || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Json(json!([[
+                    60_000, "100", "105", "95", "102", "10", 119_999, "1000", 5, "5", "500", "0"
+                ]]))
+            }
+        }),
+    );
+    let http_server = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    let client = Arc::new(crate::exchange::BinanceFuturesClient::with_base_url(
+        &crate::config::ExchangeConfig::default(),
+        format!("http://{http_addr}"),
+    ));
+    let hub = KlineStreamHub::with_options("ws://127.0.0.1:1".into(), Duration::from_secs(5));
+
+    // Start first subscriber and cancel it mid-warmup.
+    let first = tokio::time::timeout(
+        Duration::from_millis(60),
+        hub.subscribe("BTCUSDC", "1m", Some(client.clone()), 50),
+    )
+    .await;
+    assert!(
+        first.is_err(),
+        "first warmup should be cancelled by timeout"
+    );
+
+    // Second subscriber must NOT deadlock on warmup_in_flight.
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.subscribe("BTCUSDC", "1m", Some(client), 50),
+    )
+    .await
+    .expect("second subscriber should not deadlock after cancelled warmup")
+    .unwrap();
+    assert_eq!(second.cached_bars.len(), 1);
+    assert_eq!(second.cached_bars[0].open_time_ms, 60_000);
+
+    drop(second);
+    http_server.abort();
+}

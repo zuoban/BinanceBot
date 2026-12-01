@@ -421,10 +421,12 @@ where
     let mut ping_timer = interval(inner.ping_interval);
     ping_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping_timer.tick().await;
+    let mut read_deadline = tokio::time::Instant::now() + inner.read_timeout;
 
     loop {
         let next_msg = tokio::select! {
-            msg = tokio::time::timeout(inner.read_timeout, read.next()) => msg,
+            msg = read.next() => Some(msg),
+            _ = tokio::time::sleep_until(read_deadline) => None,
             _ = keepalive_timer.tick() => {
                 if let Err(error) = client.keepalive_listen_key(listen_key).await {
                     warn!("Failed to keepalive Binance listenKey; rotating: {error}");
@@ -447,9 +449,12 @@ where
             }
         };
         let msg_res = match next_msg {
-            Ok(Some(res)) => res,
-            Ok(None) => return UserStreamExit::Reconnect,
-            Err(_) => {
+            Some(Some(res)) => {
+                read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                res
+            }
+            Some(None) => return UserStreamExit::Reconnect,
+            None => {
                 warn!("User data WebSocket read timed out for {ws_url}; reconnecting");
                 return UserStreamExit::Reconnect;
             }
@@ -545,12 +550,10 @@ async fn run_account_user_stream(
             refresh_listen_key = true;
         }
 
-        let listen_key = if !refresh_listen_key
-            && active_listen_key
-                .as_ref()
-                .is_some_and(|(_, k)| !k.is_empty())
+        let listen_key = if let Some((_, existing_key)) = active_listen_key
+            .as_ref()
+            .filter(|(_, k)| !refresh_listen_key && !k.is_empty())
         {
-            let (_, existing_key) = active_listen_key.as_ref().unwrap();
             existing_key.clone()
         } else {
             tokio::select! {
@@ -601,6 +604,9 @@ async fn run_account_user_stream(
 
             match connection {
                 Ok(Ok((ws_stream, _))) => {
+                    let _connected = crate::metrics::ActiveGaugeGuard::enter(
+                        &crate::metrics::USER_DATA_WS_CONNECTED,
+                    );
                     info!("Connected to Binance User Data Stream: {redacted_url}");
                     backoff_secs = 1;
                     // Trigger a reconciliation pass upon stream (re)connection so any

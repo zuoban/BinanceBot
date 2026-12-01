@@ -228,6 +228,8 @@ fn known_control_action(action: &str) -> Option<&'static str> {
         Some("rebalance")
     } else if action.eq_ignore_ascii_case("reverse") {
         Some("reverse")
+    } else if action.eq_ignore_ascii_case("close_round") {
+        Some("close_round")
     } else {
         None
     }
@@ -448,4 +450,16 @@ async fn handle_socket_control_text(
     })
     .await
     .is_ok()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::known_control_action;
+
+    #[test]
+    fn known_control_action_recognizes_close_round() {
+        assert_eq!(known_control_action("close_round"), Some("close_round"));
+        assert_eq!(known_control_action("CLOSE_ROUND"), Some("close_round"));
+        assert_eq!(known_control_action("unknown"), None);
+    }
 }

@@ -373,12 +373,25 @@ impl RateLimiter {
             limits.orders_1m.observe(count, now, MINUTE);
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 418 {
+            crate::metrics::EXCHANGE_REST_RATE_LIMITED.inc();
             let default = if status.as_u16() == 418 {
                 MAX_RETRY_AFTER_SECS
             } else {
                 60
             };
-            let seconds = value("retry-after")
+            let retry_after_secs = value("retry-after").or_else(|| {
+                headers
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc2822(s.trim()).ok())
+                    .map(|dt| {
+                        let diff = dt
+                            .timestamp()
+                            .saturating_sub(chrono::Utc::now().timestamp());
+                        u64::try_from(diff.max(1)).unwrap_or(1)
+                    })
+            });
+            let seconds = retry_after_secs
                 .unwrap_or(default)
                 .clamp(1, MAX_RETRY_AFTER_SECS);
             let duration = Duration::from_secs(seconds);

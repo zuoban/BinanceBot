@@ -1,6 +1,5 @@
 use super::{json_err, json_ok, ApiResponse};
 use crate::config::AppConfig;
-use crate::exchange::rate_limit::RateLimiter;
 use crate::exchange::BinanceFuturesClient;
 use crate::runtime::RuntimeHandle;
 use crate::sync_ext::MutexUnpoisonedExt;
@@ -237,7 +236,7 @@ pub(super) async fn test_exchange_handler(
         Ok(config) => config,
         Err(response) => return response,
     };
-    let client = BinanceFuturesClient::new_with_limiter(&config, Arc::new(RateLimiter::default()));
+    let client = BinanceFuturesClient::new_with_limiter(&config, Arc::clone(&handle.rate_limiter));
     if let Err(error) = client.sync_server_time().await {
         return json_err(sanitized_probe_error("无法连接币安", &error));
     }

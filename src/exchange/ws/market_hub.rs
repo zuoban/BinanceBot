@@ -103,6 +103,13 @@ impl HubInner {
 
     fn desired_symbols(&self) -> BTreeSet<String> {
         let state = self.state.lock_unpoisoned();
+        if state.by_symbol.len() > MAX_COMBINED_SYMBOLS {
+            warn!(
+                total = state.by_symbol.len(),
+                limit = MAX_COMBINED_SYMBOLS,
+                "Subscribed symbols exceed Binance combined stream limit; truncating excess symbols"
+            );
+        }
         state
             .by_symbol
             .keys()
@@ -144,12 +151,10 @@ impl Drop for SlotGuard {
 }
 
 #[derive(Serialize)]
-struct WsStreamControlCommand<'a> {
+struct WsStreamControlCommand {
     method: &'static str,
     params: Vec<String>,
     id: u64,
-    #[serde(skip)]
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 pub(crate) fn combined_stream_url(ws_base_url: &str, symbols: &BTreeSet<String>) -> String {
@@ -283,7 +288,6 @@ where
         method,
         params: symbol_stream_params(symbols),
         id: *cmd_id,
-        _marker: std::marker::PhantomData,
     };
     let Ok(json) = serde_json::to_string(&payload) else {
         return false;
@@ -326,9 +330,11 @@ where
 {
     let (mut write, mut read) = ws_stream.split();
     let mut cmd_id = 0u64;
+    let mut read_deadline = tokio::time::Instant::now() + inner.read_timeout;
     loop {
         let next_msg = tokio::select! {
-            msg = tokio::time::timeout(inner.read_timeout, read.next()) => msg,
+            msg = read.next() => Some(msg),
+            _ = tokio::time::sleep_until(read_deadline) => None,
             changed = notify_rx.changed() => {
                 if changed.is_err() {
                     return HubSessionExit::Idle;
@@ -352,9 +358,12 @@ where
             }
         };
         let msg_res = match next_msg {
-            Ok(Some(res)) => res,
-            Ok(None) => return HubSessionExit::Reconnect,
-            Err(_) => {
+            Some(Some(res)) => {
+                read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                res
+            }
+            Some(None) => return HubSessionExit::Reconnect,
+            None => {
                 warn!(
                     "Multiplexed WebSocket read timed out after {:?} for {}; reconnecting",
                     inner.read_timeout, ws_url
@@ -428,6 +437,8 @@ async fn run_hub_worker(inner: Arc<HubInner>, mut notify_rx: watch::Receiver<u64
 
         match connection {
             Ok(Ok((ws_stream, _))) => {
+                let _connected =
+                    crate::metrics::ActiveGaugeGuard::enter(&crate::metrics::MARKET_WS_CONNECTED);
                 info!("Connected to multiplexed Binance WebSocket: {}", ws_url);
                 backoff_secs = 1;
                 // Re-check if desired symbols changed while connecting.

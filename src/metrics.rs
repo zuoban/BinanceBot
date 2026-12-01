@@ -42,7 +42,7 @@ impl Histogram {
             cumulative += bucket.load(Ordering::Relaxed);
             let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
         }
-        let count = self.count.load(Ordering::Relaxed);
+        let count = self.count.load(Ordering::Relaxed).max(cumulative);
         let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
         let sum = self.sum_nanos.load(Ordering::Relaxed) as f64 / 1e9;
         let _ = writeln!(out, "{name}_sum {sum}");
@@ -66,13 +66,57 @@ impl Counter {
     }
 }
 
+pub(crate) struct Gauge(std::sync::atomic::AtomicI64);
+
+impl Gauge {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicI64::new(0))
+    }
+
+    pub(crate) fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct ActiveGaugeGuard<'a>(&'a Gauge);
+
+impl<'a> ActiveGaugeGuard<'a> {
+    pub(crate) fn enter(gauge: &'a Gauge) -> Self {
+        gauge.inc();
+        Self(gauge)
+    }
+}
+
+impl Drop for ActiveGaugeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
 pub(crate) static SQLITE_CONNECTION_LOCK_WAIT: Histogram = Histogram::new();
 pub(crate) static SQLITE_BLOCKING_QUEUE_WAIT: Histogram = Histogram::new();
+pub(crate) static EXCHANGE_REST_LATENCY: Histogram = Histogram::new();
+pub(crate) static EXCHANGE_REST_RATE_LIMITED: Counter = Counter::new();
+pub(crate) static EXCHANGE_REST_ERRORS: Counter = Counter::new();
 pub(crate) static MARKET_WS_RECONNECTS: Counter = Counter::new();
 pub(crate) static USER_DATA_WS_RECONNECTS: Counter = Counter::new();
+pub(crate) static KLINE_WS_RECONNECTS: Counter = Counter::new();
+pub(crate) static MARKET_WS_CONNECTED: Gauge = Gauge::new();
+pub(crate) static USER_DATA_WS_CONNECTED: Gauge = Gauge::new();
+pub(crate) static KLINE_WS_CONNECTED: Gauge = Gauge::new();
 pub(crate) static ORDER_RECONCILIATION_FAILURES: Counter = Counter::new();
 pub(crate) static POSITION_SYNC_FAILURES: Counter = Counter::new();
 pub(crate) static ACCOUNT_SYNC_FAILURES: Counter = Counter::new();
+pub(crate) static NOTIFICATION_FAILURES_TELEGRAM: Counter = Counter::new();
+pub(crate) static NOTIFICATION_FAILURES_NTFY: Counter = Counter::new();
 pub(crate) static TICKER_BROADCAST_LAGGED: Counter = Counter::new();
 pub(crate) static WS_CLIENT_LAGGED: Counter = Counter::new();
 pub(crate) static HTTP_REQUESTS_2XX: Counter = Counter::new();
@@ -100,6 +144,18 @@ fn render_counter(out: &mut String, name: &str, help: &str, series: &[(&str, &Co
     }
 }
 
+fn render_gauge(out: &mut String, name: &str, help: &str, series: &[(&str, &Gauge)]) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (label, gauge) in series {
+        if label.is_empty() {
+            let _ = writeln!(out, "{name} {}", gauge.get().max(0));
+        } else {
+            let _ = writeln!(out, "{name}{{{label}}} {}", gauge.get().max(0));
+        }
+    }
+}
+
 pub(crate) fn render() -> String {
     let mut out = String::new();
     SQLITE_CONNECTION_LOCK_WAIT.render(
@@ -112,6 +168,20 @@ pub(crate) fn render() -> String {
         "binance_bot_sqlite_blocking_queue_wait_seconds",
         "Time between submitting a SQLite job and a blocking worker starting it.",
     );
+    EXCHANGE_REST_LATENCY.render(
+        &mut out,
+        "binance_bot_exchange_rest_latency_seconds",
+        "Binance Futures REST request latency.",
+    );
+    render_counter(
+        &mut out,
+        "binance_bot_exchange_rest_events_total",
+        "Binance Futures REST rate-limit and transport/HTTP errors.",
+        &[
+            ("kind=\"rate_limited\"", &EXCHANGE_REST_RATE_LIMITED),
+            ("kind=\"error\"", &EXCHANGE_REST_ERRORS),
+        ],
+    );
     render_counter(
         &mut out,
         "binance_bot_websocket_reconnects_total",
@@ -119,6 +189,17 @@ pub(crate) fn render() -> String {
         &[
             ("stream=\"market\"", &MARKET_WS_RECONNECTS),
             ("stream=\"user_data\"", &USER_DATA_WS_RECONNECTS),
+            ("stream=\"kline\"", &KLINE_WS_RECONNECTS),
+        ],
+    );
+    render_gauge(
+        &mut out,
+        "binance_bot_websocket_connected",
+        "Active connected Binance WebSocket sessions by stream type.",
+        &[
+            ("stream=\"market\"", &MARKET_WS_CONNECTED),
+            ("stream=\"user_data\"", &USER_DATA_WS_CONNECTED),
+            ("stream=\"kline\"", &KLINE_WS_CONNECTED),
         ],
     );
     render_counter(
@@ -129,6 +210,15 @@ pub(crate) fn render() -> String {
             ("kind=\"open_orders\"", &ORDER_RECONCILIATION_FAILURES),
             ("kind=\"position\"", &POSITION_SYNC_FAILURES),
             ("kind=\"account\"", &ACCOUNT_SYNC_FAILURES),
+        ],
+    );
+    render_counter(
+        &mut out,
+        "binance_bot_notification_failures_total",
+        "Failed notification delivery attempts after retries.",
+        &[
+            ("channel=\"telegram\"", &NOTIFICATION_FAILURES_TELEGRAM),
+            ("channel=\"ntfy\"", &NOTIFICATION_FAILURES_NTFY),
         ],
     );
     render_counter(

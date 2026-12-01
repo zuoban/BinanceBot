@@ -374,11 +374,13 @@ impl BinanceFuturesClient {
         if let Some(api_key) = &self.api_key_header {
             request = request.header("X-MBX-APIKEY", api_key.clone());
         }
-        let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+        let started = Instant::now();
+        let debug_enabled = tracing::enabled!(tracing::Level::DEBUG);
         let request = match request.build() {
             Ok(request) => request,
             Err(error) => {
-                if let Some(started) = started {
+                crate::metrics::EXCHANGE_REST_ERRORS.inc();
+                if debug_enabled {
                     debug!(
                         stage = "build",
                         result = "error",
@@ -391,19 +393,32 @@ impl BinanceFuturesClient {
         };
         // Only retain the path, never the signed query or the full URL.
         let request_info =
-            started.map(|_| (request.method().clone(), request.url().path().to_owned()));
+            debug_enabled.then(|| (request.method().clone(), request.url().path().to_owned()));
         let response = self.client.execute(request).await;
-        if let (Some(started), Some((method, path))) = (started, request_info) {
+        let elapsed = started.elapsed();
+        crate::metrics::EXCHANGE_REST_LATENCY.observe(elapsed);
+        if let Some((method, path)) = request_info {
             match &response {
                 Ok(response) => {
-                    debug!(%method, %path, status = response.status().as_u16(), result = if response.status().is_success() { "success" } else { "http_error" }, elapsed_ms = started.elapsed().as_millis() as u64, "Exchange request finished")
+                    debug!(%method, %path, status = response.status().as_u16(), result = if response.status().is_success() { "success" } else { "http_error" }, elapsed_ms = elapsed.as_millis() as u64, "Exchange request finished")
                 }
                 Err(_) => {
-                    debug!(%method, %path, result = "transport_error", elapsed_ms = started.elapsed().as_millis() as u64, "Exchange request finished")
+                    debug!(%method, %path, result = "transport_error", elapsed_ms = elapsed.as_millis() as u64, "Exchange request finished")
                 }
             }
         }
-        let response = response.map_err(reqwest::Error::without_url)?;
+        let response = match response {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    crate::metrics::EXCHANGE_REST_ERRORS.inc();
+                }
+                resp
+            }
+            Err(error) => {
+                crate::metrics::EXCHANGE_REST_ERRORS.inc();
+                return Err(error.without_url());
+            }
+        };
         self.limiter.observe(
             &self.base_url,
             self.rate_account_key,
@@ -441,15 +456,31 @@ impl BinanceFuturesClient {
         Ok(self.signed_url_fmt(path, query))
     }
 
-    pub(super) async fn get_signed_json_url<T: serde::de::DeserializeOwned>(
+    pub(super) async fn get_signed_json<T: serde::de::DeserializeOwned>(
         &self,
-        url: &str,
+        weight: u64,
+        class: RequestClass,
+        path: &str,
+        query: &str,
         context: &str,
     ) -> Result<T> {
-        let resp = self
-            .ensure_signed_success(self.send(self.client.get(url)).await?, context)
-            .await?;
-        read_bounded_json(resp, 8 * 1024 * 1024).await
+        for attempt in 0..2 {
+            let url = self.prepare_signed_get_url(weight, class, path, format_args!("{query}"))?;
+            let resp = self.send(self.client.get(&url)).await?;
+            if resp.status().is_success() {
+                return read_bounded_json(resp, 8 * 1024 * 1024).await;
+            }
+            let status = resp.status();
+            let body = read_bounded_error_body(resp).await?;
+            if attempt == 0 && is_invalid_timestamp_body(&body) {
+                self.maybe_resync_on_invalid_timestamp(&body).await;
+                continue;
+            }
+            return Err(self
+                .signed_error_from_body(status, &body, Some(context))
+                .await);
+        }
+        unreachable!("signed GET retry loop always returns on attempt 1")
     }
 }
 

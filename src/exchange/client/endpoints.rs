@@ -223,13 +223,15 @@ impl BinanceFuturesClient {
         symbol: &str,
         order_id: i64,
     ) -> Result<BinanceOrderResponse> {
-        let url = self.prepare_signed_get_url(
+        let query = format!("symbol={}&orderId={}", symbol, order_id);
+        self.get_signed_json(
             1,
             RequestClass::Critical,
             "/fapi/v1/order",
-            format_args!("symbol={}&orderId={}", symbol, order_id),
-        )?;
-        self.get_signed_json_url(&url, "Failed to get order").await
+            &query,
+            "Failed to get order",
+        )
+        .await
     }
 
     /// Resolve a persisted client order ID after a restart.
@@ -500,19 +502,19 @@ impl BinanceFuturesClient {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn get_open_algo_orders(
         &self,
         symbol: &str,
     ) -> Result<Vec<BinanceAlgoOrderResponse>> {
-        let url = self.prepare_signed_get_url(
+        let query = format!("symbol={}", symbol);
+        self.get_signed_json(
             1,
             RequestClass::Critical,
             "/fapi/v1/openAlgoOrders",
-            format_args!("symbol={}", symbol),
-        )?;
-        self.get_signed_json_url(&url, "Failed to get open algo orders")
-            .await
+            &query,
+            "Failed to get open algo orders",
+        )
+        .await
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -637,6 +639,10 @@ impl BinanceFuturesClient {
         order_id: Option<i64>,
         client_order_id: Option<&str>,
     ) -> Result<BinanceOrderResponse> {
+        anyhow::ensure!(
+            order_id.is_some() || client_order_id.is_some(),
+            "cancel_order requires order_id or client_order_id"
+        );
         if order_id.is_none() {
             if let Some(cid) = client_order_id {
                 anyhow::ensure!(is_valid_client_order_id(cid), "Invalid client_order_id");
@@ -654,7 +660,7 @@ impl BinanceFuturesClient {
                 format_args!("symbol={}&origClientOrderId={}", symbol, cid),
             )
         } else {
-            self.signed_url_fmt("/fapi/v1/order", format_args!("symbol={}", symbol))
+            unreachable!("validated order_id or client_order_id above")
         };
 
         let resp = self
@@ -798,7 +804,7 @@ impl BinanceFuturesClient {
 
     /// Create a user data stream listenKey (`POST /fapi/v1/listenKey`).
     pub(crate) async fn create_listen_key(&self) -> Result<String> {
-        self.reserve(1, RequestClass::Normal)?;
+        self.reserve(1, RequestClass::Critical)?;
         let url = format!("{}/fapi/v1/listenKey", self.base_url);
         let resp = checked_response(self.send(self.client.post(&url)).await?).await?;
         let parsed: BinanceListenKeyResponse = read_bounded_json(resp, 16 * 1024).await?;
@@ -812,7 +818,7 @@ impl BinanceFuturesClient {
     /// Keepalive an active user data stream listenKey (`PUT /fapi/v1/listenKey`).
     pub(crate) async fn keepalive_listen_key(&self, listen_key: &str) -> Result<()> {
         anyhow::ensure!(is_valid_listen_key(listen_key), "Invalid listenKey");
-        self.reserve(1, RequestClass::Normal)?;
+        self.reserve(1, RequestClass::Critical)?;
         let url = format!("{}/fapi/v1/listenKey", self.base_url);
         let req = self.client.put(&url).query(&[("listenKey", listen_key)]);
         let _ = checked_response(self.send(req).await?).await?;
@@ -841,10 +847,14 @@ impl BinanceFuturesClient {
     }
 
     async fn get_position_mode_with_class(&self, class: RequestClass) -> Result<bool> {
-        let url =
-            self.prepare_signed_get_url(30, class, "/fapi/v1/positionSide/dual", format_args!(""))?;
         let resp: BinancePositionModeResponse = self
-            .get_signed_json_url(&url, "Failed to get position mode")
+            .get_signed_json(
+                30,
+                class,
+                "/fapi/v1/positionSide/dual",
+                "",
+                "Failed to get position mode",
+            )
             .await?;
         Ok(resp.dual_side_position)
     }
@@ -908,28 +918,29 @@ impl BinanceFuturesClient {
         symbol: &str,
         class: RequestClass,
     ) -> Result<HedgeSymbolPositions> {
-        let url = self.prepare_signed_get_url(
-            5,
-            class,
-            "/fapi/v2/positionRisk",
-            format_args!("symbol={}", symbol),
-        )?;
+        let query = format!("symbol={}", symbol);
         let positions: Vec<BinancePositionRisk> = self
-            .get_signed_json_url(&url, "Failed to get position risk")
+            .get_signed_json(
+                5,
+                class,
+                "/fapi/v2/positionRisk",
+                &query,
+                "Failed to get position risk",
+            )
             .await?;
         hedge_positions(positions, symbol)
     }
 
     /// Fetch position risk for all symbols on the account.
     pub(crate) async fn get_all_positions(&self) -> Result<Vec<BinancePositionRisk>> {
-        let url = self.prepare_signed_get_url(
+        self.get_signed_json(
             5,
             RequestClass::Normal,
             "/fapi/v2/positionRisk",
-            format_args!(""),
-        )?;
-        self.get_signed_json_url(&url, "Failed to get position risk")
-            .await
+            "",
+            "Failed to get position risk",
+        )
+        .await
     }
 
     /// Fetch account balance summary
@@ -945,9 +956,14 @@ impl BinanceFuturesClient {
         &self,
         class: RequestClass,
     ) -> Result<BinanceAccountInfoResponse> {
-        let url = self.prepare_signed_get_url(5, class, "/fapi/v2/account", format_args!(""))?;
-        self.get_signed_json_url(&url, "Failed to get account info")
-            .await
+        self.get_signed_json(
+            5,
+            class,
+            "/fapi/v2/account",
+            "",
+            "Failed to get account info",
+        )
+        .await
     }
 }
 

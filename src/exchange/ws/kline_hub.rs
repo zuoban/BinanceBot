@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::{
     send_ws_pong, upstream_ws_config, WS_CONNECT_TIMEOUT, WS_PONG_WRITE_TIMEOUT,
     WS_READ_IDLE_TIMEOUT,
@@ -235,6 +233,30 @@ impl HubInner {
                     wait.notified().await;
                     continue;
                 }
+                struct WarmupInFlightGuard<'a> {
+                    hub: &'a HubInner,
+                    key: KlineSubscriptionKey,
+                    active: bool,
+                }
+                impl Drop for WarmupInFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.active {
+                            return;
+                        }
+                        let mut state = self.hub.state.lock_unpoisoned();
+                        if let Some(bucket) = state.buckets.get_mut(&self.key) {
+                            bucket.warmup_in_flight = false;
+                            let wait = Arc::clone(&bucket.warmup_wait);
+                            drop(state);
+                            wait.notify_waiters();
+                        }
+                    }
+                }
+                let mut warmup_guard = WarmupInFlightGuard {
+                    hub: self,
+                    key: key.clone(),
+                    active: true,
+                };
                 let _permit = self
                     .warmup_semaphore
                     .acquire()
@@ -245,6 +267,7 @@ impl HubInner {
                     .get_klines(&key.symbol, &key.interval, fetch_limit, None)
                     .await;
                 let mut state = self.state.lock_unpoisoned();
+                warmup_guard.active = false;
                 if let Some(bucket) = state.buckets.get_mut(key) {
                     bucket.warmup_in_flight = false;
                     let wait = Arc::clone(&bucket.warmup_wait);
@@ -272,10 +295,12 @@ impl HubInner {
                             }
                             bucket.warmed = true;
                             let snapshot = bucket.ring.iter().cloned().collect();
+                            drop(state);
                             wait.notify_waiters();
                             return Ok(snapshot);
                         }
                         Err(err) => {
+                            drop(state);
                             wait.notify_waiters();
                             return Err(err);
                         }
@@ -284,6 +309,30 @@ impl HubInner {
                 return Ok(Vec::new());
             }
             notify.notified().await;
+        }
+    }
+
+    fn needs_gap_backfill(&self, key: &KlineSubscriptionKey, bar: &KlineBar) -> bool {
+        if !bar.is_closed {
+            return false;
+        }
+        let Some(interval_ms) = kline_interval_duration_ms(&key.interval) else {
+            return false;
+        };
+        let (last_closed, client) = self.last_closed_and_client(key);
+        matches!(
+            (last_closed, client),
+            (Some(prev_open), Some(_)) if bar.open_time_ms > prev_open.saturating_add(interval_ms)
+        )
+    }
+
+    fn ingest_closed_bar_sync(&self, key: &KlineSubscriptionKey, bar: KlineBar) {
+        if !bar.is_closed {
+            return;
+        }
+        let mut state = self.state.lock_unpoisoned();
+        if let Some(bucket) = state.buckets.get_mut(key) {
+            bucket.ingest_closed_bar(bar);
         }
     }
 
@@ -633,12 +682,14 @@ async fn run_kline_worker(inner: Arc<HubInner>, mut notify_rx: watch::Receiver<u
 
         match connection {
             Ok(Ok((ws_stream, _))) => {
+                let _connected =
+                    crate::metrics::ActiveGaugeGuard::enter(&crate::metrics::KLINE_WS_CONNECTED);
                 backoff_secs = 1;
                 let (mut write, mut read) = ws_stream.split();
                 let mut cmd_id = 0u64;
                 let mut active_keys: BTreeSet<KlineSubscriptionKey> = inner.desired_keys();
                 let initial_vec: Vec<_> = active_keys.iter().cloned().collect();
-                if !send_kline_control_batches(
+                if send_kline_control_batches(
                     &mut write,
                     "SUBSCRIBE",
                     &initial_vec,
@@ -647,62 +698,74 @@ async fn run_kline_worker(inner: Arc<HubInner>, mut notify_rx: watch::Receiver<u
                 )
                 .await
                 {
-                    continue 'connect;
-                }
-                loop {
-                    let next_msg = tokio::select! {
-                        msg = tokio::time::timeout(inner.read_timeout, read.next()) => msg,
-                        changed = notify_rx.changed() => {
-                            if changed.is_err() {
-                                inner.state.lock_unpoisoned().worker_running = false;
-                                return;
-                            }
-                            let desired = inner.desired_keys();
-                            if desired.is_empty() {
-                                let mut state = inner.state.lock_unpoisoned();
-                                if state.desired_keys().is_empty() {
-                                    state.worker_running = false;
+                    let mut read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                    loop {
+                        let next_msg = tokio::select! {
+                            msg = read.next() => Some(msg),
+                            _ = tokio::time::sleep_until(read_deadline) => None,
+                            changed = notify_rx.changed() => {
+                                if changed.is_err() {
+                                    inner.state.lock_unpoisoned().worker_running = false;
                                     return;
+                                }
+                                let desired = inner.desired_keys();
+                                if desired.is_empty() {
+                                    let mut state = inner.state.lock_unpoisoned();
+                                    if state.desired_keys().is_empty() {
+                                        state.worker_running = false;
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                let added: Vec<_> = desired.difference(&active_keys).cloned().collect();
+                                let removed: Vec<_> = active_keys.difference(&desired).cloned().collect();
+                                active_keys = desired;
+                                if !send_kline_control_batches(&mut write, "SUBSCRIBE", &added, &mut cmd_id, &ws_url).await
+                                    || !send_kline_control_batches(&mut write, "UNSUBSCRIBE", &removed, &mut cmd_id, &ws_url).await
+                                {
+                                    break;
                                 }
                                 continue;
                             }
-                            let added: Vec<_> = desired.difference(&active_keys).cloned().collect();
-                            let removed: Vec<_> = active_keys.difference(&desired).cloned().collect();
-                            active_keys = desired;
-                            if !send_kline_control_batches(&mut write, "SUBSCRIBE", &added, &mut cmd_id, &ws_url).await
-                                || !send_kline_control_batches(&mut write, "UNSUBSCRIBE", &removed, &mut cmd_id, &ws_url).await
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    match next_msg {
-                        Ok(Some(Ok(Message::Ping(payload)))) => {
-                            if !send_ws_pong(&mut write, payload, &ws_url).await {
-                                break;
-                            }
-                        }
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-                        Ok(Some(Ok(msg))) if msg.is_text() => {
-                            if let Ok(text) = msg.to_text() {
-                                if let Some((key, bar)) = parse_kline_ws_message(text) {
-                                    debug!(symbol = %key.symbol, interval = %key.interval, open_time = bar.open_time_ms, closed = bar.is_closed, "Received kline frame");
-                                    inner.process_closed_ws_bar(&key, bar).await;
+                        };
+                        match next_msg {
+                            Some(Some(Ok(Message::Ping(payload)))) => {
+                                read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                                if !send_ws_pong(&mut write, payload, &ws_url).await {
+                                    break;
                                 }
                             }
-                        }
-                        Ok(Some(Ok(_))) => {}
-                        Ok(Some(Err(err))) => {
-                            warn!("Kline WS read error: {err}");
-                            break;
-                        }
-                        Err(_) => {
-                            warn!(
-                                "Kline WS read timed out after {:?}; reconnecting",
-                                inner.read_timeout
-                            );
-                            break;
+                            Some(Some(Ok(Message::Close(_)))) | Some(None) => break,
+                            Some(Some(Ok(msg))) if msg.is_text() => {
+                                read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                                if let Ok(text) = msg.to_text() {
+                                    if let Some((key, bar)) = parse_kline_ws_message(text) {
+                                        debug!(symbol = %key.symbol, interval = %key.interval, open_time = bar.open_time_ms, closed = bar.is_closed, "Received kline frame");
+                                        if inner.needs_gap_backfill(&key, &bar) {
+                                            let inner_clone = Arc::clone(&inner);
+                                            tokio::spawn(async move {
+                                                inner_clone.process_closed_ws_bar(&key, bar).await;
+                                            });
+                                        } else {
+                                            inner.ingest_closed_bar_sync(&key, bar);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Some(Ok(_))) => {
+                                read_deadline = tokio::time::Instant::now() + inner.read_timeout;
+                            }
+                            Some(Some(Err(err))) => {
+                                warn!("Kline WS read error: {err}");
+                                break;
+                            }
+                            None => {
+                                warn!(
+                                    "Kline WS read timed out after {:?}; reconnecting",
+                                    inner.read_timeout
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -714,7 +777,28 @@ async fn run_kline_worker(inner: Arc<HubInner>, mut notify_rx: watch::Receiver<u
                 warn!("Timed out connecting kline WS {ws_url}");
             }
         }
-        sleep(Duration::from_secs(backoff_secs)).await;
+        if inner.desired_keys().is_empty() {
+            continue 'connect;
+        }
+        crate::metrics::KLINE_WS_RECONNECTS.inc();
+        let jitter_ms = rand::random::<u64>() % (backoff_secs * 500 + 1) + backoff_secs * 500;
+        tokio::select! {
+            _ = sleep(Duration::from_millis(jitter_ms)) => {}
+            changed = notify_rx.changed() => {
+                if changed.is_err() {
+                    inner.state.lock_unpoisoned().worker_running = false;
+                    return;
+                }
+                if inner.desired_keys().is_empty() {
+                    let mut state = inner.state.lock_unpoisoned();
+                    if state.desired_keys().is_empty() {
+                        state.worker_running = false;
+                        return;
+                    }
+                }
+                continue 'connect;
+            }
+        }
         backoff_secs = (backoff_secs * 2).min(30);
     }
 }

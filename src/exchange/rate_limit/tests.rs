@@ -390,3 +390,24 @@ fn single_symbol_keeps_the_whole_pnl_budget() {
         )
         .is_err());
 }
+
+#[test]
+fn retry_after_parses_rfc2822_http_date_header() {
+    let limiter = RateLimiter::default();
+    let target = chrono::Utc::now() + chrono::Duration::seconds(90);
+    let date_str = target.to_rfc2822();
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", HeaderValue::from_str(&date_str).unwrap());
+    let before = Instant::now();
+    limiter.observe(
+        "main",
+        [1; 32],
+        StatusCode::from_u16(418).unwrap(),
+        &headers,
+    );
+    let endpoints = limiter.endpoints.lock().unwrap();
+    let until = endpoints["main"].blocked_until.unwrap();
+    let cooldown = until.duration_since(before);
+    assert!(cooldown >= Duration::from_secs(75));
+    assert!(cooldown <= Duration::from_secs(105));
+}
