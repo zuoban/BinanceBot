@@ -6,6 +6,7 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - .cargo/audit.toml
       - frontend/package.json
       - frontend/package-lock.json
       - .github/workflows/security.yml
@@ -14,6 +15,7 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - .cargo/audit.toml
       - frontend/package.json
       - frontend/package-lock.json
       - .github/workflows/security.yml
@@ -38,7 +40,7 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Audit Cargo.lock
-        run: cargo audit --deny warnings
+        run: cargo audit --config .cargo/audit.toml --deny warnings
 
   frontend-audit:
     runs-on: ubuntu-24.04
