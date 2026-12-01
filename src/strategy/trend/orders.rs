@@ -329,15 +329,21 @@ impl TrendTradingEngine {
     }
 
     pub(super) async fn sync_rules_and_position(
-        &self,
+        &mut self,
         symbol: &str,
         leg_scope: PositionLegScope,
         shared: bool,
     ) -> Result<(SymbolRules, PositionInfo, AccountInfo)> {
-        let info = self.client.get_exchange_info(Some(symbol)).await?;
-        let rules = SymbolRules::from_trading_exchange_info(&info, symbol)
-            .map_err(|err| err.into_chinese_error(symbol))?;
-        *self.state.rules.write().await = rules.clone();
+        let rules = if self.rules_loaded_symbol.as_deref() == Some(symbol) && shared {
+            self.state.rules.read().await.clone()
+        } else {
+            let info = self.client.get_exchange_info(Some(symbol)).await?;
+            let parsed = SymbolRules::from_trading_exchange_info(&info, symbol)
+                .map_err(|err| err.into_chinese_error(symbol))?;
+            *self.state.rules.write().await = parsed.clone();
+            self.rules_loaded_symbol = Some(symbol.to_string());
+            parsed
+        };
         let (pos, _) = self
             .core
             .sync_leg_position(&self.client, symbol, leg_scope, shared)

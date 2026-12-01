@@ -711,3 +711,54 @@ async fn live_martingale_waiting_entry_global_limit_and_sl_pnl_sync() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn martingale_global_risk_cancel_clears_flags_and_paper_settle_clears_safety_orders() {
+    use crate::strategy::core::PaperBroker;
+    use crate::strategy::martingale::orders;
+    use crate::telegram::MartingaleRoundOutcome;
+
+    let app_cfg = test_martingale_app_config("SOLUSDC", MartingaleConfig::default(), false);
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let (mut engine, state, _tx) = build_test_engine(app_cfg, Arc::clone(&db), None);
+    engine.initialize().await.unwrap();
+    *state.status.write().await = BotStatus::Running;
+
+    // 1. GlobalRiskCancel clears global_cancel_pending and global_cancel_queued so recovery is not permanently blocked.
+    state.global_cancel_pending.store(true, Ordering::SeqCst);
+    state.global_cancel_queued.store(true, Ordering::SeqCst);
+    engine
+        .handle_control_action(BotControlAction::GlobalRiskCancel)
+        .await;
+    assert!(!state.global_cancel_pending.load(Ordering::SeqCst));
+    assert!(!state.global_cancel_queued.load(Ordering::SeqCst));
+
+    // 2. Paper WaitingEntry restart clears stale base client_order_id instead of deadlocking.
+    engine.rt.phase = MartingalePhase::WaitingEntry;
+    engine.rt.active_base_client_order_id = Some("mb_stale_123".into());
+    let rules = state.rules.read().await.clone();
+    engine.rehydrate_paper_orders("SOLUSDC", &rules).await;
+    assert!(engine.rt.active_base_client_order_id.is_none());
+
+    // 3. Paper settle_round clears remaining unfilled safety orders from active_orders.
+    engine.rt.phase = MartingalePhase::ActiveRound;
+    let mut ord = orders::grid_direction_for_limit_order(
+        "SOLUSDC",
+        "ms_1_test",
+        crate::types::OrderSide::Buy,
+        dec!(95),
+        dec!(1),
+        None,
+        crate::types::OrderPurpose::Grid,
+        "安全单 #1".into(),
+    );
+    PaperBroker::insert_order(&state, &mut ord).await;
+    assert_eq!(state.active_orders.read().await.len(), 1);
+    engine
+        .settle_round("SOLUSDC", true, MartingaleRoundOutcome::TakeProfit, dec!(5))
+        .await;
+    assert!(
+        state.active_orders.read().await.is_empty(),
+        "settle_round in Paper mode must clear leftover safety orders"
+    );
+}

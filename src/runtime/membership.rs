@@ -110,7 +110,12 @@ impl TradingRuntime {
                     ))
                 }
             })?;
-        SymbolRules::parse_and_validate_interval(&info, symbol, config.grid.grid_interval)
+        if config.strategy_type() == crate::config::StrategyType::Grid {
+            SymbolRules::parse_and_validate_interval(&info, symbol, config.grid.grid_interval)
+        } else {
+            SymbolRules::from_trading_exchange_info(&info, symbol)
+                .map_err(|err| err.into_chinese_error(symbol))
+        }
     }
 
     async fn rollback_failed_add_strategy(

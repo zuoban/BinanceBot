@@ -14,7 +14,8 @@ use crate::exchange::ws::{KlineStreamHub, KlineSubscription, UserDataScope};
 use crate::exchange::{BinanceAlgoOrderResponse, BinanceOrderResponse};
 use crate::server::state::AppState;
 use crate::strategy::core::{
-    ExecutionContext, HedgeModeCheckResult, PaperBroker, PaperStopOrder, RiskGuardEvaluator,
+    ExecutionContext, HedgeModeCheckResult, PaperBroker, PaperStopOrder, PnlReconciler,
+    RiskGuardEvaluator,
 };
 use crate::strategy::indicators::{Ema, Rsi};
 use crate::strategy::precision::SymbolRules;
@@ -42,10 +43,6 @@ pub struct MartingaleTradingEngine {
     state: Arc<AppState>,
     client: Arc<BinanceFuturesClient>,
     account_cache: Arc<AccountCache>,
-    #[allow(dead_code)]
-    position_cache: Arc<PositionCache>,
-    #[allow(dead_code)]
-    market_cache: Arc<MarketCache>,
     kline_hub: Option<Arc<KlineStreamHub>>,
     action_rx: mpsc::Receiver<BotControlAction>,
     ticker_rx: broadcast::Receiver<TickerInfo>,
@@ -58,7 +55,11 @@ pub struct MartingaleTradingEngine {
     trend_ema: Option<Ema>,
     rt: state::MartingalePersistedState,
     paper_stop_order: Option<PaperStopOrder>,
+    pnl_reconciler: PnlReconciler,
+    rules_loaded_symbol: Option<String>,
+    last_tick_persist_at: Option<std::time::Instant>,
     sync_interval_secs: u64,
+    sync_interval_changed: bool,
     closing_in_flight: bool,
 }
 
@@ -115,8 +116,6 @@ impl MartingaleTradingEngine {
             state,
             client,
             account_cache,
-            position_cache,
-            market_cache,
             kline_hub,
             action_rx,
             ticker_rx,
@@ -129,7 +128,11 @@ impl MartingaleTradingEngine {
             trend_ema: None,
             rt: state::MartingalePersistedState::new(initial_cfg),
             paper_stop_order: None,
+            pnl_reconciler: PnlReconciler::default(),
+            rules_loaded_symbol: None,
+            last_tick_persist_at: None,
             sync_interval_secs,
+            sync_interval_changed: false,
             closing_in_flight: false,
         }
     }
@@ -279,6 +282,9 @@ impl MartingaleTradingEngine {
         }
 
         // Live startup reconciliation
+        if let Err(err) = self.client.sync_server_time().await {
+            warn!(%symbol, %err, "马丁启动同步币安服务器时间失败，继续初始化");
+        }
         match self.core.verify_hedge_mode(&self.client, true, true).await {
             HedgeModeCheckResult::Verified => {}
             HedgeModeCheckResult::NotHedgeMode => {
@@ -376,6 +382,11 @@ impl MartingaleTradingEngine {
                             "硬止损",
                         )
                         .await;
+                    } else if self.rt.phase == MartingalePhase::ActiveRound
+                        && *self.state.status.read().await == BotStatus::Running
+                    {
+                        // Restore TP and safety orders that may have been canceled during graceful shutdown.
+                        self.replenish_safety_and_tp(&symbol, &rules, false).await;
                     }
                 }
             }
@@ -390,6 +401,10 @@ impl MartingaleTradingEngine {
                 }
             }
         }
+        self.state
+            .global_position_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.check_global_position_limit().await;
         self.setup_kline_subscription().await;
         self.persist_runtime_state().await;
         Ok(())
@@ -476,13 +491,60 @@ impl MartingaleTradingEngine {
                         let _ = self
                             .cancel_open_orders_matching(symbol, false, false, |_| true)
                             .await;
-                        self.settle_round(
-                            symbol,
-                            false,
-                            MartingaleRoundOutcome::StopLoss,
-                            Decimal::ZERO,
-                        )
-                        .await;
+                        let exit_price = algo
+                            .actual_price
+                            .filter(|p| *p > Decimal::ZERO)
+                            .or(self.rt.avg_entry_price)
+                            .unwrap_or(Decimal::ONE);
+                        let qty = self.rt.position_qty;
+                        let est_pnl = if qty > Decimal::ZERO {
+                            self.estimate_round_net_pnl_before_close(exit_price, qty, dec!(0.0005))
+                        } else {
+                            self.rt.round_realized_pnl - self.rt.round_fees
+                        };
+                        if qty > Decimal::ZERO {
+                            let direction = self.rt.active_round_config.direction;
+                            let close_side = direction.closing_side();
+                            if let Some(oid) = algo
+                                .actual_order_id
+                                .as_deref()
+                                .and_then(|s| s.parse::<i64>().ok())
+                            {
+                                self.pnl_reconciler.record_order_id(sl_cid.clone(), oid);
+                            }
+                            let trade = TradeRecord {
+                                strategy_id: Some(self.state.strategy_id().to_string()),
+                                strategy_type: Some(StrategyType::Martingale),
+                                position_side: Some(direction.leg_str().to_string()),
+                                trade_id: format!("live_algo_{}_{}", algo.algo_id, sl_cid),
+                                symbol: symbol.to_string(),
+                                mode: TradingMode::Live,
+                                side: close_side,
+                                price: exit_price,
+                                quantity: qty,
+                                amount_usdc: exit_price.saturating_mul(qty),
+                                realized_pnl: Decimal::ZERO,
+                                commission: Decimal::ZERO,
+                                commission_asset: None,
+                                pnl_verified: false,
+                                is_maker: false,
+                                timestamp: Utc::now(),
+                                note: "离线硬止损".to_string(),
+                                client_order_id: sl_cid.clone(),
+                            };
+                            let _ = self
+                                .state
+                                .record_trade_with_paper_state(
+                                    trade,
+                                    Some(est_pnl),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                        }
+                        self.settle_round(symbol, false, MartingaleRoundOutcome::StopLoss, est_pnl)
+                            .await;
                         return true;
                     }
                 }
@@ -492,6 +554,14 @@ impl MartingaleTradingEngine {
     }
 
     async fn rehydrate_paper_orders(&mut self, symbol: &str, rules: &SymbolRules) {
+        if self.rt.phase == MartingalePhase::WaitingEntry {
+            if self.rt.active_base_client_order_id.is_some() {
+                // Resting paper limit base order was not persisted in active_orders;
+                // clear stale ID so next tick can evaluate and re-open cleanly without deadlocking.
+                self.rt.active_base_client_order_id = None;
+            }
+            return;
+        }
         if !matches!(
             self.rt.phase,
             MartingalePhase::ActiveRound | MartingalePhase::TrailingTakeProfit
@@ -556,8 +626,10 @@ impl MartingaleTradingEngine {
         sync_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            if self.state.is_shutting_down() {
-                break;
+            if self.sync_interval_changed {
+                self.sync_interval_changed = false;
+                sync_timer = interval(Duration::from_secs(self.sync_interval_secs.max(1)));
+                sync_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             }
             tokio::select! {
                 biased;
@@ -565,7 +637,7 @@ impl MartingaleTradingEngine {
                     let Some(action) = action else { break; };
                     let shutdown = matches!(action, BotControlAction::Shutdown { .. });
                     self.handle_control_action(action).await;
-                    if shutdown || self.state.is_shutting_down() {
+                    if shutdown {
                         break;
                     }
                 }
@@ -904,7 +976,7 @@ impl MartingaleTradingEngine {
                     return;
                 }
             }
-            self.persist_runtime_state().await;
+            self.persist_runtime_state_throttled().await;
             return;
         }
 
@@ -975,6 +1047,7 @@ impl MartingaleTradingEngine {
             }
         }
         if self.rt.phase == MartingalePhase::TrailingTakeProfit {
+            let prev_extreme = self.rt.trailing_extreme_price;
             self.update_trailing_peak(mark_price);
             if let (Some(extreme), Some(callback)) = (
                 self.rt.trailing_extreme_price,
@@ -990,7 +1063,9 @@ impl MartingaleTradingEngine {
                     return;
                 }
             }
-            self.persist_runtime_state().await;
+            if self.rt.trailing_extreme_price != prev_extreme {
+                self.persist_runtime_state_throttled().await;
+            }
         } else if self.rt.phase == MartingalePhase::Idle
             && self.rt.active_base_client_order_id.is_none()
         {
@@ -1006,6 +1081,18 @@ impl MartingaleTradingEngine {
         {
             self.try_open_round().await;
         }
+    }
+
+    async fn persist_runtime_state_throttled(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .last_tick_persist_at
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_tick_persist_at = Some(now);
+        self.persist_runtime_state().await;
     }
 
     fn update_trailing_peak(&mut self, mark_price: Decimal) {
@@ -1263,7 +1350,7 @@ impl MartingaleTradingEngine {
             };
             let price_str = rules.format_price(price);
             let qty_str = rules.format_quantity(qty);
-            let (res, _) = self
+            let (res, fill_guard) = self
                 .core
                 .submit_limit_order(
                     &self.client,
@@ -1282,6 +1369,13 @@ impl MartingaleTradingEngine {
                     |_| false,
                 )
                 .await;
+            if let Some(mut fg) = fill_guard {
+                let _ = self
+                    .core
+                    .sync_leg_position(&self.client, &symbol, cfg.leg_scope(), false)
+                    .await;
+                fg.resolve();
+            }
             match res {
                 Ok(resp) if resp.status == "FILLED" && resp.executed_qty > Decimal::ZERO => {
                     let fill_price = execution_price(&resp, price);
@@ -1467,7 +1561,7 @@ impl MartingaleTradingEngine {
                             };
                             let price_str = rules.format_price(plan.price);
                             let qty_str = rules.format_quantity(plan.quantity);
-                            let (res, _) = self
+                            let (res, fill_guard) = self
                                 .core
                                 .submit_limit_order(
                                     &self.client,
@@ -1486,6 +1580,18 @@ impl MartingaleTradingEngine {
                                     |_| false,
                                 )
                                 .await;
+                            if let Some(mut fg) = fill_guard {
+                                let _ = self
+                                    .core
+                                    .sync_leg_position(
+                                        &self.client,
+                                        symbol,
+                                        cfg.direction.into(),
+                                        false,
+                                    )
+                                    .await;
+                                fg.resolve();
+                            }
                             match res {
                                 Ok(resp) => {
                                     let mut ord = grid_direction_for_limit_order(
@@ -1603,7 +1709,7 @@ impl MartingaleTradingEngine {
         };
         let price_str = rules.format_price(tp_price);
         let qty_str = rules.format_quantity(qty);
-        let (res, _) = self
+        let (res, fill_guard) = self
             .core
             .submit_limit_order(
                 &self.client,
@@ -1622,6 +1728,18 @@ impl MartingaleTradingEngine {
                 |_| false,
             )
             .await;
+        if let Some(mut fg) = fill_guard {
+            let _ = self
+                .core
+                .sync_leg_position(
+                    &self.client,
+                    symbol,
+                    self.rt.active_round_config.direction.into(),
+                    false,
+                )
+                .await;
+            fg.resolve();
+        }
         match res {
             Ok(resp) if resp.status == "FILLED" && resp.executed_qty > Decimal::ZERO => {
                 self.handle_live_closing_order(
@@ -1680,19 +1798,27 @@ impl MartingaleTradingEngine {
         let Ok((rules, pos, _)) = self.sync_rules_and_leg_position(&symbol, leg, true).await else {
             return;
         };
+        self.state
+            .global_position_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.state.check_global_position_limit().await;
+        self.pnl_reconciler
+            .reconcile_unverified_trades(&self.state, &self.client)
+            .await;
         let Ok(open_orders) = self.client.get_open_orders_for_periodic_sync(&symbol).await else {
             return;
         };
         let leg_open = ExecutionContext::filter_open_orders_for_leg(open_orders, leg);
-        let open_algos: Vec<_> = self
-            .client
-            .get_open_algo_orders(&symbol)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|a| a.matches_leg(leg))
-            .collect();
+        let open_algos_res = self.client.get_open_algo_orders(&symbol).await;
+        let open_algos: Vec<_> = open_algos_res
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .filter(|a| a.matches_leg(leg))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Check tracked base / safety / TP orders that disappeared from open_orders
         if let Some(base_cid) = self.rt.active_base_client_order_id.clone() {
@@ -1702,7 +1828,7 @@ impl MartingaleTradingEngine {
                     .lookup_order_by_client_id(&symbol, &base_cid)
                     .await
                 {
-                    if ord.status == "FILLED" && ord.executed_qty > Decimal::ZERO {
+                    if ord.is_terminal() && ord.executed_qty > Decimal::ZERO {
                         self.rt.active_base_client_order_id = None;
                         self.state.active_orders.write().await.remove(&base_cid);
                         let p = execution_price(&ord, pos.entry_price);
@@ -1735,7 +1861,7 @@ impl MartingaleTradingEngine {
                     .lookup_order_by_client_id(&symbol, &tp_cid)
                     .await
                 {
-                    if ord.status == "FILLED" && ord.executed_qty > Decimal::ZERO {
+                    if ord.is_terminal() && ord.executed_qty > Decimal::ZERO {
                         self.handle_live_closing_order(
                             &symbol,
                             ord,
@@ -1744,6 +1870,17 @@ impl MartingaleTradingEngine {
                         )
                         .await;
                         return;
+                    } else if ord.is_terminal() {
+                        // Fixed TP order was canceled or expired externally; clear and replenish.
+                        self.rt.active_tp_client_order_id = None;
+                        self.state.active_orders.write().await.remove(&tp_cid);
+                        if self.rt.phase == MartingalePhase::ActiveRound
+                            && !pos.size.is_zero()
+                            && *self.state.status.read().await == BotStatus::Running
+                        {
+                            self.replace_take_profit_order(&symbol, &rules, false).await;
+                            self.persist_runtime_state().await;
+                        }
                     }
                 }
             }
@@ -1754,9 +1891,10 @@ impl MartingaleTradingEngine {
             MartingalePhase::ActiveRound | MartingalePhase::TrailingTakeProfit
         ) {
             if let Some(sl_cid) = self.rt.active_stop_client_algo_id.clone() {
-                if !open_algos
-                    .iter()
-                    .any(|a| a.client_algo_id == sl_cid && a.is_open())
+                if open_algos_res.is_ok()
+                    && !open_algos
+                        .iter()
+                        .any(|a| a.client_algo_id == sl_cid && a.is_open())
                 {
                     if let Ok(Some(algo)) = self
                         .client
@@ -1789,6 +1927,13 @@ impl MartingaleTradingEngine {
                             if qty > Decimal::ZERO {
                                 let direction = self.rt.active_round_config.direction;
                                 let close_side = direction.closing_side();
+                                if let Some(oid) = algo
+                                    .actual_order_id
+                                    .as_deref()
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                {
+                                    self.pnl_reconciler.record_order_id(sl_cid.clone(), oid);
+                                }
                                 let trade = TradeRecord {
                                     strategy_id: Some(self.state.strategy_id().to_string()),
                                     strategy_type: Some(StrategyType::Martingale),
@@ -1828,9 +1973,48 @@ impl MartingaleTradingEngine {
                             )
                             .await;
                             return;
+                        } else if !algo.is_open() && !pos.size.is_zero() {
+                            // Hard SL was externally canceled/expired; re-place immediately.
+                            self.rt.active_stop_algo_id = None;
+                            self.rt.active_stop_client_algo_id = None;
+                            let mark = self
+                                .resolve_mark_price(&symbol)
+                                .await
+                                .unwrap_or(pos.mark_price);
+                            if let Ok(Some(fallback_order)) = self
+                                .ensure_live_algo_sl_present(&symbol, &rules, mark, &open_algos)
+                                .await
+                            {
+                                self.handle_live_closing_order(
+                                    &symbol,
+                                    fallback_order,
+                                    MartingaleRoundOutcome::StopLoss,
+                                    "硬止损",
+                                )
+                                .await;
+                                return;
+                            }
+                            self.persist_runtime_state().await;
                         }
                     }
                 }
+            }
+
+            // Detect external liquidation or manual position closure while in an active round.
+            if pos.size.is_zero() {
+                let _ = self
+                    .cancel_open_orders_matching(&symbol, false, true, |_| true)
+                    .await;
+                let _ = self.state.pause_trading().await;
+                self.state
+                    .add_log(
+                        "WARN",
+                        format!("检测到 {symbol} 交易所持仓已归零（外部平仓或强平），已撤除残留挂单并暂停等待核对"),
+                    )
+                    .await;
+                self.rt.reset_for_next_round();
+                self.persist_runtime_state().await;
+                return;
             }
 
             let filled_safeties: Vec<(usize, String)> = self
@@ -1843,7 +2027,7 @@ impl MartingaleTradingEngine {
             let mut safety_changed = false;
             for (idx, cid) in filled_safeties {
                 if let Ok(Some(ord)) = self.client.lookup_order_by_client_id(&symbol, &cid).await {
-                    if ord.status == "FILLED" && ord.executed_qty > Decimal::ZERO {
+                    if ord.is_terminal() && ord.executed_qty > Decimal::ZERO {
                         self.rt.active_safety_client_order_ids.remove(&idx);
                         self.state.active_orders.write().await.remove(&cid);
                         let p = execution_price(&ord, pos.entry_price);
@@ -1873,7 +2057,7 @@ impl MartingaleTradingEngine {
     }
 
     async fn record_live_trade_from_response(
-        &self,
+        &mut self,
         resp: &BinanceOrderResponse,
         price: Decimal,
         qty: Decimal,
@@ -1882,6 +2066,15 @@ impl MartingaleTradingEngine {
         cycle_profit: Option<Decimal>,
     ) {
         let direction = self.rt.active_round_config.direction;
+        if resp.order_id > 0 {
+            self.pnl_reconciler
+                .record_order_id(resp.client_order_id.clone(), resp.order_id);
+        }
+        if cycle_profit.is_none() {
+            let est_fee_rate = if is_maker { dec!(0.0002) } else { dec!(0.0005) };
+            let est_fee = price.saturating_mul(qty).saturating_mul(est_fee_rate);
+            self.rt.round_fees = self.rt.round_fees.saturating_add(est_fee);
+        }
         let trade = TradeRecord {
             strategy_id: Some(self.state.strategy_id().to_string()),
             strategy_type: Some(StrategyType::Martingale),
@@ -2034,6 +2227,7 @@ impl MartingaleTradingEngine {
         }
         if is_paper {
             self.paper_stop_order = None;
+            self.state.active_orders.write().await.clear();
         }
         if cfg_changed_for_kline {
             self.setup_kline_subscription().await;
@@ -2102,11 +2296,15 @@ impl MartingaleTradingEngine {
                     let cfg = self.state.config.read().await;
                     (cfg.exchange.symbol.clone(), cfg.exchange.is_paper())
                 };
-                self.cancel_open_orders_matching(&symbol, is_paper, removing, |cid| {
-                    removing || !cid.starts_with("msl_")
-                })
-                .await;
+                let cancel_ok = self
+                    .cancel_open_orders_matching(&symbol, is_paper, removing, |cid| {
+                        removing || !cid.starts_with("msl_")
+                    })
+                    .await;
                 self.persist_runtime_state().await;
+                if cancel_ok && paused.is_ok() {
+                    let _ = self.state.commit_shutdown_recovery().await;
+                }
                 let _ = reply.send(paused.map_err(|e| e.to_string()));
             }
             BotControlAction::Pause
@@ -2114,6 +2312,7 @@ impl MartingaleTradingEngine {
             | BotControlAction::CancelAll
             | BotControlAction::CancelAllAlreadyPersisted
             | BotControlAction::GlobalRiskCancel => {
+                let is_global_risk = matches!(action, BotControlAction::GlobalRiskCancel);
                 let (symbol, is_paper) = {
                     let cfg = self.state.config.read().await;
                     (cfg.exchange.symbol.clone(), cfg.exchange.is_paper())
@@ -2124,18 +2323,31 @@ impl MartingaleTradingEngine {
                 ) {
                     let _ = self.state.pause_trading().await;
                 }
-                // Keep TP & hard STOP_MARKET on exchange when paused in an active round; only cancel opening safety orders on CancelAll/Pause? Wait:
-                // CancelAll cancels all non-stop orders (or safety orders + TP), Pause cancels safety orders so no unintended fill deepens risk while paused.
                 let cancel_tp = matches!(
                     action,
                     BotControlAction::CancelAll | BotControlAction::CancelAllAlreadyPersisted
                 );
-                self.cancel_open_orders_matching(&symbol, is_paper, false, |cid| {
-                    is_safety_client_id(cid)
-                        || cid.starts_with("mb_")
-                        || (cancel_tp && cid.starts_with("mtp_"))
-                })
-                .await;
+                let cancel_ok = self
+                    .cancel_open_orders_matching(&symbol, is_paper, false, |cid| {
+                        is_safety_client_id(cid)
+                            || cid.starts_with("mb_")
+                            || (cancel_tp && cid.starts_with("mtp_"))
+                    })
+                    .await;
+                if is_global_risk {
+                    if cancel_ok {
+                        self.state
+                            .global_cancel_pending
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        self.state
+                            .add_log("ERROR", "马丁全局风控撤单未完成，将继续重试")
+                            .await;
+                    }
+                    self.state
+                        .global_cancel_queued
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.persist_runtime_state().await;
             }
             BotControlAction::Resume {
@@ -2270,9 +2482,56 @@ impl MartingaleTradingEngine {
             .martingale_config()
             .cloned()
             .ok_or_else(|| "缺少马丁格尔配置".to_string())?;
+        let prev_cfg = self.state.config.read().await.clone();
+        let mode_changed = prev_cfg.exchange.is_paper() != config.exchange.is_paper();
+        let symbol_changed = prev_cfg.exchange.symbol != config.exchange.symbol;
+        let credentials_changed = prev_cfg.exchange.api_key != config.exchange.api_key
+            || prev_cfg.exchange.api_secret != config.exchange.api_secret
+            || prev_cfg.exchange.recv_window != config.exchange.recv_window;
+        if (mode_changed || symbol_changed) && self.rt.position_qty > Decimal::ZERO {
+            return Err(
+                "马丁策略持仓轮次进行中，禁止切换交易对或模拟/实盘模式，请先结清本轮".into(),
+            );
+        }
         let symbol = config.exchange.symbol.clone();
         let is_paper = config.exchange.is_paper();
-        self.sync_interval_secs = config.exchange.sync_interval_secs.max(1);
+        let next_sync = config.exchange.sync_interval_secs.max(1);
+        if next_sync != self.sync_interval_secs {
+            self.sync_interval_secs = next_sync;
+            self.sync_interval_changed = true;
+        }
+        if mode_changed || symbol_changed || credentials_changed {
+            self.client = Arc::new(self.client.reconfig(&config.exchange));
+            self.pnl_reconciler.reset();
+            self.core.reset_hedge_alert();
+            if symbol_changed || mode_changed {
+                self.rules_loaded_symbol = None;
+            }
+            if let Some(tx) = &self.market_stream_tx {
+                let _ = tx.send(symbol.clone());
+            }
+            if let Some(tx) = &self.user_scope_tx {
+                let _ = tx.send(UserDataScope {
+                    client: Arc::clone(&self.client),
+                    symbol: symbol.clone(),
+                    leg_scope: config.leg_scope(),
+                    is_paper,
+                });
+            }
+            if mode_changed {
+                let _ = self
+                    .cancel_open_orders_matching(
+                        &prev_cfg.exchange.symbol,
+                        prev_cfg.exchange.is_paper(),
+                        true,
+                        |_| true,
+                    )
+                    .await;
+                self.rt.reset_for_next_round();
+                self.paper_stop_order = None;
+                let _ = self.state.pause_trading().await;
+            }
+        }
 
         let rules = self.state.rules.read().await.clone();
         let outcome = self.rt.apply_hot_config(m_cfg);
@@ -2280,6 +2539,9 @@ impl MartingaleTradingEngine {
             .save_runtime_config(config)
             .await
             .map_err(|e| e.to_string())?;
+        if mode_changed {
+            self.state.refresh_current_scope().await;
+        }
 
         if outcome.resync_kline
             && matches!(

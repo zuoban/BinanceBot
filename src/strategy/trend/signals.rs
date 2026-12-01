@@ -133,6 +133,26 @@ impl TrendSignalEvaluator {
     }
 
     pub(crate) fn update_live_config(&mut self, config: TrendConfig) {
+        if self.config.atr_period != config.atr_period {
+            if let Ok(next_atr) = Atr::new(config.atr_period) {
+                self.atr = next_atr;
+                self.snapshot.atr = None;
+            }
+        }
+        let prev_sizing_atr = match &self.config.sizing {
+            TrendSizingMode::FixedRiskAtr { atr_period, .. } => Some(*atr_period),
+            TrendSizingMode::FixedNotional { .. } => None,
+        };
+        let next_sizing_atr = match &config.sizing {
+            TrendSizingMode::FixedRiskAtr { atr_period, .. } => Some(*atr_period),
+            TrendSizingMode::FixedNotional { .. } => None,
+        };
+        if prev_sizing_atr != next_sizing_atr || self.config.atr_period != config.atr_period {
+            self.sizing_atr = next_sizing_atr
+                .filter(|p| *p != config.atr_period)
+                .and_then(|p| Atr::new(p).ok());
+            self.snapshot.sizing_atr = self.snapshot.atr;
+        }
         let prev_period = self.config.adx_filter.as_ref().map(|f| f.period);
         let next_period = config.adx_filter.as_ref().map(|f| f.period);
         if prev_period != next_period {

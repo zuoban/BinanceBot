@@ -366,6 +366,7 @@ impl MartingaleTradingEngine {
                     .cloned()
                     .collect()
             };
+            let mut failed_cids = std::collections::HashSet::new();
             for order in open_ids {
                 let res = match order.order_id {
                     Some(oid) => self.client.cancel_order(symbol, Some(oid), None).await,
@@ -391,6 +392,7 @@ impl MartingaleTradingEngine {
                     }
                     Err(err) => {
                         warn!(cid = %order.client_order_id, %err, "撤除马丁挂单失败");
+                        failed_cids.insert(order.client_order_id);
                         all_ok = false;
                     }
                 }
@@ -437,9 +439,31 @@ impl MartingaleTradingEngine {
                     }
                 }
             }
+
+            // Only prune tracking maps for orders whose cancellation did NOT fail.
+            self.rt
+                .active_safety_client_order_ids
+                .retain(|_, cid| !predicate(cid) || failed_cids.contains(cid));
+            if self
+                .rt
+                .active_tp_client_order_id
+                .as_deref()
+                .is_some_and(|cid| predicate(cid) && !failed_cids.contains(cid))
+            {
+                self.rt.active_tp_client_order_id = None;
+            }
+            if self
+                .rt
+                .active_base_client_order_id
+                .as_deref()
+                .is_some_and(|cid| predicate(cid) && !failed_cids.contains(cid))
+            {
+                self.rt.active_base_client_order_id = None;
+            }
+            return all_ok;
         }
 
-        // Prune tracking maps for canceled orders.
+        // Paper mode: prune tracking maps for canceled orders.
         self.rt
             .active_safety_client_order_ids
             .retain(|_, cid| !predicate(cid));
@@ -524,15 +548,21 @@ impl MartingaleTradingEngine {
     }
 
     pub(super) async fn sync_rules_and_leg_position(
-        &self,
+        &mut self,
         symbol: &str,
         leg_scope: PositionLegScope,
         shared: bool,
     ) -> Result<(SymbolRules, PositionInfo, AccountInfo)> {
-        let info = self.client.get_exchange_info(Some(symbol)).await?;
-        let rules = SymbolRules::from_trading_exchange_info(&info, symbol)
-            .map_err(|err| err.into_chinese_error(symbol))?;
-        *self.state.rules.write().await = rules.clone();
+        let rules = if self.rules_loaded_symbol.as_deref() == Some(symbol) && shared {
+            self.state.rules.read().await.clone()
+        } else {
+            let info = self.client.get_exchange_info(Some(symbol)).await?;
+            let parsed = SymbolRules::from_trading_exchange_info(&info, symbol)
+                .map_err(|err| err.into_chinese_error(symbol))?;
+            *self.state.rules.write().await = parsed.clone();
+            self.rules_loaded_symbol = Some(symbol.to_string());
+            parsed
+        };
         let (pos, _) = self
             .core
             .sync_leg_position(&self.client, symbol, leg_scope, shared)

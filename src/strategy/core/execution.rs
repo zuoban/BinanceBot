@@ -294,7 +294,55 @@ impl ExecutionContext {
         client: &BinanceFuturesClient,
         request: NewMarketOrderRequest<'_>,
     ) -> std::result::Result<BinanceOrderResponse, ExchangeError> {
-        client.place_market_order(request).await
+        let guard = if request.is_closing {
+            if self.state.is_shutting_down() {
+                return Err(ExchangeError::Other(
+                    "程序正在退出，已取消平仓提交".to_string(),
+                ));
+            }
+            self.state.try_exchange_submission()
+        } else {
+            match self.state.try_exchange_submission() {
+                Some(g) => Some(g),
+                None => {
+                    return Err(ExchangeError::Other(
+                        "当前状态禁止向交易所提交新开仓订单（风控限制/撤单中/退出中）".to_string(),
+                    ));
+                }
+            }
+        };
+        let symbol = request.symbol;
+        let client_order_id = request.client_order_id;
+        let result = client.place_market_order(request).await;
+        if let Some(guard) = guard {
+            guard.complete();
+        }
+        match result {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.execution_status_unknown() => {
+                warn!(
+                    symbol,
+                    client_order_id,
+                    %err,
+                    "Market order execution status unknown; querying order by clientOrderId"
+                );
+                match client
+                    .lookup_order_by_client_id(symbol, client_order_id)
+                    .await
+                {
+                    Ok(Some(found)) if found.executed_qty > Decimal::ZERO => Ok(found),
+                    Ok(Some(found)) => Err(ExchangeError::Other(format!(
+                        "市价单状态未知后查得订单未成交（status={}）：{err}",
+                        found.status
+                    ))),
+                    Ok(None) => Err(err),
+                    Err(lookup_err) => Err(ExchangeError::Other(format!(
+                        "市价单状态未知且反查失败：{err}；反查错误：{lookup_err}"
+                    ))),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn place_stop_market_with_fallback(

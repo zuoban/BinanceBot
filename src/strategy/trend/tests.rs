@@ -1143,3 +1143,100 @@ async fn trend_engine_global_limit_stale_ticker_idempotence_and_sl_self_heal() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn trend_live_open_completes_submission_guard_and_global_risk_cancel_clears_flags() {
+    let app = Router::new()
+        .route(
+            "/fapi/v1/order",
+            post(|| async {
+                Json(json!({
+                    "orderId": 4242,
+                    "clientOrderId": "te_guard_test",
+                    "symbol": "SOLUSDC",
+                    "status": "FILLED",
+                    "price": "100.00",
+                    "avgPrice": "100.00",
+                    "origQty": "1.00",
+                    "executedQty": "1.00",
+                    "side": "BUY",
+                    "positionSide": "LONG",
+                    "type": "MARKET",
+                    "timeInForce": "GTC"
+                }))
+            }),
+        )
+        .route(
+            "/fapi/v1/algoOrder",
+            post(|| async {
+                Json(json!({
+                    "algoId": 9991,
+                    "clientAlgoId": "tsl_guard_test",
+                    "algoType": "CONDITIONAL",
+                    "orderType": "STOP_MARKET",
+                    "symbol": "SOLUSDC",
+                    "side": "SELL",
+                    "positionSide": "LONG",
+                    "algoStatus": "NEW",
+                    "triggerPrice": "95.00"
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let t_cfg = TrendConfig {
+        sizing: TrendSizingMode::FixedNotional {
+            order_usdc: dec!(100),
+        },
+        ..Default::default()
+    };
+    let live_cfg = test_trend_app_config("SOLUSDC", t_cfg, true);
+    let (mut engine, state, _tx) = build_test_engine(
+        live_cfg,
+        Arc::new(Database::open(":memory:").unwrap()),
+        Some(base_url),
+    );
+    *state.status.write().await = BotStatus::Running;
+    state.global_position_ready.store(true, Ordering::SeqCst);
+    engine.rt.indicators.atr = Some(dec!(2));
+
+    let rules = state.rules.read().await.clone();
+    engine
+        .open_position(
+            "SOLUSDC".into(),
+            rules,
+            false,
+            GridDirection::Long,
+            dec!(100),
+            "test open".into(),
+        )
+        .await;
+    assert_eq!(engine.rt.position_state, TrendPositionState::Long);
+    assert!(
+        state.global_position_ready.load(Ordering::SeqCst),
+        "live Trend open_position must complete ExchangeSubmissionGuard instead of poisoning global_position_ready"
+    );
+
+    // GlobalRiskCancel clears global_cancel_pending and global_cancel_queued cleanly.
+    let paper_cfg = test_trend_app_config("SOLUSDC", TrendConfig::default(), false);
+    let (mut paper_engine, paper_state, _tx2) = build_test_engine(
+        paper_cfg,
+        Arc::new(Database::open(":memory:").unwrap()),
+        None,
+    );
+    paper_state
+        .global_cancel_pending
+        .store(true, Ordering::SeqCst);
+    paper_state
+        .global_cancel_queued
+        .store(true, Ordering::SeqCst);
+    paper_engine
+        .handle_control_action(BotControlAction::GlobalRiskCancel)
+        .await;
+    assert!(!paper_state.global_cancel_pending.load(Ordering::SeqCst));
+    assert!(!paper_state.global_cancel_queued.load(Ordering::SeqCst));
+
+    server.abort();
+}
