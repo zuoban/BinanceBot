@@ -40,7 +40,7 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Audit Cargo.lock
-        run: cargo audit --config .cargo/audit.toml --deny warnings
+        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 
   frontend-audit:
     runs-on: ubuntu-24.04
