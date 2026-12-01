@@ -82,3 +82,72 @@ fn replay_rejects_invalid_caps_and_price_bounds_instead_of_silently_ignoring_the
         assert!(serde_json::from_slice::<Value>(&output.stdout).is_err());
     }
 }
+
+#[test]
+fn replay_supports_martingale_and_trend_cli_strategies_with_json() {
+    let fixture = Fixture::new();
+
+    let mg_out = Command::new(env!("CARGO_BIN_EXE_binance-grid-bot"))
+        .args(["backtest", "--strategy", "martingale", "--csv"])
+        .arg(&fixture.csv)
+        .args([
+            "--step-size",
+            "1",
+            "--min-qty",
+            "1",
+            "--maker-fee",
+            "0",
+            "--taker-fee",
+            "0",
+            "--slippage-bps",
+            "0",
+            "--json",
+        ])
+        .env("RUST_LOG", "binance_grid_bot=warn")
+        .output()
+        .unwrap();
+    assert!(
+        mg_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mg_out.stderr)
+    );
+    let mg_report: Value = serde_json::from_slice(&mg_out.stdout).unwrap();
+    assert!(mg_report["candles"].as_u64().unwrap() >= 3);
+    assert!(mg_report["buy_hold_return_pct"].is_string());
+
+    let trend_out = Command::new(env!("CARGO_BIN_EXE_binance-grid-bot"))
+        .args([
+            "backtest",
+            "--strategy",
+            "trend",
+            "--direction",
+            "both",
+            "--interval",
+            "1m",
+            "--csv",
+        ])
+        .arg(&fixture.csv)
+        .args([
+            "--step-size",
+            "1",
+            "--min-qty",
+            "1",
+            "--maker-fee",
+            "0",
+            "--taker-fee",
+            "0",
+            "--slippage-bps",
+            "0",
+            "--json",
+        ])
+        .env("RUST_LOG", "binance_grid_bot=warn")
+        .output()
+        .unwrap();
+    assert!(
+        trend_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trend_out.stderr)
+    );
+    let trend_report: Value = serde_json::from_slice(&trend_out.stdout).unwrap();
+    assert!(trend_report["candles"].as_u64().unwrap() >= 3);
+}

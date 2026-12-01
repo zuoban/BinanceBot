@@ -37,22 +37,27 @@ pub(crate) use data::{
     MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
 };
 pub(crate) use martingale::{
-    run_martingale_with_curve, sweep_martingale, MartingaleBacktestParams, MartingaleSweepInput,
-    MartingaleSweepRow,
+    run_martingale_with_curve, run_martingale_with_curve_cancelable, sweep_martingale_cancelable,
+    MartingaleBacktestParams, MartingaleSweepInput, MartingaleSweepRow,
 };
 pub(crate) use trend::{
-    run_trend_with_curve, sweep_trend, TrendBacktestParams, TrendSweepInput, TrendSweepRow,
+    run_trend_with_curve, run_trend_with_curve_cancelable, sweep_trend_cancelable,
+    TrendBacktestParams, TrendSweepInput, TrendSweepRow,
 };
 
 #[cfg(test)]
-use cli::{apply_rule_overrides, format_funding_impact, load_rules};
+use cli::{apply_rule_overrides, format_funding_impact, load_rules, StrategyArg};
 #[cfg(test)]
 use data::{
     fetch_klines, fetch_klines_from_url, next_kline_page_start, parse_csv, MAX_BACKTEST_DAYS,
 };
 #[cfg(test)]
+use martingale::sweep_martingale;
+#[cfg(test)]
 use sim::BtOrder;
 use sim::Sim;
+#[cfg(test)]
+use trend::sweep_trend;
 const FUNDING_PERIOD_MS: i64 = 8 * 60 * 60 * 1000;
 pub(crate) const DEFAULT_MAX_CURVE_POINTS: usize = 300;
 
@@ -259,15 +264,25 @@ fn validate_backtest_inputs(params: &BacktestParams, candles: &[Candle]) -> Resu
 }
 
 pub(crate) fn run(params: &BacktestParams, candles: &[Candle]) -> Result<BacktestReport> {
-    Ok(run_internal(params, candles, None)?.report)
+    Ok(run_internal(params, candles, None, None)?.report)
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_with_curve(
     params: &BacktestParams,
     candles: &[Candle],
     max_curve_points: usize,
 ) -> Result<BacktestRunOutput> {
-    run_internal(params, candles, Some(max_curve_points))
+    run_internal(params, candles, Some(max_curve_points), None)
+}
+
+pub(crate) fn run_with_curve_cancelable(
+    params: &BacktestParams,
+    candles: &[Candle],
+    max_curve_points: usize,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<BacktestRunOutput> {
+    run_internal(params, candles, Some(max_curve_points), cancelled)
 }
 
 fn build_curve_point(sim: &Sim<'_>, time_ms: i64, capital: Decimal) -> BacktestCurvePoint {
@@ -353,6 +368,7 @@ fn run_internal(
     params: &BacktestParams,
     candles: &[Candle],
     max_curve_points: Option<usize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<BacktestRunOutput> {
     validate_backtest_inputs(params, candles)?;
     let first = candles[0];
@@ -363,7 +379,11 @@ fn run_internal(
     let mut notional_sum = Decimal::ZERO;
     let mut previous_time: Option<i64> = None;
     let mut raw_curve = max_curve_points.map(|_| Vec::with_capacity(candles.len()));
-    for candle in candles {
+    for (idx, candle) in candles.iter().enumerate() {
+        if idx & 255 == 0 && cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            bail!("回测任务已取消或超时");
+        }
         sim.now_ms = candle.time_ms;
         if let Some(previous) = previous_time {
             let periods = candle

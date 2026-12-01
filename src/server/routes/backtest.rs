@@ -2,22 +2,25 @@ use super::exchange_preview::ExchangePreviewService;
 use super::{json_ok, status_err, ApiResponse};
 use crate::config::{GridConfig, MartingaleConfig, StrategyType, TrendConfig, TrendDirectionMode};
 use crate::strategy::backtest::{
-    estimate_kline_count, fetch_klines_from_url_bounded, run_martingale_with_curve,
-    run_trend_with_curve, run_with_curve, sweep_martingale, sweep_trend, validate_kline_interval,
-    BacktestCurvePoint, BacktestParams, BacktestReport, Candle, MartingaleBacktestParams,
-    MartingaleSweepInput, MartingaleSweepRow, TrendBacktestParams, TrendSweepInput, TrendSweepRow,
-    DEFAULT_MAX_CURVE_POINTS, MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
+    estimate_kline_count, fetch_klines_from_url_bounded, run_martingale_with_curve_cancelable,
+    run_trend_with_curve_cancelable, run_with_curve_cancelable, sweep_martingale_cancelable,
+    sweep_trend_cancelable, validate_kline_interval, BacktestCurvePoint, BacktestParams,
+    BacktestReport, Candle, MartingaleBacktestParams, MartingaleSweepInput, MartingaleSweepRow,
+    TrendBacktestParams, TrendSweepInput, TrendSweepRow, DEFAULT_MAX_CURVE_POINTS,
+    MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
 };
-use crate::types::GridDirection;
+use crate::types::{kline_interval_duration_ms, GridDirection};
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::warn;
 
 const BACKTEST_CONCURRENCY_LIMIT: usize = 2;
@@ -102,7 +105,7 @@ pub(super) struct BacktestRequest {
 pub(super) struct BacktestResponse {
     pub(super) symbol: String,
     pub(super) strategy_type: StrategyType,
-    pub(super) direction: GridDirection,
+    pub(super) direction: String,
     pub(super) interval: String,
     pub(super) days: u32,
     pub(super) capital: Decimal,
@@ -134,11 +137,14 @@ struct CachedKlines {
     candles: Arc<Vec<Candle>>,
 }
 
+type KlineCacheKey = (String, String, u32);
+
 pub(super) struct BacktestService {
     preview: Arc<ExchangePreviewService>,
     klines_url: String,
     concurrency: Arc<Semaphore>,
     kline_cache: Mutex<Vec<CachedKlines>>,
+    in_flight: Mutex<HashMap<KlineCacheKey, Arc<Notify>>>,
 }
 
 impl BacktestService {
@@ -158,6 +164,7 @@ impl BacktestService {
             klines_url,
             concurrency: Arc::new(Semaphore::new(BACKTEST_CONCURRENCY_LIMIT)),
             kline_cache: Mutex::new(Vec::with_capacity(KLINE_CACHE_MAX_ENTRIES)),
+            in_flight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -172,18 +179,56 @@ impl BacktestService {
         interval: &str,
         days: u32,
     ) -> Result<(Arc<Vec<Candle>>, bool), (StatusCode, String)> {
-        {
-            let mut cache = self.kline_cache.lock().await;
-            cache.retain(|entry| entry.fetched_at.elapsed() < KLINE_CACHE_TTL);
-            if let Some(hit) = cache.iter().find(|entry| {
-                entry.symbol == symbol && entry.interval == interval && entry.days == days
-            }) {
-                return Ok((Arc::clone(&hit.candles), true));
+        let key: KlineCacheKey = (symbol.to_string(), interval.to_string(), days);
+        loop {
+            {
+                let mut cache = self.kline_cache.lock().await;
+                cache.retain(|entry| entry.fetched_at.elapsed() < KLINE_CACHE_TTL);
+                if let Some(hit) = cache.iter().find(|entry| {
+                    entry.symbol == symbol && entry.interval == interval && entry.days == days
+                }) {
+                    return Ok((Arc::clone(&hit.candles), true));
+                }
+            }
+            let wait_notify = {
+                let mut map = self.in_flight.lock().await;
+                if let Some(existing) = map.get(&key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    map.insert(key.clone(), Arc::new(Notify::new()));
+                    None
+                }
+            };
+            if let Some(notify) = wait_notify {
+                notify.notified().await;
+                continue;
+            }
+            break;
+        }
+        struct InFlightCleanup<'a> {
+            service: &'a BacktestService,
+            key: KlineCacheKey,
+            done: bool,
+        }
+        impl Drop for InFlightCleanup<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    if let Ok(mut map) = self.service.in_flight.try_lock() {
+                        if let Some(n) = map.remove(&self.key) {
+                            n.notify_waiters();
+                        }
+                    }
+                }
             }
         }
+        let mut cleanup = InFlightCleanup {
+            service: self,
+            key: key.clone(),
+            done: false,
+        };
         let end_ms = chrono::Utc::now().timestamp_millis();
         let start_ms = end_ms.saturating_sub(i64::from(days) * 24 * 60 * 60 * 1000);
-        let candles = fetch_klines_from_url_bounded(
+        let fetch_res = fetch_klines_from_url_bounded(
             &self.klines_url,
             symbol,
             interval,
@@ -191,20 +236,32 @@ impl BacktestService {
             end_ms,
             MAX_WEB_BACKTEST_CANDLES,
         )
-        .await
-        .map_err(|error| {
-            let msg = error.to_string();
-            if msg.contains("超过上限") {
-                (StatusCode::BAD_REQUEST, msg)
-            } else {
+        .await;
+        let finish_in_flight = async {
+            let mut map = self.in_flight.lock().await;
+            if let Some(n) = map.remove(&key) {
+                n.notify_waiters();
+            }
+        };
+        let candles = match fetch_res {
+            Ok(c) => c,
+            Err(error) => {
+                cleanup.done = true;
+                finish_in_flight.await;
+                let msg = error.to_string();
+                if msg.contains("超过上限") {
+                    return Err((StatusCode::BAD_REQUEST, msg));
+                }
                 warn!(%error, symbol, interval, days, "回测下载历史 K 线失败");
-                (
+                return Err((
                     StatusCode::BAD_GATEWAY,
                     "无法下载历史 K 线，请检查交易对与网络后重试".to_string(),
-                )
+                ));
             }
-        })?;
+        };
         if candles.is_empty() {
+            cleanup.done = true;
+            finish_in_flight.await;
             return Err((
                 StatusCode::BAD_REQUEST,
                 "该时间范围内没有可用的历史 K 线数据".to_string(),
@@ -228,6 +285,8 @@ impl BacktestService {
                 candles: Arc::clone(&arc_candles),
             });
         }
+        cleanup.done = true;
+        finish_in_flight.await;
         Ok((arc_candles, false))
     }
 }
@@ -247,7 +306,7 @@ enum ValidatedBacktestStrategy {
 struct ValidatedBacktestInput {
     symbol: String,
     strategy_type: StrategyType,
-    direction: GridDirection,
+    direction: String,
     interval: String,
     days: u32,
     strategy: ValidatedBacktestStrategy,
@@ -306,15 +365,37 @@ fn validate_request(req: BacktestRequest) -> Result<ValidatedBacktestInput, Stri
                 min_liquidation_distance_pct: None,
             };
             grid.validate().map_err(|e| e.to_string())?;
-            (grid.direction, ValidatedBacktestStrategy::Grid(grid))
+            (
+                grid.direction.leg_str().to_string(),
+                ValidatedBacktestStrategy::Grid(grid),
+            )
         }
         StrategyType::Martingale => {
             let cfg = req
                 .martingale_config
                 .ok_or_else(|| "马丁格尔回测必须提供 martingale_config".to_string())?;
             cfg.validate().map_err(|e| e.to_string())?;
+            let base_ms = kline_interval_duration_ms(&interval).unwrap_or(60_000);
+            if let Some(rsi) = &cfg.entry_rsi {
+                let rsi_ms = kline_interval_duration_ms(&rsi.interval).unwrap_or(0);
+                if rsi_ms < base_ms {
+                    return Err(format!(
+                        "RSI 过滤周期（{}）不能小于回测基础 K 线周期（{}）",
+                        rsi.interval, interval
+                    ));
+                }
+            }
+            if let Some(ema) = &cfg.trend_ema_filter {
+                let ema_ms = kline_interval_duration_ms(&ema.interval).unwrap_or(0);
+                if ema_ms < base_ms {
+                    return Err(format!(
+                        "趋势 EMA 过滤周期（{}）不能小于回测基础 K 线周期（{}）",
+                        ema.interval, interval
+                    ));
+                }
+            }
             (
-                cfg.direction,
+                cfg.direction.leg_str().to_string(),
                 ValidatedBacktestStrategy::Martingale {
                     config: Box::new(cfg),
                     sweep: req.martingale_sweep,
@@ -326,10 +407,18 @@ fn validate_request(req: BacktestRequest) -> Result<ValidatedBacktestInput, Stri
                 .trend_config
                 .ok_or_else(|| "CTA 趋势回测必须提供 trend_config".to_string())?;
             cfg.validate().map_err(|e| e.to_string())?;
+            if cfg.kline_interval != interval {
+                return Err(format!(
+                    "CTA 趋势配置周期（{}）与回测 K 线周期（{}）不一致，请保持一致",
+                    cfg.kline_interval, interval
+                ));
+            }
             let meta_dir = match cfg.direction {
-                TrendDirectionMode::Short => GridDirection::Short,
-                TrendDirectionMode::Long | TrendDirectionMode::Both => GridDirection::Long,
-            };
+                TrendDirectionMode::Long => "LONG",
+                TrendDirectionMode::Short => "SHORT",
+                TrendDirectionMode::Both => "BOTH",
+            }
+            .to_string();
             (
                 meta_dir,
                 ValidatedBacktestStrategy::Trend {
@@ -366,12 +455,20 @@ pub(super) async fn run_backtest_handler(
         Ok(valid) => valid,
         Err(message) => return status_err(StatusCode::BAD_REQUEST, message),
     };
-    let Ok(_permit) = service.concurrency.clone().try_acquire_owned() else {
+    let Ok(permit) = service.concurrency.clone().try_acquire_owned() else {
         return status_err(
             StatusCode::TOO_MANY_REQUESTS,
             "当前已有回测任务正在运行，请稍后再试",
         );
     };
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
     let exec = async {
         let rules = service.preview.load_symbol_rules(&input.symbol).await?;
         if let ValidatedBacktestStrategy::Grid(ref grid) = input.strategy {
@@ -387,14 +484,18 @@ pub(super) async fn run_backtest_handler(
         let min_qty = rules.min_qty;
         let min_notional = rules.min_notional;
         let candles_bg = Arc::clone(&candles);
+        let cancel_bg = Arc::clone(&cancel_flag);
         let maker_fee_rate = input.maker_fee_rate;
         let taker_fee_rate = input.taker_fee_rate;
         let slippage_bps = input.slippage_bps;
         let funding_rate_8h = input.funding_rate_8h;
         let capital = input.capital;
 
-        let (output, sweep_rows, trend_sweep_rows) =
-            tokio::task::spawn_blocking(move || match input.strategy {
+        // Move `permit` into the blocking task so concurrency stays accurately bounded
+        // until the CPU task actually exits (and `cancel_bg` stops it promptly on timeout/drop).
+        let (output, sweep_rows, trend_sweep_rows) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match input.strategy {
                 ValidatedBacktestStrategy::Grid(grid) => {
                     let params = BacktestParams {
                         grid,
@@ -404,8 +505,13 @@ pub(super) async fn run_backtest_handler(
                         capital,
                         exit_floor_spacings: None,
                     };
-                    run_with_curve(&params, &candles_bg, DEFAULT_MAX_CURVE_POINTS)
-                        .map(|out| (out, None, None))
+                    run_with_curve_cancelable(
+                        &params,
+                        &candles_bg,
+                        DEFAULT_MAX_CURVE_POINTS,
+                        Some(&cancel_bg),
+                    )
+                    .map(|out| (out, None, None))
                 }
                 ValidatedBacktestStrategy::Martingale { config, sweep } => {
                     let params = MartingaleBacktestParams {
@@ -417,10 +523,19 @@ pub(super) async fn run_backtest_handler(
                         funding_rate_8h,
                         capital,
                     };
-                    let out =
-                        run_martingale_with_curve(&params, &candles_bg, DEFAULT_MAX_CURVE_POINTS)?;
+                    let out = run_martingale_with_curve_cancelable(
+                        &params,
+                        &candles_bg,
+                        DEFAULT_MAX_CURVE_POINTS,
+                        Some(&cancel_bg),
+                    )?;
                     let rows = match sweep {
-                        Some(sw) => Some(sweep_martingale(&params, &sw, &candles_bg)?),
+                        Some(sw) => Some(sweep_martingale_cancelable(
+                            &params,
+                            &sw,
+                            &candles_bg,
+                            Some(&cancel_bg),
+                        )?),
                         None => None,
                     };
                     Ok((out, rows, None))
@@ -434,23 +549,34 @@ pub(super) async fn run_backtest_handler(
                         funding_rate_8h,
                         capital,
                     };
-                    let out = run_trend_with_curve(&params, &candles_bg, DEFAULT_MAX_CURVE_POINTS)?;
+                    let out = run_trend_with_curve_cancelable(
+                        &params,
+                        &candles_bg,
+                        DEFAULT_MAX_CURVE_POINTS,
+                        Some(&cancel_bg),
+                    )?;
                     let rows = match sweep {
-                        Some(sw) => Some(sweep_trend(&params, &sw, &candles_bg)?),
+                        Some(sw) => Some(sweep_trend_cancelable(
+                            &params,
+                            &sw,
+                            &candles_bg,
+                            Some(&cancel_bg),
+                        )?),
                         None => None,
                     };
                     Ok((out, None, rows))
                 }
-            })
-            .await
-            .map_err(|error| {
-                warn!(%error, "回测计算任务异常终止");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "回测计算失败，请稍后重试".to_string(),
-                )
-            })?
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            }
+        })
+        .await
+        .map_err(|error| {
+            warn!(%error, "回测计算任务异常终止");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "回测计算失败，请稍后重试".to_string(),
+            )
+        })?
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
 
         let mut warnings = Vec::new();
         if output.report.fills == 0 {

@@ -497,6 +497,8 @@ fn invalid_input_is_rejected() {
 #[tokio::test]
 async fn cli_rules_reject_invalid_fee_and_filter_overrides() {
     let base = BacktestArgs {
+        strategy: StrategyArg::Grid,
+        config_json: None,
         symbol: None,
         csv: None,
         interval: "1m".into(),
@@ -512,6 +514,8 @@ async fn cli_rules_reject_invalid_fee_and_filter_overrides() {
         pause_on_max_position: false,
         cancel_opening_on_max_position: false,
         maker_fee: dec!(0.0002),
+        taker_fee: dec!(0.0005),
+        slippage_bps: dec!(2),
         funding_rate: Decimal::ZERO,
         capital: dec!(1000),
         tick_size: None,
@@ -600,6 +604,8 @@ async fn cli_rules_reject_invalid_fee_and_filter_overrides() {
 #[tokio::test]
 async fn offline_csv_backtest_supports_sub_ten_cent_pairs_and_validates_symbol_min_qty() {
     let args = BacktestArgs {
+        strategy: StrategyArg::Grid,
+        config_json: None,
         symbol: None,
         csv: None,
         interval: "1m".into(),
@@ -615,6 +621,8 @@ async fn offline_csv_backtest_supports_sub_ten_cent_pairs_and_validates_symbol_m
         pause_on_max_position: false,
         cancel_opening_on_max_position: false,
         maker_fee: dec!(0.0002),
+        taker_fee: dec!(0.0005),
+        slippage_bps: dec!(2),
         funding_rate: Decimal::ZERO,
         capital: dec!(200),
         tick_size: Some(dec!(0.0001)),
@@ -1168,4 +1176,158 @@ fn martingale_backtest_trend_ema_filter_and_stop_loss_cooldown() {
     assert!(!without_cd_short.report.final_position.is_zero());
     assert!(!with_cd.report.final_position.is_zero());
     assert!(!without_cd.report.final_position.is_zero());
+}
+
+#[test]
+fn martingale_backtest_accounts_base_fee_gap_sl_slippage_and_cancellation() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Base-order taker fee must be counted in round net PnL (a tiny TP that fails to cover
+    // entry + exit fees must NOT count as a winning round).
+    let mut fee_p = martingale_params(|c| {
+        c.take_profit_pct = dec!(0.05); // +0.05% gross < 0.05% taker + 0.02% maker fees
+        c.stop_loss_pct = None;
+        c.auto_restart = false;
+    });
+    fee_p.maker_fee_rate = dec!(0.0002);
+    fee_p.taker_fee_rate = dec!(0.005); // 0.5% entry fee ensures net_round_pnl < 0
+    fee_p.slippage_bps = Decimal::ZERO;
+    let candles = vec![
+        Candle::tick(0, dec!(100)),
+        Candle {
+            time_ms: 60_000,
+            open: dec!(100),
+            high: dec!(100.20),
+            low: dec!(100),
+            close: dec!(100.10),
+        },
+    ];
+    let fee_out = run_martingale_with_curve(&fee_p, &candles, 50).unwrap();
+    assert_eq!(fee_out.report.rounds_or_trades, 1);
+    assert!(fee_out.report.net_realized < Decimal::ZERO);
+    assert_eq!(fee_out.report.win_rate, Decimal::ZERO);
+
+    // 2. Gap-down open below stop-loss fills at the gapped open price rather than the better SL price.
+    let mut gap_p = martingale_params(|c| {
+        c.stop_loss_pct = Some(dec!(10)); // SL = 90
+        c.stop_after_stop_loss = true;
+        c.max_safety_orders = 1;
+        c.active_safety_window = 1;
+        c.price_deviation_pct = dec!(5);
+        c.max_position_usdc = Some(dec!(105)); // cap at base order only
+    });
+    gap_p.maker_fee_rate = Decimal::ZERO;
+    gap_p.taker_fee_rate = Decimal::ZERO;
+    gap_p.slippage_bps = Decimal::ZERO;
+    let gap_candles = vec![
+        Candle::tick(0, dec!(100)),
+        Candle {
+            time_ms: 60_000,
+            open: dec!(80), // gapped below SL=90
+            high: dec!(81),
+            low: dec!(79),
+            close: dec!(80),
+        },
+    ];
+    let gap_out = run_martingale_with_curve(&gap_p, &gap_candles, 50).unwrap();
+    assert_eq!(gap_out.report.stop_loss_hits, 1);
+    // Qty = 1 at 100, stopped at 80 => realized_pnl == -20 (NOT -10).
+    assert_eq!(gap_out.report.realized_pnl, dec!(-20));
+
+    // 3. Cancellation token aborts promptly.
+    let cancelled = AtomicBool::new(true);
+    let err = run_martingale_with_curve_cancelable(&gap_p, &gap_candles, 50, Some(&cancelled));
+    assert!(err.is_err());
+}
+
+#[test]
+fn trend_backtest_trailing_exit_is_not_counted_as_stop_loss_and_supports_cancel() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut p = TrendBacktestParams {
+        config: crate::config::TrendConfig {
+            direction: crate::config::TrendDirectionMode::Long,
+            kline_interval: "5m".into(),
+            template: crate::config::TrendTemplateConfig::Donchian {
+                entry_period: 3,
+                exit_period: 2,
+                filter_ema_period: None,
+            },
+            sizing: crate::config::TrendSizingMode::FixedNotional {
+                order_usdc: dec!(100),
+            },
+            atr_period: 2,
+            stop_atr_mult: Some(dec!(5.0)),
+            trailing_activation_pct: Some(dec!(2.0)),
+            trailing_callback_pct: Some(dec!(1.0)),
+            trailing_atr_mult: None,
+            sl_update_debounce_pct: dec!(0.1),
+            max_position_usdc: Some(dec!(1000)),
+            min_liquidation_distance_pct: None,
+            adx_filter: None,
+        },
+        rules: SymbolRules::default(),
+        taker_fee_rate: Decimal::ZERO,
+        slippage_bps: Decimal::ZERO,
+        funding_rate_8h: Decimal::ZERO,
+        capital: dec!(1000),
+    };
+    let candles = vec![
+        Candle {
+            time_ms: 0,
+            open: dec!(100),
+            high: dec!(101),
+            low: dec!(99),
+            close: dec!(100),
+        },
+        Candle {
+            time_ms: 300_000,
+            open: dec!(100),
+            high: dec!(101),
+            low: dec!(99),
+            close: dec!(100),
+        },
+        Candle {
+            time_ms: 600_000,
+            open: dec!(100),
+            high: dec!(101),
+            low: dec!(99),
+            close: dec!(100),
+        },
+        // Breakout above Donchian(3)=101 -> enters long at close=105
+        Candle {
+            time_ms: 900_000,
+            open: dec!(100),
+            high: dec!(106),
+            low: dec!(100),
+            close: dec!(105),
+        },
+        // Rallies to 112 (+6.6% > 2% activation -> trailing stop ~ 110.88), then pulls back to 109
+        Candle {
+            time_ms: 1_200_000,
+            open: dec!(105),
+            high: dec!(112),
+            low: dec!(105),
+            close: dec!(112),
+        },
+        Candle {
+            time_ms: 1_500_000,
+            open: dec!(112),
+            high: dec!(112),
+            low: dec!(108),
+            close: dec!(109),
+        },
+    ];
+    let out = run_trend_with_curve(&p, &candles, 50).unwrap();
+    assert_eq!(out.report.rounds_or_trades, 1);
+    assert!(out.report.realized_pnl > Decimal::ZERO);
+    assert_eq!(
+        out.report.stop_loss_hits, 0,
+        "trailing take-profit exit must not inflate stop_loss_hits"
+    );
+
+    // Cancellation token aborts promptly.
+    let cancelled = AtomicBool::new(true);
+    p.capital = dec!(1000);
+    assert!(run_trend_with_curve_cancelable(&p, &candles, 50, Some(&cancelled)).is_err());
 }

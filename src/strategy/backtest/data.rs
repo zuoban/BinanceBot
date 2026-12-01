@@ -220,7 +220,7 @@ pub(crate) async fn fetch_klines_from_url_bounded(
     let mut candles: Vec<Candle> = Vec::new();
     loop {
         let start_str = start.to_string();
-        let resp = client
+        let mut resp = client
             .get(url)
             .timeout(Duration::from_secs(15))
             .query(&[
@@ -232,7 +232,31 @@ pub(crate) async fn fetch_klines_from_url_bounded(
             ])
             .send()
             .await
-            .map_err(reqwest::Error::without_url)?
+            .map_err(reqwest::Error::without_url)?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 5);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            resp = client
+                .get(url)
+                .timeout(Duration::from_secs(15))
+                .query(&[
+                    ("symbol", symbol),
+                    ("interval", interval),
+                    ("startTime", start_str.as_str()),
+                    ("endTime", end_str.as_str()),
+                    ("limit", "1500"),
+                ])
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+        }
+        let resp = resp
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .context("K 线请求失败，请检查交易对和周期")?;

@@ -16,6 +16,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const MAX_TREND_SWEEP_COMBINATIONS: usize = 24;
 
@@ -56,8 +57,11 @@ struct TrendSim<'a> {
     position_state: TrendPositionState,
     size: Decimal,
     entry: Decimal,
+    entry_atr: Option<Decimal>,
     current_sl: Option<Decimal>,
+    trailing_stop: Option<Decimal>,
     extreme_price: Option<Decimal>,
+    paused: Option<(i64, String)>,
     cooldown_remaining: usize,
     trade_realized: Decimal,
     trade_fees: Decimal,
@@ -88,8 +92,11 @@ impl<'a> TrendSim<'a> {
             position_state: TrendPositionState::Flat,
             size: Decimal::ZERO,
             entry: Decimal::ZERO,
+            entry_atr: None,
             current_sl: None,
+            trailing_stop: None,
             extreme_price: None,
+            paused: None,
             cooldown_remaining: 0,
             trade_realized: Decimal::ZERO,
             trade_fees: Decimal::ZERO,
@@ -195,7 +202,9 @@ impl<'a> TrendSim<'a> {
             GridDirection::Long => TrendPositionState::Long,
             GridDirection::Short => TrendPositionState::Short,
         };
+        self.entry_atr = atr;
         self.extreme_price = Some(exec_price);
+        self.trailing_stop = None;
         self.current_sl = compute_initial_stop_price(
             self.position_state,
             exec_price,
@@ -210,7 +219,9 @@ impl<'a> TrendSim<'a> {
         let qty = self.size.abs();
         if qty <= Decimal::ZERO {
             self.position_state = TrendPositionState::Flat;
+            self.entry_atr = None;
             self.current_sl = None;
+            self.trailing_stop = None;
             self.extreme_price = None;
             return;
         }
@@ -245,22 +256,53 @@ impl<'a> TrendSim<'a> {
         self.position_state = TrendPositionState::Flat;
         self.size = Decimal::ZERO;
         self.entry = Decimal::ZERO;
+        self.entry_atr = None;
         self.current_sl = None;
+        self.trailing_stop = None;
         self.extreme_price = None;
         self.trade_realized = Decimal::ZERO;
         self.trade_fees = Decimal::ZERO;
         self.trade_funding = Decimal::ZERO;
     }
 
-    fn move_to_intraday(&mut self, price: Decimal) {
+    fn move_to_intraday(&mut self, price: Decimal, is_open_gap: bool) {
+        let prev = self.market;
         self.market = price;
         if self.position_state == TrendPositionState::Flat || self.size.is_zero() {
             return;
         }
 
-        if let Some(sl) = self.current_sl {
-            if trailing_stop_breached(self.position_state, price, sl) {
-                self.close_position(sl, true);
+        // Resolve the tighter active stop between hard SL and trailing stop so that trailing
+        // exits are never double-counted as hard stop-loss hits even after STOP_MARKET moves up.
+        let effective_stop = match (self.current_sl, self.trailing_stop, self.position_state) {
+            (Some(sl), Some(tr), TrendPositionState::Long) => {
+                if tr >= sl {
+                    Some((tr, true))
+                } else {
+                    Some((sl, false))
+                }
+            }
+            (Some(sl), Some(tr), TrendPositionState::Short) => {
+                if tr <= sl {
+                    Some((tr, true))
+                } else {
+                    Some((sl, false))
+                }
+            }
+            (None, Some(tr), _) => Some((tr, true)),
+            (Some(sl), None, _) => Some((sl, false)),
+            _ => None,
+        };
+
+        if let Some((stop_px, is_trailing)) = effective_stop {
+            if trailing_stop_breached(self.position_state, price, stop_px) {
+                let ref_px = if is_open_gap { price } else { prev };
+                let stop_fill = match self.position_state {
+                    TrendPositionState::Long => ref_px.min(stop_px),
+                    TrendPositionState::Short => ref_px.max(stop_px),
+                    TrendPositionState::Flat => stop_px,
+                };
+                self.close_position(stop_fill, !is_trailing);
                 if let TrendTemplateConfig::DualEma { cooldown_bars, .. } = &self.p.config.template
                 {
                     self.cooldown_remaining = *cooldown_bars;
@@ -278,7 +320,7 @@ impl<'a> TrendSim<'a> {
         };
         self.extreme_price = Some(new_extreme);
 
-        let atr = self.evaluator.snapshot.atr;
+        let atr = self.entry_atr.or(self.evaluator.snapshot.atr);
         if let Some(candidate) = compute_trailing_stop_price(
             self.position_state,
             self.entry,
@@ -287,14 +329,20 @@ impl<'a> TrendSim<'a> {
             &self.p.config,
             &self.p.rules,
         ) {
+            let tightened = match (self.position_state, self.trailing_stop) {
+                (TrendPositionState::Long, Some(prev_tr)) => prev_tr.max(candidate),
+                (TrendPositionState::Short, Some(prev_tr)) => prev_tr.min(candidate),
+                _ => candidate,
+            };
+            self.trailing_stop = Some(tightened);
             if should_move_stop_loss(
                 self.position_state,
                 self.current_sl,
-                candidate,
+                tightened,
                 atr,
                 self.p.config.sl_update_debounce_pct,
             ) {
-                self.current_sl = Some(candidate);
+                self.current_sl = Some(tightened);
             }
         }
     }
@@ -345,6 +393,15 @@ pub(crate) fn run_trend_with_curve(
     candles: &[Candle],
     max_curve_points: usize,
 ) -> Result<BacktestRunOutput> {
+    run_trend_with_curve_cancelable(params, candles, max_curve_points, None)
+}
+
+pub(crate) fn run_trend_with_curve_cancelable(
+    params: &TrendBacktestParams,
+    candles: &[Candle],
+    max_curve_points: usize,
+    cancelled: Option<&AtomicBool>,
+) -> Result<BacktestRunOutput> {
     validate_candles_basic(candles, &params.rules)?;
     params.config.validate()?;
     if params.taker_fee_rate < Decimal::ZERO || params.taker_fee_rate >= Decimal::ONE {
@@ -361,9 +418,17 @@ pub(crate) fn run_trend_with_curve(
     let mut sim = TrendSim::new(params, first.open)?;
     let mut notional_sum = Decimal::ZERO;
     let mut previous_time: Option<i64> = None;
-    let mut raw_curve = Vec::with_capacity(candles.len());
+    let collect_curve = max_curve_points > 0;
+    let mut raw_curve = if collect_curve {
+        Vec::with_capacity(candles.len())
+    } else {
+        Vec::new()
+    };
 
-    for candle in candles {
+    for (idx, candle) in candles.iter().enumerate() {
+        if idx & 255 == 0 && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("回测任务已取消或超时");
+        }
         if let Some(previous) = previous_time {
             let periods = candle
                 .time_ms
@@ -381,19 +446,25 @@ pub(crate) fn run_trend_with_curve(
         }
         previous_time = Some(candle.time_ms);
 
-        for price in candle.path() {
-            sim.move_to_intraday(price);
+        if sim.paused.is_none() {
+            for (step_idx, price) in candle.path().into_iter().enumerate() {
+                sim.move_to_intraday(price, step_idx == 0);
+                if !sim.size.is_zero()
+                    && params.capital.saturating_add(sim.equity()) <= Decimal::ZERO
+                {
+                    sim.close_position(price, true);
+                    sim.paused = Some((candle.time_ms, "回测模拟资金归零（爆仓）".to_string()));
+                    break;
+                }
+            }
+            if sim.paused.is_none() {
+                sim.on_bar_close(candle);
+            }
+        } else {
+            sim.market = candle.close;
         }
-        sim.on_bar_close(candle);
         sim.record_drawdown_and_peak();
 
-        let equity = sim.equity();
-        let raw_dd = sim.peak_equity.saturating_sub(equity).max(Decimal::ZERO);
-        let drawdown_pct = raw_dd
-            .checked_div(params.capital)
-            .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
-            .unwrap_or(Decimal::MAX)
-            .round_dp(2);
         let position_notional = sim
             .size
             .abs()
@@ -403,16 +474,25 @@ pub(crate) fn run_trend_with_curve(
         notional_sum = notional_sum
             .checked_add(position_notional)
             .unwrap_or(Decimal::MAX);
-        raw_curve.push(BacktestCurvePoint {
-            time_ms: candle.time_ms,
-            price: sim.market,
-            net_total: equity.round_dp(4),
-            realized_net: sim.net_realized().round_dp(4),
-            unrealized_pnl: sim.unrealized().round_dp(4),
-            drawdown: raw_dd.round_dp(4),
-            drawdown_pct,
-            position_notional,
-        });
+        if collect_curve {
+            let equity = sim.equity();
+            let raw_dd = sim.peak_equity.saturating_sub(equity).max(Decimal::ZERO);
+            let drawdown_pct = raw_dd
+                .checked_div(params.capital)
+                .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
+                .unwrap_or(Decimal::MAX)
+                .round_dp(2);
+            raw_curve.push(BacktestCurvePoint {
+                time_ms: candle.time_ms,
+                price: sim.market,
+                net_total: equity.round_dp(4),
+                realized_net: sim.net_realized().round_dp(4),
+                unrealized_pnl: sim.unrealized().round_dp(4),
+                drawdown: raw_dd.round_dp(4),
+                drawdown_pct,
+                position_notional,
+            });
+        }
     }
 
     let net_realized = sim.net_realized();
@@ -444,7 +524,9 @@ pub(crate) fn run_trend_with_curve(
         sim.gross_loss,
     );
     let (buy_hold_return_pct, buy_hold_max_drawdown_pct) = compute_buy_hold_benchmark(candles);
-    let curve = downsample_curve(raw_curve, max_curve_points, None);
+    let paused_at_ms = sim.paused.as_ref().map(|(t, _)| *t);
+    let pause_reason = sim.paused.map(|(_, r)| r);
+    let curve = downsample_curve(raw_curve, max_curve_points, paused_at_ms);
     let total_fees = sim.taker_fees.round_dp(4);
 
     let report = BacktestReport {
@@ -466,8 +548,8 @@ pub(crate) fn run_trend_with_curve(
         final_position: sim.size,
         final_entry_price: sim.entry.round_dp(4),
         final_price: sim.market,
-        paused_at_ms: None,
-        pause_reason: None,
+        paused_at_ms,
+        pause_reason,
         win_rate,
         profit_factor,
         rounds_or_trades: sim.trades_completed,
@@ -554,10 +636,20 @@ fn apply_template_sweep_axes(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn sweep_trend(
     base: &TrendBacktestParams,
     input: &TrendSweepInput,
     candles: &[Candle],
+) -> Result<Vec<TrendSweepRow>> {
+    sweep_trend_cancelable(base, input, candles, None)
+}
+
+pub(crate) fn sweep_trend_cancelable(
+    base: &TrendBacktestParams,
+    input: &TrendSweepInput,
+    candles: &[Candle],
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<TrendSweepRow>> {
     let (default_primary, default_secondary) = default_template_sweep_axes(&base.config.template);
     let primaries: Vec<usize> = if input.primary_periods.is_empty() {
@@ -607,6 +699,9 @@ pub(crate) fn sweep_trend(
         for &secondary_param in &secondaries {
             for &stop_atr_mult in &stop_mults {
                 for &trailing_atr_mult in &trailing_mults {
+                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        bail!("回测任务已取消或超时");
+                    }
                     let mut params = base.clone();
                     apply_template_sweep_axes(
                         &mut params.config.template,
@@ -615,7 +710,9 @@ pub(crate) fn sweep_trend(
                     )?;
                     params.config.stop_atr_mult = stop_atr_mult;
                     params.config.trailing_atr_mult = trailing_atr_mult;
-                    let out = run_trend_with_curve(&params, candles, 32).with_context(|| {
+                    let out =
+                        run_trend_with_curve_cancelable(&params, candles, 0, cancelled)
+                            .with_context(|| {
                         format!(
                             "主参数 {primary_period} / 次参数 {secondary_param} / 止损ATR {:?} / 跟踪ATR {:?} 扫描失败",
                             stop_atr_mult, trailing_atr_mult

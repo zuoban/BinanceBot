@@ -17,6 +17,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MartingaleBacktestParams {
@@ -317,6 +318,10 @@ impl<'a> MartingaleSim<'a> {
             return;
         };
         let open_side = self.p.config.direction.opening_side();
+        // Reset per-round accumulators BEFORE executing base fill so base order fee is included.
+        self.round_realized = Decimal::ZERO;
+        self.round_fees = Decimal::ZERO;
+        self.round_funding = Decimal::ZERO;
         let exec_price = self.execute_fill(open_side, ref_price, qty, is_maker);
         self.phase = SimPhase::ActiveRound;
         self.base_price = Some(exec_price);
@@ -324,9 +329,6 @@ impl<'a> MartingaleSim<'a> {
         self.total_qty = qty;
         self.filled_safeties.clear();
         self.trailing_extreme = None;
-        self.round_realized = Decimal::ZERO;
-        self.round_fees = Decimal::ZERO;
-        self.round_funding = Decimal::ZERO;
         self.ladder =
             build_safety_ladder(exec_price, &self.p.config, &self.p.rules).unwrap_or_default();
         self.sl_price = compute_stop_loss_price(exec_price, &self.p.config, &self.p.rules);
@@ -423,7 +425,7 @@ impl<'a> MartingaleSim<'a> {
         true
     }
 
-    fn move_to(&mut self, target: Decimal, now_ms: i64) {
+    fn move_to(&mut self, target: Decimal, now_ms: i64, is_open_gap: bool) {
         let prev = self.market;
         self.market = target;
         if self.paused.is_some()
@@ -439,15 +441,20 @@ impl<'a> MartingaleSim<'a> {
         let low = prev.min(target);
         let high = prev.max(target);
 
-        // 1. Check hard STOP_MARKET on segment [low, high]
+        // 1. Check hard STOP_MARKET on segment [low, high] (use gap-open price if candle opened past SL)
         if let Some(sl) = self.sl_price {
             let hit = match dir {
                 GridDirection::Long => low <= sl,
                 GridDirection::Short => high >= sl,
             };
             if hit {
-                self.market = sl;
-                self.close_round(sl, false, true, now_ms);
+                let ref_px = if is_open_gap { target } else { prev };
+                let stop_fill_price = match dir {
+                    GridDirection::Long => ref_px.min(sl),
+                    GridDirection::Short => ref_px.max(sl),
+                };
+                self.market = stop_fill_price;
+                self.close_round(stop_fill_price, false, true, now_ms);
                 self.market = target;
                 self.record_drawdown_and_peak();
                 return;
@@ -517,9 +524,7 @@ impl<'a> MartingaleSim<'a> {
                 .active_safeties
                 .iter()
                 .find(|item| match dir {
-                    GridDirection::Long => {
-                        low <= item.price && prev >= item.price || low <= item.price
-                    }
+                    GridDirection::Long => low <= item.price,
                     GridDirection::Short => high >= item.price,
                 })
                 .cloned();
@@ -562,6 +567,15 @@ pub(crate) fn run_martingale_with_curve(
     candles: &[Candle],
     max_curve_points: usize,
 ) -> Result<BacktestRunOutput> {
+    run_martingale_with_curve_cancelable(params, candles, max_curve_points, None)
+}
+
+pub(crate) fn run_martingale_with_curve_cancelable(
+    params: &MartingaleBacktestParams,
+    candles: &[Candle],
+    max_curve_points: usize,
+    cancelled: Option<&AtomicBool>,
+) -> Result<BacktestRunOutput> {
     validate_candles_basic(candles, &params.rules)?;
     params.config.validate()?;
     if params.maker_fee_rate < Decimal::ZERO || params.maker_fee_rate >= Decimal::ONE {
@@ -591,9 +605,17 @@ pub(crate) fn run_martingale_with_curve(
         .map(|cfg| ClosedBarTracker::new(&cfg.interval, candles));
     let mut notional_sum = Decimal::ZERO;
     let mut previous_time: Option<i64> = None;
-    let mut raw_curve = Vec::with_capacity(candles.len());
+    let collect_curve = max_curve_points > 0;
+    let mut raw_curve = if collect_curve {
+        Vec::with_capacity(candles.len())
+    } else {
+        Vec::new()
+    };
 
     for (idx, candle) in candles.iter().enumerate() {
+        if idx & 255 == 0 && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("回测任务已取消或超时");
+        }
         let next_time_ms = candles.get(idx + 1).map(|c| c.time_ms);
         sim.sl_triggered_this_candle = false;
         if let Some(previous) = previous_time {
@@ -623,8 +645,16 @@ pub(crate) fn run_martingale_with_curve(
             sim.open_round(candle.open, candle.time_ms);
         }
 
-        for price in candle.path() {
-            sim.move_to(price, candle.time_ms);
+        for (step_idx, price) in candle.path().into_iter().enumerate() {
+            sim.move_to(price, candle.time_ms, step_idx == 0);
+            if sim.paused.is_none()
+                && !sim.size.is_zero()
+                && params.capital.saturating_add(sim.equity()) <= Decimal::ZERO
+            {
+                sim.close_round(price, false, true, candle.time_ms);
+                sim.paused = Some((candle.time_ms, "回测模拟资金归零（爆仓）".to_string()));
+                break;
+            }
         }
 
         // Strict close-bar evaluation of optional RSI & trend EMA filters (no lookahead).
@@ -663,15 +693,6 @@ pub(crate) fn run_martingale_with_curve(
         }
 
         sim.record_drawdown_and_peak();
-        let equity = sim.equity();
-        let realized_net = sim.net_realized();
-        let unrealized = sim.unrealized();
-        let raw_dd = sim.peak_equity.saturating_sub(equity).max(Decimal::ZERO);
-        let dd_pct = raw_dd
-            .checked_div(params.capital)
-            .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
-            .unwrap_or(Decimal::MAX)
-            .round_dp(2);
         let pos_notional = sim
             .size
             .abs()
@@ -681,16 +702,27 @@ pub(crate) fn run_martingale_with_curve(
         notional_sum = notional_sum
             .checked_add(pos_notional)
             .unwrap_or(Decimal::MAX);
-        raw_curve.push(BacktestCurvePoint {
-            time_ms: candle.time_ms,
-            price: sim.market,
-            net_total: equity.round_dp(4),
-            realized_net: realized_net.round_dp(4),
-            unrealized_pnl: unrealized.round_dp(4),
-            drawdown: raw_dd.round_dp(4),
-            drawdown_pct: dd_pct,
-            position_notional: pos_notional,
-        });
+        if collect_curve {
+            let equity = sim.equity();
+            let realized_net = sim.net_realized();
+            let unrealized = sim.unrealized();
+            let raw_dd = sim.peak_equity.saturating_sub(equity).max(Decimal::ZERO);
+            let dd_pct = raw_dd
+                .checked_div(params.capital)
+                .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
+                .unwrap_or(Decimal::MAX)
+                .round_dp(2);
+            raw_curve.push(BacktestCurvePoint {
+                time_ms: candle.time_ms,
+                price: sim.market,
+                net_total: equity.round_dp(4),
+                realized_net: realized_net.round_dp(4),
+                unrealized_pnl: unrealized.round_dp(4),
+                drawdown: raw_dd.round_dp(4),
+                drawdown_pct: dd_pct,
+                position_notional: pos_notional,
+            });
+        }
     }
 
     let (buy_hold_return_pct, buy_hold_max_drawdown_pct) = compute_buy_hold_benchmark(candles);
@@ -763,10 +795,20 @@ pub(crate) fn run_martingale_with_curve(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn sweep_martingale(
     base: &MartingaleBacktestParams,
     input: &MartingaleSweepInput,
     candles: &[Candle],
+) -> Result<Vec<MartingaleSweepRow>> {
+    sweep_martingale_cancelable(base, input, candles, None)
+}
+
+pub(crate) fn sweep_martingale_cancelable(
+    base: &MartingaleBacktestParams,
+    input: &MartingaleSweepInput,
+    candles: &[Candle],
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<MartingaleSweepRow>> {
     ensure!(
         !input.price_deviation_pct.is_empty()
@@ -791,13 +833,16 @@ pub(crate) fn sweep_martingale(
         for &step in &input.step_scale {
             for &vol in &input.volume_scale {
                 for &tp in &input.take_profit_pct {
+                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        bail!("回测任务已取消或超时");
+                    }
                     let mut params = base.clone();
                     params.config.price_deviation_pct = dev;
                     params.config.step_scale = step;
                     params.config.volume_scale = vol;
                     params.config.take_profit_pct = tp;
-                    let out =
-                        run_martingale_with_curve(&params, candles, 32).with_context(|| {
+                    let out = run_martingale_with_curve_cancelable(&params, candles, 0, cancelled)
+                        .with_context(|| {
                             format!(
                                 "偏离 {dev}% / 间距倍数 {step} / 倍投 {vol} / 止盈 {tp}% 扫描失败"
                             )

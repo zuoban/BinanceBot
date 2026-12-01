@@ -405,9 +405,10 @@ async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
         "funding_rate_8h": "0",
         "capital": "1000"
     });
-    let (status_tr, body_tr) = post_json(&router, "/api/backtest", trend_req).await;
+    let (status_tr, body_tr) = post_json(&router, "/api/backtest", trend_req.clone()).await;
     assert_eq!(status_tr, StatusCode::OK, "body={body_tr}");
     assert_eq!(body_tr["data"]["strategy_type"], "trend");
+    assert_eq!(body_tr["data"]["direction"], "BOTH");
     assert_eq!(
         body_tr["data"]["trend_sweep_rows"]
             .as_array()
@@ -415,5 +416,12 @@ async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
             .len(),
         4
     );
+
+    // Trend backtest must reject interval mismatch with trend_config.kline_interval.
+    let mut bad_interval_req = trend_req;
+    bad_interval_req["interval"] = serde_json::json!("15m");
+    let (status_bad, body_bad) = post_json(&router, "/api/backtest", bad_interval_req).await;
+    assert_eq!(status_bad, StatusCode::BAD_REQUEST, "body={body_bad}");
+    assert_eq!(body_bad["success"], false);
     server.abort();
 }

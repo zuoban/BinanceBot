@@ -1,6 +1,9 @@
 use super::data::{fetch_klines, parse_csv, validate_kline_interval, MAX_BACKTEST_DAYS};
-use super::{sweep, BacktestParams, BacktestReport, Candle, SweepRow};
-use crate::config::{AppConfig, GridConfig};
+use super::{
+    run_martingale_with_curve, run_trend_with_curve, sweep, BacktestParams, BacktestReport, Candle,
+    MartingaleBacktestParams, SweepRow, TrendBacktestParams,
+};
+use crate::config::{AppConfig, GridConfig, MartingaleConfig, TrendConfig, TrendDirectionMode};
 use crate::exchange::client::BinanceFuturesClient;
 use crate::strategy::precision::SymbolRules;
 use crate::types::GridDirection;
@@ -9,10 +12,18 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum StrategyArg {
+    Grid,
+    Martingale,
+    Trend,
+}
+
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum DirectionArg {
     Long,
     Short,
+    Both,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -33,10 +44,16 @@ pub struct BacktestArgs {
     /// How many days back to download.
     #[arg(long, default_value_t = 7)]
     pub days: u32,
+    /// Strategy type to replay: grid (default), martingale, or trend.
+    #[arg(long, value_enum, default_value_t = StrategyArg::Grid)]
+    pub strategy: StrategyArg,
+    /// Optional JSON config file for martingale or trend strategy parameters.
+    #[arg(long)]
+    pub config_json: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = DirectionArg::Long)]
     pub direction: DirectionArg,
-    /// Grid spacing. Comma-separated values run a sweep, e.g. `0.5,1,2`.
-    #[arg(long, value_delimiter = ',', required = true)]
+    /// Grid spacing (required for grid strategy). Comma-separated values run a sweep, e.g. `0.5,1,2`.
+    #[arg(long, value_delimiter = ',')]
     pub grid_interval: Vec<Decimal>,
     /// Order amount per grid; comma-separated values run a sweep.
     #[arg(long, value_delimiter = ',', default_value = "100")]
@@ -62,6 +79,12 @@ pub struct BacktestArgs {
     /// Maker fee as a fraction of notional.
     #[arg(long, default_value = "0.0002")]
     pub maker_fee: Decimal,
+    /// Taker fee as a fraction of notional (used by martingale/trend market orders).
+    #[arg(long, default_value = "0.0005")]
+    pub taker_fee: Decimal,
+    /// Market order slippage in basis points (used by martingale/trend).
+    #[arg(long, default_value = "2")]
+    pub slippage_bps: Decimal,
     /// Funding rate per 8 hours as a fraction of notional (positive: longs pay).
     #[arg(long, default_value = "0")]
     pub funding_rate: Decimal,
@@ -259,13 +282,25 @@ fn validate_cli_args(args: &BacktestArgs) -> Result<()> {
             "--days 必须在 1..={MAX_BACKTEST_DAYS} 之间"
         );
     }
-    ensure!(
-        !args.grid_interval.is_empty()
-            && !args.amount.is_empty()
-            && !args.buy_window.is_empty()
-            && !args.sell_window.is_empty(),
-        "至少需要一组参数"
-    );
+    if args.strategy == StrategyArg::Grid {
+        ensure!(
+            !args.grid_interval.is_empty()
+                && !args.amount.is_empty()
+                && !args.buy_window.is_empty()
+                && !args.sell_window.is_empty(),
+            "网格回测需要提供 --grid-interval 及至少一组参数"
+        );
+        ensure!(
+            !matches!(args.direction, DirectionArg::Both),
+            "网格回测仅支持 --direction long 或 short"
+        );
+    }
+    if args.strategy == StrategyArg::Martingale {
+        ensure!(
+            !matches!(args.direction, DirectionArg::Both),
+            "马丁格尔回测仅支持 --direction long 或 short"
+        );
+    }
     Ok(())
 }
 
@@ -287,11 +322,83 @@ pub async fn run_cli(args: &BacktestArgs) -> Result<()> {
     validate_cli_args(args)?;
     let rules = load_rules(args).await?;
     let candles = load_backtest_candles(args).await?;
+    match args.strategy {
+        StrategyArg::Martingale => {
+            let mut cfg: MartingaleConfig = match &args.config_json {
+                Some(path) => serde_json::from_str(
+                    &std::fs::read_to_string(path).with_context(|| format!("无法读取 {path:?}"))?,
+                )
+                .context("无法解析马丁格尔配置 JSON")?,
+                None => MartingaleConfig {
+                    direction: match args.direction {
+                        DirectionArg::Short => GridDirection::Short,
+                        DirectionArg::Long | DirectionArg::Both => GridDirection::Long,
+                    },
+                    ..Default::default()
+                },
+            };
+            if args.max_position.is_some() {
+                cfg.max_position_usdc = args.max_position;
+            }
+            let params = MartingaleBacktestParams {
+                config: cfg,
+                rules,
+                maker_fee_rate: args.maker_fee,
+                taker_fee_rate: args.taker_fee,
+                slippage_bps: args.slippage_bps,
+                funding_rate_8h: args.funding_rate,
+                capital: args.capital,
+            };
+            let out = run_martingale_with_curve(&params, &candles, 0)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&out.report)?);
+            } else {
+                print_report(&out.report, &candles, args.capital);
+            }
+            return Ok(());
+        }
+        StrategyArg::Trend => {
+            let mut cfg: TrendConfig = match &args.config_json {
+                Some(path) => serde_json::from_str(
+                    &std::fs::read_to_string(path).with_context(|| format!("无法读取 {path:?}"))?,
+                )
+                .context("无法解析 CTA 趋势配置 JSON")?,
+                None => TrendConfig {
+                    direction: match args.direction {
+                        DirectionArg::Long => TrendDirectionMode::Long,
+                        DirectionArg::Short => TrendDirectionMode::Short,
+                        DirectionArg::Both => TrendDirectionMode::Both,
+                    },
+                    kline_interval: args.interval.clone(),
+                    ..Default::default()
+                },
+            };
+            if args.max_position.is_some() {
+                cfg.max_position_usdc = args.max_position;
+            }
+            let params = TrendBacktestParams {
+                config: cfg,
+                rules,
+                taker_fee_rate: args.taker_fee,
+                slippage_bps: args.slippage_bps,
+                funding_rate_8h: args.funding_rate,
+                capital: args.capital,
+            };
+            let out = run_trend_with_curve(&params, &candles, 0)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&out.report)?);
+            } else {
+                print_report(&out.report, &candles, args.capital);
+            }
+            return Ok(());
+        }
+        StrategyArg::Grid => {}
+    }
     let base = BacktestParams {
         grid: GridConfig {
             direction: match args.direction {
-                DirectionArg::Long => GridDirection::Long,
                 DirectionArg::Short => GridDirection::Short,
+                DirectionArg::Long | DirectionArg::Both => GridDirection::Long,
             },
             grid_interval: args.grid_interval[0],
             order_amount_usdc: args.amount[0],
