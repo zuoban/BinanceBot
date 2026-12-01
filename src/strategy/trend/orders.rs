@@ -52,18 +52,7 @@ pub(super) fn opening_side_for_dir(dir: crate::types::GridDirection) -> OrderSid
     }
 }
 
-pub(super) fn execution_price(order: &BinanceOrderResponse, fallback: Decimal) -> Decimal {
-    order
-        .avg_price
-        .filter(|p| *p > Decimal::ZERO)
-        .unwrap_or_else(|| {
-            if order.price > Decimal::ZERO {
-                order.price
-            } else {
-                fallback
-            }
-        })
-}
+pub(super) use crate::strategy::core::execution_price;
 
 pub(super) fn closing_side_for_state(side: TrendPositionState) -> OrderSide {
     match side {

@@ -267,7 +267,7 @@ pub(crate) fn run(params: &BacktestParams, candles: &[Candle]) -> Result<Backtes
     Ok(run_internal(params, candles, None, None)?.report)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn run_with_curve(
     params: &BacktestParams,
     candles: &[Candle],

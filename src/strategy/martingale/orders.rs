@@ -47,16 +47,6 @@ pub(super) fn fallback_market_client_id() -> String {
     format!("mfb_{}", short_uid())
 }
 
-#[allow(dead_code)]
-pub(super) fn is_martingale_client_id(cid: &str) -> bool {
-    cid.starts_with("mb_")
-        || cid.starts_with("ms_")
-        || cid.starts_with("mtp_")
-        || cid.starts_with("msl_")
-        || cid.starts_with("mc_")
-        || cid.starts_with("mfb_")
-}
-
 pub(super) fn is_safety_client_id(cid: &str) -> bool {
     cid.starts_with("ms_")
 }
@@ -83,18 +73,7 @@ pub(super) fn order_role_from_cid(cid: &str) -> String {
     "马丁成交".to_string()
 }
 
-pub(super) fn execution_price(order: &BinanceOrderResponse, fallback: Decimal) -> Decimal {
-    order
-        .avg_price
-        .filter(|p| *p > Decimal::ZERO)
-        .unwrap_or_else(|| {
-            if order.price > Decimal::ZERO {
-                order.price
-            } else {
-                fallback
-            }
-        })
-}
+pub(super) use crate::strategy::core::execution_price;
 
 pub(super) fn calculate_market_quantity(
     rules: &SymbolRules,

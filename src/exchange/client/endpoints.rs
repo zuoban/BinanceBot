@@ -887,7 +887,6 @@ impl BinanceFuturesClient {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn get_symbol_hedge_positions_for_periodic_sync(
         &self,
         symbol: &str,

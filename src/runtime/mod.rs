@@ -100,7 +100,6 @@ pub struct TradingRuntime {
     position_cache: Arc<PositionCache>,
     market_cache: Arc<MarketCache>,
     market_hub: Arc<MarketStreamHub>,
-    #[allow(dead_code)]
     kline_hub: Arc<KlineStreamHub>,
     user_data_hub: Arc<UserDataHub>,
     rate_limiter: Arc<RateLimiter>,

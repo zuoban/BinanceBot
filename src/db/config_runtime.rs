@@ -202,7 +202,7 @@ impl Database {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn delete_strategy_runtime_state(
         &self,
         strategy_id: &str,

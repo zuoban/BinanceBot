@@ -28,20 +28,20 @@ export function TrendPreview<Values extends Partial<TrendConfig>>({
   const [typedPrice, setTypedPrice] = useState('');
   const [typedAtr, setTypedAtr] = useState('');
 
-  const direction = (Form.useWatch('direction', form) as TrendConfig['direction'] | undefined) ?? DEFAULT_TREND.direction;
-  const klineInterval = (Form.useWatch('kline_interval', form) as string | undefined) ?? DEFAULT_TREND.kline_interval;
-  const template = (Form.useWatch('template', form) as TrendConfig['template'] | undefined) ?? DEFAULT_TREND.template;
-  const sizing = (Form.useWatch('sizing', form) as TrendConfig['sizing'] | undefined) ?? DEFAULT_TREND.sizing;
-  const atrPeriod = Number(Form.useWatch('atr_period', form) ?? DEFAULT_TREND.atr_period);
-  const stopAtrMult = (Form.useWatch('stop_atr_mult', form) as string | null | undefined) ?? null;
-  const trailingActivationPct = (Form.useWatch('trailing_activation_pct', form) as string | null | undefined) ?? null;
-  const trailingCallbackPct = (Form.useWatch('trailing_callback_pct', form) as string | null | undefined) ?? null;
-  const trailingAtrMult = (Form.useWatch('trailing_atr_mult', form) as string | null | undefined) ?? null;
-  const slUpdateDebouncePct = (Form.useWatch('sl_update_debounce_pct', form) as string | undefined) ?? DEFAULT_TREND.sl_update_debounce_pct;
-  const maxPositionUsdc = (Form.useWatch('max_position_usdc', form) as string | null | undefined) ?? null;
-  const adxEnabled = Form.useWatch('adx_filter_enabled' as keyof Values, form) as boolean | undefined;
-  const adxPeriod = Form.useWatch('adx_period' as keyof Values, form) as number | undefined;
-  const adxMinAdx = Form.useWatch('adx_min_adx' as keyof Values, form) as string | undefined;
+  const direction = (Form.useWatch('direction', { form, preserve: true }) as TrendConfig['direction'] | undefined) ?? DEFAULT_TREND.direction;
+  const klineInterval = (Form.useWatch('kline_interval', { form, preserve: true }) as string | undefined) ?? DEFAULT_TREND.kline_interval;
+  const template = (Form.useWatch('template', { form, preserve: true }) as TrendConfig['template'] | undefined) ?? DEFAULT_TREND.template;
+  const sizing = (Form.useWatch('sizing', { form, preserve: true }) as TrendConfig['sizing'] | undefined) ?? DEFAULT_TREND.sizing;
+  const atrPeriod = Number(Form.useWatch('atr_period', { form, preserve: true }) ?? DEFAULT_TREND.atr_period);
+  const stopAtrMult = (Form.useWatch('stop_atr_mult', { form, preserve: true }) as string | null | undefined) ?? null;
+  const trailingActivationPct = (Form.useWatch('trailing_activation_pct', { form, preserve: true }) as string | null | undefined) ?? null;
+  const trailingCallbackPct = (Form.useWatch('trailing_callback_pct', { form, preserve: true }) as string | null | undefined) ?? null;
+  const trailingAtrMult = (Form.useWatch('trailing_atr_mult', { form, preserve: true }) as string | null | undefined) ?? null;
+  const slUpdateDebouncePct = (Form.useWatch('sl_update_debounce_pct', { form, preserve: true }) as string | undefined) ?? DEFAULT_TREND.sl_update_debounce_pct;
+  const maxPositionUsdc = (Form.useWatch('max_position_usdc', { form, preserve: true }) as string | null | undefined) ?? null;
+  const adxEnabled = Form.useWatch('adx_filter_enabled' as keyof Values, { form, preserve: true }) as boolean | undefined;
+  const adxPeriod = Form.useWatch('adx_period' as keyof Values, { form, preserve: true }) as number | undefined;
+  const adxMinAdx = Form.useWatch('adx_min_adx' as keyof Values, { form, preserve: true }) as string | undefined;
 
   const cleanMark = positiveDecimalText(markPrice);
   const hasMark = cleanMark !== null;
