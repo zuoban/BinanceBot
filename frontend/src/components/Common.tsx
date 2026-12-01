@@ -56,7 +56,7 @@ const statusTier: Record<Status, Signal> = {
 export const StatusTag = ({ status }: { status: Status }) => <SignalChip tier={statusTier[status]} icon={<span className={`status-dot status-dot-${status.toLowerCase()}`} />}>{statusLabel[status]}</SignalChip>;
 export function DirectionTag({ direction }: { direction: Direction | TrendDirectionMode }) {
   if (direction === 'BOTH') {
-    return <span className="strategy-direction strategy-direction-long" role="img" aria-label={`策略方向：${directionLabel(direction)}`}><SwapOutlined />{directionLabel(direction)}</span>;
+    return <span className="strategy-direction strategy-direction-both" role="img" aria-label={`策略方向：${directionLabel(direction)}`}><SwapOutlined />{directionLabel(direction)}</span>;
   }
   const short = direction === 'SHORT';
   return <span className={`strategy-direction strategy-direction-${short ? 'short' : 'long'}`} role="img" aria-label={`策略方向：${directionLabel(direction)}`}>{short ? <ArrowDownOutlined /> : <ArrowUpOutlined />}{directionLabel(direction)}</span>;
@@ -66,6 +66,9 @@ export function SideTag({ side, label }: { side: 'BUY' | 'SELL'; label?: string 
   return <span className={`side-tag side-${buy ? 'buy' : 'sell'}`}><span aria-hidden="true">{buy ? '↑' : '↓'}</span>{label ?? (buy ? '买入' : '卖出')}</span>;
 }
 export function DirectionText({ direction }: { direction: Direction | TrendDirectionMode }) {
+  if (direction === 'BOTH') {
+    return <span className="side-tag side-both"><span aria-hidden="true">⇅</span>{directionLabel(direction)}</span>;
+  }
   return <SideTag side={direction === 'SHORT' ? 'SELL' : 'BUY'} label={directionLabel(direction)} />;
 }
 export function Pnl({ value, compact = false }: { value: unknown; compact?: boolean }) {

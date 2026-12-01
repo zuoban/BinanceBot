@@ -77,6 +77,8 @@ const sharedCssTokens = {
   '--space-4': `${dimensions.space4}px`, '--space-5': `${dimensions.space5}px`, '--space-6': `${dimensions.space6}px`, '--space-8': `${dimensions.space8}px`,
   '--text-xs': `${dimensions.textXs}px`, '--text-sm': `${dimensions.textSm}px`, '--text-base': `${dimensions.textBase}px`,
   '--text-section': `${dimensions.textSection}px`, '--text-metric': `${dimensions.textMetric}px`, '--text-title': `${dimensions.textTitle}px`,
+  '--control-height': `${dimensions.controlHeight}px`,
+  '--control-height-sm': `${dimensions.controlHeightSM}px`,
   '--control-touch': `${dimensions.controlTouch}px`,
   '--z-sticky-tabs': '3', '--z-savebar': '4', '--z-nav': '10', '--z-skip-link': '100',
 } as const;

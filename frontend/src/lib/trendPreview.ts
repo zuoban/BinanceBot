@@ -111,87 +111,119 @@ function roundToPrecision(value: Fixed, step: Fixed | null, mode: 'floor' | 'rou
   return { n: units * stepScaled, s: scale };
 }
 
-export function validateTrendConfig(config: TrendConfig): string[] {
-  const errors: string[] = [];
+export function validateTrendConfigFieldErrors(config: TrendConfig): Record<string, string> {
+  const fieldErrors: Record<string, string> = {};
+  const setErr = (key: string, msg: string) => {
+    if (!fieldErrors[key]) fieldErrors[key] = msg;
+  };
   const allowedIntervals = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']);
   if (!allowedIntervals.has(config.kline_interval)) {
-    errors.push('不支持的信号 K 线周期');
+    setErr('kline_interval', '不支持的信号 K 线周期');
   }
   if (!Number.isInteger(config.atr_period) || config.atr_period < 2 || config.atr_period > 100) {
-    errors.push('ATR 周期必须在 2 到 100 之间');
+    setErr('atr_period', 'ATR 周期必须在 2 到 100 之间');
   }
   if (config.template.template === 'donchian') {
     if (!Number.isInteger(config.template.entry_period) || config.template.entry_period < 2 || config.template.entry_period > 500) {
-      errors.push('唐奇安入场周期必须在 2 到 500 之间');
+      setErr('template.entry_period', '唐奇安入场周期必须在 2 到 500 之间');
     }
     if (!Number.isInteger(config.template.exit_period) || config.template.exit_period < 1 || config.template.exit_period > config.template.entry_period) {
-      errors.push('唐奇安离场周期必须在 1 与入场周期之间');
+      setErr('template.exit_period', '唐奇安离场周期必须在 1 与入场周期之间');
     }
     if (config.template.filter_ema_period !== null && (config.template.filter_ema_period < 5 || config.template.filter_ema_period > 500)) {
-      errors.push('趋势过滤 EMA 周期必须在 5 到 500 之间');
+      setErr('template.filter_ema_period', '趋势过滤 EMA 周期必须在 5 到 500 之间');
     }
   } else if (config.template.template === 'dual_ema') {
     if (config.template.fast_period < 2 || config.template.fast_period > 100) {
-      errors.push('快线 EMA 周期必须在 2 到 100 之间');
+      setErr('template.fast_period', '快线 EMA 周期必须在 2 到 100 之间');
     }
     if (config.template.slow_period <= config.template.fast_period || config.template.slow_period > 500) {
-      errors.push('慢线 EMA 周期必须大于快线且不超过 500');
+      setErr('template.slow_period', '慢线 EMA 周期必须大于快线且不超过 500');
     }
     const spread = parseUnsignedDecimal(config.template.min_spread_pct);
     if (!spread || cmpFixed(spread, { n: 10n, s: 0 }) > 0) {
-      errors.push('最小均线差值比例必须在 0% 到 10% 之间');
+      setErr('template.min_spread_pct', '最小均线差值比例必须在 0% 到 10% 之间');
     }
     if (!Number.isInteger(config.template.cooldown_bars) || config.template.cooldown_bars < 0 || config.template.cooldown_bars > 20) {
-      errors.push('冷却柱数必须在 0 到 20 之间');
+      setErr('template.cooldown_bars', '冷却柱数必须在 0 到 20 之间');
     }
   } else {
     if (config.template.atr_period < 2 || config.template.atr_period > 100) {
-      errors.push('Supertrend ATR 周期必须在 2 到 100 之间');
+      setErr('template.atr_period', 'Supertrend ATR 周期必须在 2 到 100 之间');
     }
     const mult = parseUnsignedDecimal(config.template.multiplier);
     if (!mult || cmpFixed(mult, { n: 5n, s: 1 }) < 0 || cmpFixed(mult, { n: 10n, s: 0 }) > 0) {
-      errors.push('Supertrend 乘数必须在 0.5 到 10 之间');
+      setErr('template.multiplier', 'Supertrend 乘数必须在 0.5 到 10 之间');
     }
   }
 
   if (config.sizing.mode === 'fixed_notional') {
     const order = parseUnsignedDecimal(config.sizing.order_usdc);
     if (!order || order.n <= 0n) {
-      errors.push('单笔开仓名义价值必须大于 0');
+      setErr('sizing.order_usdc', '单笔开仓名义价值必须大于 0');
     }
   } else {
     const risk = parseUnsignedDecimal(config.sizing.risk_usdc);
     const mult = parseUnsignedDecimal(config.sizing.stop_atr_mult);
     const cap = parseUnsignedDecimal(config.sizing.max_position_usdc);
     if (!risk || risk.n <= 0n) {
-      errors.push('单笔风险金额必须大于 0');
+      setErr('sizing.risk_usdc', '单笔风险金额必须大于 0');
     }
     if (config.sizing.atr_period < 2 || config.sizing.atr_period > 100) {
-      errors.push('风险定仓 ATR 周期必须在 2 到 100 之间');
+      setErr('sizing.atr_period', '风险定仓 ATR 周期必须在 2 到 100 之间');
     }
     if (!mult || cmpFixed(mult, { n: 5n, s: 1 }) < 0 || cmpFixed(mult, { n: 10n, s: 0 }) > 0) {
-      errors.push('风险定仓止损倍数必须在 0.5 到 10 ATR 之间');
+      setErr('sizing.stop_atr_mult', '风险定仓止损倍数必须在 0.5 到 10 ATR 之间');
     }
     if (!cap || cap.n <= 0n) {
-      errors.push('风险定仓上限必须大于 0');
+      setErr('sizing.max_position_usdc', '风险定仓上限必须大于 0');
+    }
+  }
+
+  if (config.stop_atr_mult != null && String(config.stop_atr_mult).trim() !== '') {
+    const stopMult = parseUnsignedDecimal(config.stop_atr_mult);
+    if (!stopMult || cmpFixed(stopMult, { n: 5n, s: 1 }) < 0 || cmpFixed(stopMult, { n: 15n, s: 0 }) > 0) {
+      setErr('stop_atr_mult', '初始止损 ATR 倍数必须在 0.5 到 15 之间');
+    }
+  }
+  if (config.trailing_activation_pct != null && String(config.trailing_activation_pct).trim() !== '') {
+    const act = parseUnsignedDecimal(config.trailing_activation_pct);
+    if (!act || cmpFixed(act, { n: 100n, s: 0 }) > 0) {
+      setErr('trailing_activation_pct', '移动止损激活门槛必须在 0% 到 100% 之间');
+    }
+  }
+  if (config.trailing_callback_pct != null && String(config.trailing_callback_pct).trim() !== '') {
+    const cb = parseUnsignedDecimal(config.trailing_callback_pct);
+    if (!cb || cb.n <= 0n || cmpFixed(cb, { n: 50n, s: 0 }) > 0) {
+      setErr('trailing_callback_pct', '移动止损回撤比例必须在 (0%, 50%] 之间');
+    }
+  }
+  if (config.trailing_atr_mult != null && String(config.trailing_atr_mult).trim() !== '') {
+    const trAtr = parseUnsignedDecimal(config.trailing_atr_mult);
+    if (!trAtr || cmpFixed(trAtr, { n: 5n, s: 1 }) < 0 || cmpFixed(trAtr, { n: 15n, s: 0 }) > 0) {
+      setErr('trailing_atr_mult', 'ATR 吊灯移动止损倍数必须在 0.5 到 15 之间');
     }
   }
 
   const debounce = parseUnsignedDecimal(config.sl_update_debounce_pct);
   if (!debounce || debounce.n <= 0n || cmpFixed(debounce, { n: 10n, s: 0 }) > 0) {
-    errors.push('止损改单防抖阈值必须在 (0%, 10%] 之间');
+    setErr('sl_update_debounce_pct', '止损改单防抖阈值必须在 (0%, 10%] 之间');
   }
 
   if (config.adx_filter) {
     if (!Number.isInteger(config.adx_filter.period) || config.adx_filter.period < 2 || config.adx_filter.period > 100) {
-      errors.push('ADX 周期必须在 2 到 100 之间');
+      setErr('adx_period', 'ADX 周期必须在 2 到 100 之间');
     }
     const minAdx = parseUnsignedDecimal(config.adx_filter.min_adx);
     if (!minAdx || cmpFixed(minAdx, { n: 100n, s: 0 }) > 0) {
-      errors.push('ADX 最小趋势强度阈值必须在 0 到 100 之间');
+      setErr('adx_min_adx', 'ADX 最小趋势强度阈值必须在 0 到 100 之间');
     }
   }
-  return errors;
+  return fieldErrors;
+}
+
+export function validateTrendConfig(config: TrendConfig): string[] {
+  return [...new Set(Object.values(validateTrendConfigFieldErrors(config)))];
 }
 
 export function buildTrendPreview(input: TrendPreviewInput): TrendPreviewResult {

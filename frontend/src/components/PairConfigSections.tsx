@@ -3,8 +3,8 @@ import { Alert, Button, Card, Col, Form, Input, InputNumber, Row, Select, Switch
 import { describeNewGridConfig, describeNewMartingaleConfig, describeNewTrendConfig, diffGridConfig, diffMartingaleConfig, diffTrendConfig, type FieldChange, type MartingaleFieldChange, type TrendFieldChange } from '../lib/configDiff';
 import { positiveDecimalText, supertrendStopModeLabel } from '../lib/format';
 import { exceeds, gridIntervalError, isPercentDecimal, isPositiveDecimal, MAX_CONFIG_NOTIONAL_OR_PRICE, orderAmountError, priceRangeError } from '../lib/gridPreview';
-import { defaultMartingaleConfig, validateMartingaleConfigClient } from '../lib/martingalePreview';
-import { defaultTrendConfig, validateTrendConfig } from '../lib/trendPreview';
+import { defaultMartingaleConfig, validateMartingaleConfigFieldErrors } from '../lib/martingalePreview';
+import { defaultTrendConfig, validateTrendConfigFieldErrors } from '../lib/trendPreview';
 import { entryMarkExpiry, isEntryMarkFresh } from '../lib/portfolio';
 import { useExpired } from '../lib/useNow';
 import { AccountsContext } from '../lib/session';
@@ -570,10 +570,10 @@ export function PairMartingaleParamsSection({
       {scope === 'immediate' ? '立即生效' : '下一轮生效'}
     </Tag>
   );
-  const ladderValidator = () => ({
+  const fieldValidator = (fieldKey: string) => () => ({
     validator: () => {
-      const errs = validateMartingaleConfigClient(toMartingaleConfig(form.getFieldsValue(true)));
-      return errs.length ? Promise.reject(new Error(errs[0])) : Promise.resolve();
+      const err = validateMartingaleConfigFieldErrors(toMartingaleConfig(form.getFieldsValue(true)))[fieldKey];
+      return err ? Promise.reject(new Error(err)) : Promise.resolve();
     },
   });
 
@@ -616,7 +616,7 @@ export function PairMartingaleParamsSection({
         </Form.Item>
       </Col>
       <Col xs={24} md={12}>
-        <Form.Item name="max_safety_orders" label={<>最大安全单数{scopeTag('next_round')}</>} extra="范围 1–15" rules={[{ required: true }, ladderValidator]}>
+        <Form.Item name="max_safety_orders" label={<>最大安全单数{scopeTag('next_round')}</>} extra="范围 1–15" rules={[{ required: true }, fieldValidator('max_safety_orders')]}>
           <InputNumber min={1} max={15} precision={0} className="full-width-input" />
         </Form.Item>
       </Col>
@@ -642,17 +642,17 @@ export function PairMartingaleParamsSection({
         </Form.Item>
       </Col>
       <Col xs={24} md={12}>
-        <Form.Item name="price_deviation_pct" label={<>初始间距（%）{scopeTag('next_round')}</>} dependencies={['step_scale', 'max_safety_orders', 'direction']} extra="第 1 档安全单相对首单价格的偏离百分比" rules={[{ required: true, message: '请输入初始间距' }, ladderValidator]}>
+        <Form.Item name="price_deviation_pct" label={<>初始间距（%）{scopeTag('next_round')}</>} dependencies={['step_scale', 'max_safety_orders', 'direction']} extra="第 1 档安全单相对首单价格的偏离百分比" rules={[{ required: true, message: '请输入初始间距' }, fieldValidator('price_deviation_pct')]}>
           <InputNumber stringMode min="0" className="full-width-input" />
         </Form.Item>
       </Col>
       <Col xs={24} md={12}>
-        <Form.Item name="step_scale" label={<>间距倍数{scopeTag('next_round')}</>} dependencies={['price_deviation_pct', 'max_safety_orders', 'direction']} extra="范围 [1.0, 5.0]" rules={[{ required: true, message: '请输入间距倍数' }, ladderValidator]}>
+        <Form.Item name="step_scale" label={<>间距倍数{scopeTag('next_round')}</>} dependencies={['price_deviation_pct', 'max_safety_orders', 'direction']} extra="范围 [1.0, 5.0]" rules={[{ required: true, message: '请输入间距倍数' }, fieldValidator('step_scale')]}>
           <InputNumber stringMode min="1" max="5" className="full-width-input" />
         </Form.Item>
       </Col>
       <Col xs={24} md={12}>
-        <Form.Item name="volume_scale" label={<>金额倍数{scopeTag('next_round')}</>} extra="范围 [1.0, 5.0]，每档安全单按此倍数放大" rules={[{ required: true, message: '请输入金额倍数' }, ladderValidator]}>
+        <Form.Item name="volume_scale" label={<>金额倍数{scopeTag('next_round')}</>} extra="范围 [1.0, 5.0]，每档安全单按此倍数放大" rules={[{ required: true, message: '请输入金额倍数' }, fieldValidator('volume_scale')]}>
           <InputNumber stringMode min="1" max="5" className="full-width-input" />
         </Form.Item>
       </Col>
@@ -678,12 +678,12 @@ export function PairMartingaleParamsSection({
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name="entry_rsi_period" label="RSI 周期 (2–100)" rules={[{ required: true }]}>
+          <Form.Item name="entry_rsi_period" label="RSI 周期 (2–100)" rules={[{ required: true }, fieldValidator('entry_rsi_period')]}>
             <InputNumber min={2} max={100} precision={0} className="full-width-input" />
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name="entry_rsi_threshold" label={`触发阈值 (${direction === 'SHORT' ? '≥' : '≤'})`} rules={[{ required: true, message: '请输入阈值' }, ladderValidator]}>
+          <Form.Item name="entry_rsi_threshold" label={`触发阈值 (${direction === 'SHORT' ? '≥' : '≤'})`} rules={[{ required: true, message: '请输入阈值' }, fieldValidator('entry_rsi_threshold')]}>
             <InputNumber stringMode min="1" max="99" className="full-width-input" />
           </Form.Item>
         </Col>
@@ -700,7 +700,7 @@ export function PairMartingaleParamsSection({
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name="trend_ema_period" label="EMA 周期 (5–500)" rules={[{ required: true }, ladderValidator]}>
+          <Form.Item name="trend_ema_period" label="EMA 周期 (5–500)" rules={[{ required: true }, fieldValidator('trend_ema_period')]}>
             <InputNumber min={5} max={500} precision={0} className="full-width-input" />
           </Form.Item>
         </Col>
@@ -711,10 +711,10 @@ export function PairMartingaleParamsSection({
 
 export function PairMartingaleRiskSection({ adding, form }: { adding: boolean; form: FormInstance<FormValues> }) {
   const scopeTag = adding ? null : <Tag color="green" style={{ marginLeft: 6 }}>立即生效</Tag>;
-  const ladderValidator = () => ({
+  const fieldValidator = (fieldKey: string) => () => ({
     validator: () => {
-      const errs = validateMartingaleConfigClient(toMartingaleConfig(form.getFieldsValue(true)));
-      return errs.length ? Promise.reject(new Error(errs[0])) : Promise.resolve();
+      const err = validateMartingaleConfigFieldErrors(toMartingaleConfig(form.getFieldsValue(true)))[fieldKey];
+      return err ? Promise.reject(new Error(err)) : Promise.resolve();
     },
   });
 
@@ -723,12 +723,12 @@ export function PairMartingaleRiskSection({ adding, form }: { adding: boolean; f
       <Card title="止盈与轮次控制">
         <Row gutter={[20, 16]}>
           <Col span={24}>
-            <Form.Item name="take_profit_pct" label={<>止盈比例（%）{scopeTag}</>} dependencies={['trailing_tp_callback_pct']} extra="相对当前持仓均价的盈利目标百分比" rules={[{ required: true, message: '请输入止盈比例' }, ladderValidator]}>
+            <Form.Item name="take_profit_pct" label={<>止盈比例（%）{scopeTag}</>} dependencies={['trailing_tp_callback_pct']} extra="相对当前持仓均价的盈利目标百分比" rules={[{ required: true, message: '请输入止盈比例' }, fieldValidator('take_profit_pct')]}>
               <InputNumber stringMode min="0" className="full-width-input" />
             </Form.Item>
           </Col>
           <Col span={24}>
-            <Form.Item name="trailing_tp_callback_pct" label={<>追踪止盈回调幅度（%，留空关闭）{scopeTag}</>} dependencies={['take_profit_pct']} extra="触及止盈线后激活追踪，回撤该幅度时市价平仓；须严格小于止盈比例" rules={[ladderValidator]}>
+            <Form.Item name="trailing_tp_callback_pct" label={<>追踪止盈回调幅度（%，留空关闭）{scopeTag}</>} dependencies={['take_profit_pct']} extra="触及止盈线后激活追踪，回撤该幅度时市价平仓；须严格小于止盈比例" rules={[fieldValidator('trailing_tp_callback_pct')]}>
               <InputNumber stringMode min="0" className="full-width-input" />
             </Form.Item>
           </Col>
@@ -744,7 +744,7 @@ export function PairMartingaleRiskSection({ adding, form }: { adding: boolean; f
       <Card title="硬止损与仓位保护">
         <Row gutter={[20, 16]}>
           <Col span={24}>
-            <Form.Item name="stop_loss_pct" label={<>全轮硬止损比例（%，留空关闭）{scopeTag}</>} dependencies={['price_deviation_pct', 'step_scale', 'max_safety_orders', 'direction']} extra="相对首单价格的最大不利偏离；若启用，须严格大于最后 1 档安全单累计偏离" rules={[ladderValidator]}>
+            <Form.Item name="stop_loss_pct" label={<>全轮硬止损比例（%，留空关闭）{scopeTag}</>} dependencies={['price_deviation_pct', 'step_scale', 'max_safety_orders', 'direction']} extra="相对首单价格的最大不利偏离；若启用，须严格大于最后 1 档安全单累计偏离" rules={[fieldValidator('stop_loss_pct')]}>
               <InputNumber stringMode min="0" className="full-width-input" />
             </Form.Item>
           </Col>
@@ -754,7 +754,7 @@ export function PairMartingaleRiskSection({ adding, form }: { adding: boolean; f
             </Form.Item>
           </Col>
           <Col span={24}>
-            <Form.Item name="stop_loss_cooldown_bars" label={<>止损后冷却 K 线根数（0 关闭）{scopeTag}</>} extra="允许止损后自动新开轮时，需额外等待该数量 K 线收线再开下一轮" rules={[ladderValidator]}>
+            <Form.Item name="stop_loss_cooldown_bars" label={<>止损后冷却 K 线根数（0 关闭）{scopeTag}</>} extra="允许止损后自动新开轮时，需额外等待该数量 K 线收线再开下一轮" rules={[fieldValidator('stop_loss_cooldown_bars')]}>
               <InputNumber min={0} max={200} precision={0} className="full-width-input" />
             </Form.Item>
           </Col>
@@ -795,10 +795,10 @@ export function PairTrendParamsSection({
   const sizingMode = Form.useWatch(['sizing', 'mode'], form) ?? 'fixed_notional';
   const adxEnabled = Boolean(Form.useWatch('adx_filter_enabled', form));
   const lockCore = !adding && holdingPosition;
-  const trendValidator = () => ({
+  const trendFieldValidator = (fieldKey: string) => () => ({
     validator: () => {
-      const errs = validateTrendConfig(toTrendConfig(form.getFieldsValue(true)));
-      return errs.length ? Promise.reject(new Error(errs[0])) : Promise.resolve();
+      const err = validateTrendConfigFieldErrors(toTrendConfig(form.getFieldsValue(true)))[fieldKey];
+      return err ? Promise.reject(new Error(err)) : Promise.resolve();
     },
   });
 
@@ -831,51 +831,51 @@ export function PairTrendParamsSection({
       </Col>
       {tplType === 'donchian' && <>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'entry_period']} label="突破入场周期" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'entry_period']} label="突破入场周期" dependencies={[['template', 'exit_period']]} rules={[{ required: true }, trendFieldValidator('template.entry_period')]}>
             <InputNumber min={2} max={500} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'exit_period']} label="反向离场周期" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'exit_period']} label="反向离场周期" dependencies={[['template', 'entry_period']]} rules={[{ required: true }, trendFieldValidator('template.exit_period')]}>
             <InputNumber min={1} max={500} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'filter_ema_period']} label="EMA 趋势过滤（可选）" extra="留空关闭；如 100" rules={[trendValidator]}>
+          <Form.Item name={['template', 'filter_ema_period']} label="EMA 趋势过滤（可选）" extra="留空关闭；如 100" rules={[trendFieldValidator('template.filter_ema_period')]}>
             <InputNumber min={5} max={500} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
       </>}
       {tplType === 'dual_ema' && <>
         <Col xs={24} md={6}>
-          <Form.Item name={['template', 'fast_period']} label="快线 EMA" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'fast_period']} label="快线 EMA" dependencies={[['template', 'slow_period']]} rules={[{ required: true }, trendFieldValidator('template.fast_period')]}>
             <InputNumber min={2} max={100} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['template', 'slow_period']} label="慢线 EMA" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'slow_period']} label="慢线 EMA" dependencies={[['template', 'fast_period']]} rules={[{ required: true }, trendFieldValidator('template.slow_period')]}>
             <InputNumber min={3} max={500} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['template', 'min_spread_pct']} label="最小均线差 (%)" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'min_spread_pct']} label="最小均线差 (%)" rules={[{ required: true }, trendFieldValidator('template.min_spread_pct')]}>
             <InputNumber stringMode min="0" max="10" className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['template', 'cooldown_bars']} label="止损冷却柱数" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'cooldown_bars']} label="止损冷却柱数" rules={[{ required: true }, trendFieldValidator('template.cooldown_bars')]}>
             <InputNumber min={0} max={20} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
       </>}
       {tplType === 'supertrend' && <>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'atr_period']} label="Supertrend ATR" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'atr_period']} label="Supertrend ATR" rules={[{ required: true }, trendFieldValidator('template.atr_period')]}>
             <InputNumber min={2} max={100} precision={0} className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'multiplier']} label="通道乘数" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['template', 'multiplier']} label="通道乘数" rules={[{ required: true }, trendFieldValidator('template.multiplier')]}>
             <InputNumber stringMode min="0.5" max="10" className="full-width-input" disabled={lockCore} />
           </Form.Item>
         </Col>
@@ -909,12 +909,12 @@ export function PairTrendParamsSection({
       </Col>
       {adxEnabled && <>
         <Col xs={24} md={12}>
-          <Form.Item name="adx_period" label="ADX 周期 (2–100)" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name="adx_period" label="ADX 周期 (2–100)" rules={[{ required: true }, trendFieldValidator('adx_period')]}>
             <InputNumber min={2} max={100} precision={0} className="full-width-input" />
           </Form.Item>
         </Col>
         <Col xs={24} md={12}>
-          <Form.Item name="adx_min_adx" label="ADX 最小趋势强度 (0–100)" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name="adx_min_adx" label="ADX 最小趋势强度 (0–100)" rules={[{ required: true }, trendFieldValidator('adx_min_adx')]}>
             <InputNumber stringMode min="0" max="100" className="full-width-input" />
           </Form.Item>
         </Col>
@@ -942,22 +942,22 @@ export function PairTrendParamsSection({
         </Col>
       ) : <>
         <Col xs={24} md={6}>
-          <Form.Item name={['sizing', 'risk_usdc']} label="单笔最大风险金额" extra="按 ATR 止损距离反算张数" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['sizing', 'risk_usdc']} label="单笔最大风险金额" extra="按 ATR 止损距离反算张数" rules={[{ required: true }, trendFieldValidator('sizing.risk_usdc')]}>
             <InputNumber stringMode min="0" className="full-width-input" />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['sizing', 'atr_period']} label="定仓 ATR 周期" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['sizing', 'atr_period']} label="定仓 ATR 周期" rules={[{ required: true }, trendFieldValidator('sizing.atr_period')]}>
             <InputNumber min={2} max={100} precision={0} className="full-width-input" />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['sizing', 'stop_atr_mult']} label="风险止损倍数 (ATR)" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['sizing', 'stop_atr_mult']} label="风险止损倍数 (ATR)" rules={[{ required: true }, trendFieldValidator('sizing.stop_atr_mult')]}>
             <InputNumber stringMode min="0.5" max="10" className="full-width-input" />
           </Form.Item>
         </Col>
         <Col xs={24} md={6}>
-          <Form.Item name={['sizing', 'max_position_usdc']} label="单笔风险仓位上限" rules={[{ required: true }, trendValidator]}>
+          <Form.Item name={['sizing', 'max_position_usdc']} label="单笔风险仓位上限" rules={[{ required: true }, trendFieldValidator('sizing.max_position_usdc')]}>
             <InputNumber stringMode min="0" className="full-width-input" />
           </Form.Item>
         </Col>
@@ -967,10 +967,10 @@ export function PairTrendParamsSection({
 }
 
 export function PairTrendRiskSection({ form }: { form: FormInstance<FormValues> }) {
-  const trendValidator = () => ({
+  const trendFieldValidator = (fieldKey: string) => () => ({
     validator: () => {
-      const errs = validateTrendConfig(toTrendConfig(form.getFieldsValue(true)));
-      return errs.length ? Promise.reject(new Error(errs[0])) : Promise.resolve();
+      const err = validateTrendConfigFieldErrors(toTrendConfig(form.getFieldsValue(true)))[fieldKey];
+      return err ? Promise.reject(new Error(err)) : Promise.resolve();
     },
   });
   return <div className="config-risk-grid">
@@ -978,32 +978,32 @@ export function PairTrendRiskSection({ form }: { form: FormInstance<FormValues> 
       <Card title="ATR 初始止损与移动止损">
         <Row gutter={[20, 16]}>
           <Col xs={24} md={12}>
-            <Form.Item name="atr_period" label="风控 ATR 周期" rules={[{ required: true }, trendValidator]}>
+            <Form.Item name="atr_period" label="风控 ATR 周期" rules={[{ required: true }, trendFieldValidator('atr_period')]}>
               <InputNumber min={2} max={100} precision={0} className="full-width-input" />
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="stop_atr_mult" label="初始止损 ATR 倍数（可选）" extra="实盘同步挂载 closePosition STOP_MARKET" rules={[trendValidator]}>
+            <Form.Item name="stop_atr_mult" label="初始止损 ATR 倍数（可选）" extra="实盘同步挂载 closePosition STOP_MARKET" rules={[trendFieldValidator('stop_atr_mult')]}>
               <InputNumber stringMode min="0.5" max="15" className="full-width-input" />
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="trailing_activation_pct" label="移动止损激活门槛（%，可选）" extra="留空则入场即开始移动保护">
+            <Form.Item name="trailing_activation_pct" label="移动止损激活门槛（%，可选）" extra="留空则入场即开始移动保护" rules={[trendFieldValidator('trailing_activation_pct')]}>
               <InputNumber stringMode min="0" max="100" className="full-width-input" />
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="trailing_callback_pct" label="百分比回撤移动止损（%，可选）" extra="相对浮盈极值回撤百分比触发">
+            <Form.Item name="trailing_callback_pct" label="百分比回撤移动止损（%，可选）" extra="相对浮盈极值回撤百分比触发" rules={[trendFieldValidator('trailing_callback_pct')]}>
               <InputNumber stringMode min="0" max="50" className="full-width-input" />
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="trailing_atr_mult" label="ATR 吊灯移动止损倍数（可选）" extra="同时填回调%与吊灯倍数时取更紧保护">
+            <Form.Item name="trailing_atr_mult" label="ATR 吊灯移动止损倍数（可选）" extra="同时填回调%与吊灯倍数时取更紧保护" rules={[trendFieldValidator('trailing_atr_mult')]}>
               <InputNumber stringMode min="0.5" max="15" className="full-width-input" />
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="sl_update_debounce_pct" label="STOP_MARKET 改单防抖阈值（%）" extra="新止损位改善幅度不足该阈值时不改挂单，节省频率" rules={[{ required: true }, trendValidator]}>
+            <Form.Item name="sl_update_debounce_pct" label="STOP_MARKET 改单防抖阈值（%）" extra="新止损位改善幅度不足该阈值时不改挂单，节省频率" rules={[{ required: true }, trendFieldValidator('sl_update_debounce_pct')]}>
               <InputNumber stringMode min="0.01" max="10" className="full-width-input" />
             </Form.Item>
           </Col>

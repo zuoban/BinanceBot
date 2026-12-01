@@ -1,4 +1,4 @@
-import type { ApiResponse, Pair } from './types';
+import type { ApiResponse, Pair, TrendDirectionMode } from './types';
 
 const TOKEN_KEY = 'binance_bot_auth_token';
 let memoryToken: string | null = null;
@@ -75,6 +75,17 @@ export const post = <T,>(path: string, data: unknown, init?: Omit<ApiRequestInit
   api<T>(path, { ...init, method: 'POST', body: JSON.stringify(data) });
 export const strategyKey = (pair: Pick<Pair, 'symbol' | 'strategy_id'>) =>
   pair.strategy_id || pair.symbol;
+export const activeDirection = (
+  pair: Pick<Pair, 'strategy_type' | 'grid_config' | 'martingale_config' | 'trend_config'>,
+): TrendDirectionMode => {
+  if (pair.strategy_type === 'martingale' && pair.martingale_config?.direction) {
+    return pair.martingale_config.direction;
+  }
+  if (pair.strategy_type === 'trend' && pair.trend_config?.direction) {
+    return pair.trend_config.direction;
+  }
+  return pair.grid_config.direction;
+};
 export const pairPath = (pair: Pick<Pair, 'symbol' | 'scoped' | 'strategy_id'>, resource: string) =>
   pair.scoped
     ? pair.strategy_id

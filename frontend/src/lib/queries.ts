@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey, type UseQueryResult } from '@tanstack/react-query';
 import { api, pairPath, socketUrl, strategyKey, tokenStore } from './api';
-import { sameGridConfig } from './configDiff';
+import { sameGridConfig, sameMartingaleConfig, sameTrendConfig } from './configDiff';
 import { SNAPSHOT_STALE_MS } from './portfolio';
 import type { AccountFrame, AccountObservation, OverviewHistoryData, Overview, Pair, Snapshot, SocketMessage } from './types';
 import { useExpired } from './useNow';
@@ -11,6 +11,10 @@ const PAIRS_SYNC_REFRESH_MS = 6000;
 const TOKEN_CHAR_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 function samePair(left: Pair, right: Pair): boolean {
+  const sameMartingale = (!left.martingale_config && !right.martingale_config)
+    || (!!left.martingale_config && !!right.martingale_config && sameMartingaleConfig(left.martingale_config, right.martingale_config));
+  const sameTrend = (!left.trend_config && !right.trend_config)
+    || (!!left.trend_config && !!right.trend_config && sameTrendConfig(left.trend_config, right.trend_config));
   return left === right || (
     left.strategy_id === right.strategy_id
     && left.strategy_type === right.strategy_type
@@ -22,6 +26,8 @@ function samePair(left: Pair, right: Pair): boolean {
     && left.mode === right.mode
     && left.account_scope === right.account_scope
     && sameGridConfig(left.grid_config, right.grid_config)
+    && sameMartingale
+    && sameTrend
   );
 }
 
@@ -40,6 +46,8 @@ function syncPairsCacheFromOverview(client: QueryClient, entries: Overview['pair
       status: entry.snapshot.status,
       mode: entry.mode,
       grid_config: entry.snapshot.grid_config,
+      ...(entry.snapshot.martingale_config !== undefined && { martingale_config: entry.snapshot.martingale_config }),
+      ...(entry.snapshot.trend_config !== undefined && { trend_config: entry.snapshot.trend_config }),
       scoped: entry.scoped,
       ...(entry.snapshot.account_scope !== undefined && { account_scope: entry.snapshot.account_scope }),
     };

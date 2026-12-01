@@ -3,7 +3,7 @@ import { App, Button, Segmented, Table } from 'antd';
 import { CheckOutlined, CopyOutlined, DownloadOutlined } from '@ant-design/icons';
 import { Link, useInRouterContext } from 'react-router-dom';
 import type { ColumnsType } from 'antd/es/table';
-import { pairRoute } from '../lib/api';
+import { pairRoute, strategyRoute } from '../lib/api';
 import { useMountedRef } from '../lib/asyncGuard';
 import { compareSignedDecimals, parseSignedDecimal } from '../lib/decimal';
 import { ageText, beijingDay, number, price, quantity, time, trimFractionZeros } from '../lib/format';
@@ -19,6 +19,11 @@ const side = (value: string) => <SideTag side={value === 'BUY' ? 'BUY' : 'SELL'}
 const pendingSync = <SignalChip tier="yellow" compact>待同步</SignalChip>;
 const purposeLabel: Record<string, string> = { GRID: '网格', TAKE_PROFIT: '止盈', REMAINDER: '余量合并', REVERSE: '反手市价', LEGACY: '历史订单', UNVERIFIED: '待核实' };
 function orderPurpose(order: Order) {
+  const cid = order.client_order_id ?? '';
+  if (cid.startsWith('mb_')) return '马丁首单';
+  if (cid.startsWith('ms_')) return '马丁安全单';
+  if (cid.startsWith('mt_')) return '马丁止盈';
+  if (cid.startsWith('tr_')) return order.is_take_profit ? '趋势平仓' : '趋势信号';
   return purposeLabel[order.purpose] ?? (order.is_take_profit ? '止盈' : '历史订单');
 }
 
@@ -89,9 +94,10 @@ function Copyable({ value, children }: { value: string; children: React.ReactNod
     {children}{copied ? <CheckOutlined aria-hidden="true" /> : <CopyOutlined aria-hidden="true" />}
   </button>;
 }
-function SymbolCell({ symbol }: { symbol: string }) {
+function SymbolCell({ symbol, strategyId }: { symbol: string; strategyId?: string }) {
   const inRouter = useInRouterContext();
-  return inRouter ? <Link className="trade-symbol-link" to={pairRoute(symbol)}>{symbol}</Link> : <span>{symbol}</span>;
+  const to = strategyId ? strategyRoute(strategyId) : pairRoute(symbol);
+  return inRouter ? <Link className="trade-symbol-link" to={to}>{symbol}</Link> : <span>{symbol}</span>;
 }
 type SideFilter = 'ALL' | 'BUY' | 'SELL';
 const sideOptions: { value: SideFilter; label: string }[] = [{ value: 'ALL', label: '全部' }, { value: 'BUY', label: '买入' }, { value: 'SELL', label: '卖出' }];
@@ -214,7 +220,7 @@ export const TradesTable = memo(function TradesTable({ trades: allTrades, overvi
     trades.map(t => [time(t.timestamp), t.side === 'BUY' ? '买入' : '卖出', t.price, t.quantity, t.amount_usdc, t.pnl_verified ? t.realized_pnl : '待同步', t.pnl_verified ? exportTradeCommission(t) : '待同步', t.pnl_verified ? (t.is_maker ? 'Maker' : 'Taker') : '待同步', t.note]),
   )), [trades]);
   const columns = useMemo<ColumnsType<Trade>>(() => [
-    ...(overview ? [{ title: '交易对', dataIndex: 'symbol', className: 'trade-symbol', width: 130, render: (symbol: string) => <SymbolCell symbol={symbol} /> }] : []),
+    ...(overview ? [{ title: '交易对', dataIndex: 'symbol', className: 'trade-symbol', width: 130, render: (symbol: string, t: Trade) => <SymbolCell symbol={symbol} strategyId={t.strategy_id} /> }] : []),
     { title: '方向', dataIndex: 'side', render: side, width: 90, fixed: overview ? undefined : 'left' },
     { title: overview ? '成交时间' : '时间（北京）', className: 'table-numeric', dataIndex: 'timestamp', render: overview ? (value: string) => <RelativeTime value={value} /> : time, width: overview ? 90 : 185 },
     { title: '成交价格', align: 'right', className: 'table-numeric', dataIndex: 'price', render: (v: string) => overview ? price(v) : <Copyable value={v}>{price(v)}</Copyable> },
@@ -239,7 +245,7 @@ export const TradesTable = memo(function TradesTable({ trades: allTrades, overvi
       truncatedLimit={overview ? undefined : 50}
       totalFilteredCount={trades.length}
       renderMobileRows={() => (overview ? trades : trades.slice(0, 50)).map(trade => <li className="trade-list-item" key={trade.trade_id}>
-        <div className="trade-list-heading">{overview ? <><strong><SymbolCell symbol={trade.symbol} /></strong>{side(trade.side)}</> : <>{side(trade.side)}<strong><Copyable value={trade.price}>{price(trade.price)}</Copyable></strong></>}<RelativeTime value={trade.timestamp} className="trade-list-time" /></div>
+        <div className="trade-list-heading">{overview ? <><strong><SymbolCell symbol={trade.symbol} strategyId={trade.strategy_id} /></strong>{side(trade.side)}</> : <>{side(trade.side)}<strong><Copyable value={trade.price}>{price(trade.price)}</Copyable></strong></>}<RelativeTime value={trade.timestamp} className="trade-list-time" /></div>
         <dl>
           <div><dt>{overview ? '成交均价' : '数量'}</dt><dd>{overview ? price(trade.price) : quantity(trade.quantity)}</dd></div>
           <div><dt>金额</dt><dd>{number(trade.amount_usdc)}</dd></div>

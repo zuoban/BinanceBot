@@ -91,10 +91,12 @@ kbd {
 .strategy-direction { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border: 1px solid var(--border-hairline); border-radius: var(--radius-chip); background: var(--bg-raised); font-size: 12px; font-weight: 400; line-height: 1; white-space: nowrap; }
 .strategy-direction-long { color: var(--positive); }
 .strategy-direction-short { color: var(--negative); }
+.strategy-direction-both { color: var(--accent); border-color: var(--sig-yellow-line); background: var(--accent-soft); }
 
 .side-tag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .side-buy { color: var(--positive); }
 .side-sell { color: var(--negative); }
+.side-both { color: var(--accent); }
 .log-level { font: 500 11px/1 var(--font-mono); color: var(--text-muted); }
 .log-level-error { color: var(--sig-red); font-weight: 500; }
 .log-level-warn { color: var(--sig-yellow); font-weight: 500; }

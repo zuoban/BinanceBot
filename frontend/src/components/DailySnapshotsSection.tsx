@@ -4,7 +4,7 @@ import zhCN from 'antd/locale/zh_CN';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
 import { Link, useInRouterContext } from 'react-router-dom';
-import { pairRoute } from '../lib/api';
+import { pairRoute, strategyRoute } from '../lib/api';
 import { parseSignedDecimal } from '../lib/decimal';
 import { modeLabel, number, numeric, quantity, ratioText, time } from '../lib/format';
 import { availableRatio, groupModeAssetPnl, quoteAsset, type ModeAssetPnlGroup } from '../lib/portfolio';
@@ -18,10 +18,11 @@ function isNonZero(value: string | number | null | undefined) {
   return (numeric(value) ?? 0) !== 0;
 }
 
-function SnapshotSymbol({ symbol }: { symbol: string }) {
+function SnapshotSymbol({ symbol, strategyId }: { symbol: string; strategyId?: string }) {
   const inRouter = useInRouterContext();
+  const to = strategyId ? strategyRoute(strategyId) : pairRoute(symbol);
   return inRouter
-    ? <Link className="daily-symbol daily-symbol-link" to={pairRoute(symbol)}>{symbol}</Link>
+    ? <Link className="daily-symbol daily-symbol-link" to={to}>{symbol}</Link>
     : <span className="daily-symbol">{symbol}</span>;
 }
 
@@ -131,10 +132,11 @@ function DailyTradesBlock({ date, trades, sharedScope }: { date: string; trades:
         <div className="daily-snapshot-sublist">
           {trades.map(t => {
             const quote = quoteAsset(t.symbol) || t.symbol;
-            return <div className="daily-snapshot-subrow" key={`${t.mode}:${t.symbol}`}>
+            const typePrefix = t.strategy_type === 'martingale' ? '马丁 · ' : t.strategy_type === 'trend' ? '趋势 · ' : '';
+            return <div className="daily-snapshot-subrow" key={`${t.mode}:${t.strategy_id ?? t.symbol}`}>
               <span className="daily-subrow-ident">
-                <SnapshotSymbol symbol={t.symbol} />
-                <small className="daily-subrow-meta">{tradeSummary.multiMode ? `${modeLabel[t.mode]} · ` : ''}买 {t.buy_count} / 卖 {t.sell_count}</small>
+                <SnapshotSymbol symbol={t.symbol} strategyId={t.strategy_id} />
+                <small className="daily-subrow-meta">{tradeSummary.multiMode ? `${modeLabel[t.mode]} · ` : ''}{typePrefix}买 {t.buy_count} / 卖 {t.sell_count}</small>
               </span>
               <strong className="daily-subrow-value"><Pnl value={t.pending_pnl_count === 0 ? t.realized_pnl : null} /> <small>{quote}</small>{t.pending_pnl_count > 0 && <em className="pending-pnl-warn"> 待同步</em>}</strong>
             </div>;
@@ -189,10 +191,12 @@ function DailyPositionsBlock({ positions, pairPositions, sharedScope }: { positi
       <div className="daily-snapshot-sublist daily-position-sublist" aria-label="持仓明细">
         {openPositions.map(({ item, long, absSize }) => {
           const quote = quoteAsset(item.symbol) || item.symbol;
-          return <div className="daily-snapshot-subrow daily-position-row" key={`${item.mode}:${item.symbol}`}>
+          const typeTag = item.strategy_type === 'martingale' ? '马丁' : item.strategy_type === 'trend' ? '趋势' : null;
+          return <div className="daily-snapshot-subrow daily-position-row" key={`${item.mode}:${item.strategy_id ?? item.symbol}`}>
             <span className="daily-subrow-ident">
-              <SnapshotSymbol symbol={item.symbol} />
+              <SnapshotSymbol symbol={item.symbol} strategyId={item.strategy_id} />
               {multiMode && <small className="daily-subrow-meta">{modeLabel[item.mode]}</small>}
+              {typeTag && <small className="daily-subrow-meta">{typeTag}</small>}
               <SideTag side={long ? 'BUY' : 'SELL'} label={`${long ? '做多' : '做空'} ${quantity(absSize)}`} />
             </span>
             <strong className="daily-subrow-value">{number(item.position_amount)} <small>{quote}</small></strong>

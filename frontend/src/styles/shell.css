@@ -66,9 +66,11 @@
   .sidebar-pair:not(.sidebar-pair-active):hover { background: var(--rail-hover); }
 }
 .sidebar-pair-symbol { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-pair-type { flex: none; padding: 1px 4px; border-radius: 4px; background: var(--rail-hover); border: 1px solid var(--rail-line); color: var(--rail-muted); font-size: 10px; line-height: 1.2; }
 .sidebar-pair-side { font-size: 12px; }
 .sidebar-pair-side.long { color: var(--rail-positive); }
 .sidebar-pair-side.short { color: var(--rail-negative); }
+.sidebar-pair-side.both { color: var(--rail-accent); }
 .sidebar-pair-skeleton { height: 20px; margin: 8px; border-radius: 4px; background: var(--rail-line); animation: skeleton-pulse 1.6s ease-in-out infinite; }
 .sidebar-empty { margin: 8px; color: var(--rail-muted); font-size: 12px; }
 

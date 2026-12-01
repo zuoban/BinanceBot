@@ -146,9 +146,9 @@ export function TrendPreview<Values extends Partial<TrendConfig>>({
           <strong>
             {preview.stopDistance ? (
               direction === 'SHORT'
-                ? `空 ${preview.shortStopPrice ?? '--'} (-${preview.stopDistancePct ?? '--'}%)`
+                ? `空 ${preview.shortStopPrice ?? '--'} (+${preview.stopDistancePct ?? '--'}%)`
                 : direction === 'BOTH'
-                  ? `多 ${preview.longStopPrice ?? '--'} / 空 ${preview.shortStopPrice ?? '--'} (${preview.stopDistancePct ?? '--'}%)`
+                  ? `多 ${preview.longStopPrice ?? '--'} / 空 ${preview.shortStopPrice ?? '--'} (±${preview.stopDistancePct ?? '--'}%)`
                   : `多 ${preview.longStopPrice ?? '--'} (-${preview.stopDistancePct ?? '--'}%)`
             ) : '未配置'}
           </strong>

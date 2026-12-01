@@ -168,10 +168,16 @@
 .grid-preview-notice strong { font-weight: 500; }
 .grid-preview-error { background: var(--sig-red-bg); border-color: var(--sig-red-line); color: var(--sig-red); }
 .grid-preview-warning { background: var(--sig-yellow-bg); border-color: var(--sig-yellow-line); color: var(--sig-yellow); }
+.grid-preview-errors { display: grid; gap: 6px; margin-bottom: var(--space-3); padding: var(--space-3); border: 1px solid var(--sig-red-line); border-radius: var(--radius-control); background: var(--sig-red-bg); color: var(--sig-red); font-size: var(--text-sm); line-height: 1.5; }
+.grid-preview-errors > div { display: flex; align-items: flex-start; gap: 6px; }
+.grid-preview-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-hairline); border-radius: var(--radius-control); background: var(--bg-raised); }
+.grid-preview-summary > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.grid-preview-summary strong { font: 500 var(--text-sm)/1.4 var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .martingale-preview-summary { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-3); font-size: var(--text-sm); color: var(--text-secondary); }
 .martingale-preview-summary strong { color: var(--text-primary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .martingale-ladder-table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); }
-.martingale-ladder-table th, .martingale-ladder-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-subtle); text-align: left; white-space: nowrap; }
+.martingale-ladder-table th, .martingale-ladder-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-hairline); text-align: left; white-space: nowrap; }
 .martingale-ladder-table th { color: var(--text-muted); font-weight: 500; }
 .martingale-ladder-table td.num, .martingale-ladder-table th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .martingale-progress-block { margin-bottom: var(--space-3); }

@@ -4,7 +4,7 @@ import { useLocation, useNavigate, useParams, type NavigateFunction } from 'reac
 import { Alert, App, Button, Card, Form, Space, type FormInstance } from 'antd';
 import { ExperimentOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, pairPath, pairRoute, post, strategyKey, strategyRoute } from '../lib/api';
+import { activeDirection, api, pairPath, pairRoute, post, strategyKey, strategyRoute } from '../lib/api';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { invalidateStrategyQueries, usePairs } from '../lib/queries';
 import { EditContext } from '../lib/session';
@@ -232,8 +232,9 @@ function usePairConfigActions({ adding, symbol, cacheKey, pair, baseline, form, 
   return { page, submission, preflightPending, edit, mutation, deletionBusy: deletion.busy, remove, submit };
 }
 
-function PairConfigSaveBar({ form, adding, dirty, saving, isPending, cacheKey, page, baseline, hasPair, deletionBusy, onReset, onRevert, onRemove }: {
+function PairConfigSaveBar({ form, strategyType, adding, dirty, saving, isPending, cacheKey, page, baseline, hasPair, deletionBusy, onReset, onRevert, onRemove }: {
   form: FormInstance<FormValues>;
+  strategyType: StrategyType;
   adding: boolean;
   dirty: boolean;
   saving: boolean;
@@ -247,12 +248,13 @@ function PairConfigSaveBar({ form, adding, dirty, saving, isPending, cacheKey, p
   onRevert: () => void;
   onRemove: () => void;
 }) {
+  const submitLabel = adding ? '保存并添加' : strategyType === 'martingale' ? '保存配置' : '保存并立即生效';
   return <>
     <div className={`save-bar${dirty ? ' save-bar-dirty' : ''}`}>
       <SaveBarStatus form={form} adding={adding} dirty={dirty} cacheKey={cacheKey} baseline={baseline} />
       <Space wrap>
         <FormRevertButton form={form} activeRef={page} resetKey={cacheKey} onReset={onReset} onRevert={onRevert} />
-        <Button type="primary" htmlType="submit" loading={isPending}>{adding ? '保存并添加' : '保存并立即生效'}</Button>
+        <Button type="primary" htmlType="submit" loading={isPending}>{submitLabel}</Button>
       </Space>
     </div>
     {!adding && <Card className="danger-zone" title="删除策略"><p>删除前请暂停策略、等待挂单撤销并平仓；删除不会自动平仓，历史记录会保留。</p><Button danger disabled={saving || isPending || !hasPair} loading={deletionBusy} onClick={onRemove}>删除策略</Button></Card>}
@@ -268,6 +270,7 @@ function PairConfigPreviewPane({
   mode,
   previewMark,
   latestAtr,
+  leverage,
   effectiveMarkRef,
   editedFields,
   form,
@@ -285,6 +288,7 @@ function PairConfigPreviewPane({
   mode: Mode | undefined;
   previewMark: string | undefined;
   latestAtr?: string | null;
+  leverage?: number | null;
   effectiveMarkRef: MutableRefObject<string | undefined>;
   editedFields: MutableRefObject<Set<string>>;
   form: FormInstance<FormValues>;
@@ -298,7 +302,21 @@ function PairConfigPreviewPane({
   const effectiveMark = adding ? previewMark : liveMark;
   effectiveMarkRef.current = effectiveMark;
   useEffect(() => {
-    if (!ready || (!stepSize && !minQty && !minNotional) || strategyType === 'trend') return;
+    if (!ready || (!stepSize && !minQty && !minNotional)) return;
+    if (strategyType === 'trend') {
+      const sizing = form.getFieldValue('sizing') as TrendConfig['sizing'] | undefined;
+      if (sizing?.mode !== 'fixed_notional') return;
+      const fieldPath: ['sizing', 'order_usdc'] = ['sizing', 'order_usdc'];
+      const currentErrors = form.getFieldError(fieldPath);
+      if (!editedFields.current.has('sizing') && currentErrors.length === 0) return;
+      const amountValue = sizing.order_usdc;
+      if (amountValue == null || amountValue === '' || !isPositiveDecimal(amountValue)) return;
+      const nextError = orderAmountError(amountValue, effectiveMark, { stepSize, minQty, minNotional });
+      if (nextError !== (currentErrors[0] ?? null)) {
+        void form.validateFields([fieldPath]).catch(() => {});
+      }
+      return;
+    }
     const fieldName = strategyType === 'martingale' ? 'base_order_usdc' : 'order_amount_usdc';
     const currentErrors = form.getFieldError(fieldName);
     if (!editedFields.current.has(fieldName) && currentErrors.length === 0) return;
@@ -310,10 +328,10 @@ function PairConfigPreviewPane({
     }
   }, [strategyType, stepSize, minQty, minNotional, effectiveMark, ready, form, editedFields]);
   if (strategyType === 'martingale') {
-    return <MartingalePreview key={selectedSymbol ?? 'new'} form={form as unknown as FormInstance<Partial<MartingaleConfig>>} markPrice={effectiveMark} tickSize={tickSize} stepSize={stepSize} quote={quote || '报价资产'} />;
+    return <MartingalePreview key={selectedSymbol ?? 'new'} form={form as unknown as FormInstance<Partial<MartingaleConfig>>} markPrice={effectiveMark} tickSize={tickSize} stepSize={stepSize} leverage={leverage} quote={quote || '报价资产'} />;
   }
   if (strategyType === 'trend') {
-    return <TrendPreview key={selectedSymbol ?? 'new'} form={form} markPrice={effectiveMark} latestAtr={latestAtr} tickSize={tickSize} stepSize={stepSize} quote={quote || '报价资产'} />;
+    return <TrendPreview key={selectedSymbol ?? 'new'} form={form} markPrice={effectiveMark} latestAtr={latestAtr} tickSize={tickSize} stepSize={stepSize} leverage={leverage} quote={quote || '报价资产'} />;
   }
   return <GridPreview key={selectedSymbol ?? 'new'} form={form as unknown as FormInstance<Partial<Omit<GridConfig, 'post_only'>>>} markPrice={effectiveMark} tickSize={tickSize} stepSize={stepSize} minQty={minQty} minNotional={minNotional} quote={quote || '报价资产'} />;
 }
@@ -358,13 +376,14 @@ export default function PairConfig() {
   const disabled = !ready || editSaving || deletionBusy || (!adding && !pair);
   const formDisabled = disabled || preflightPending || mutation.isPending;
   const watchedStrategyType = (Form.useWatch('strategy_type', form) as StrategyType | undefined) ?? (adding ? 'grid' : (pair?.strategy_type ?? 'grid'));
-  const trendStatus = useQuery({
-    queryKey: ['snapshot', cacheKey, pair?.scoped, 'trend-config-state'],
+  const strategyStatus = useQuery({
+    queryKey: ['snapshot', cacheKey, pair?.scoped, 'strategy-config-state'],
     queryFn: ({ signal }) => { if (!pair) throw new Error('该交易对不存在'); return api<Snapshot>(pairPath(pair, 'status'), { signal }); },
-    enabled: !adding && !!pair && watchedStrategyType === 'trend',
+    enabled: !adding && !!pair && (watchedStrategyType === 'trend' || watchedStrategyType === 'martingale'),
     refetchOnWindowFocus: false,
   });
-  const holdingTrendPosition = Boolean(trendStatus.data?.trend_state && trendStatus.data.trend_state.position_state !== 'flat');
+  const holdingTrendPosition = Boolean(strategyStatus.data?.trend_state && strategyStatus.data.trend_state.position_state !== 'flat');
+  const currentLeverage = strategyStatus.data?.position.leverage ?? null;
   const watchedSymbol = Form.useWatch('symbol', form) as string | undefined;
   const selectedSymbol = adding ? watchedSymbol?.trim().toUpperCase() : symbol, quote = quoteAsset(selectedSymbol ?? '');
   const occupiedLegs = useMemo(() => {
@@ -373,7 +392,7 @@ export default function PairConfig() {
     for (const item of pairs.data) {
       if (item.symbol !== selectedSymbol) continue;
       if (!adding && cacheKey && strategyKey(item) === cacheKey) continue;
-      const leg = (item.position_side || item.trend_config?.direction || item.grid_config.direction || '').toUpperCase();
+      const leg = (item.position_side || activeDirection(item)).toUpperCase();
       const label = item.strategy_name || item.strategy_id || item.symbol;
       if (leg === 'BOTH' && !legs.BOTH) legs.BOTH = label;
       else if (leg === 'LONG' && !legs.LONG) legs.LONG = label;
@@ -418,7 +437,7 @@ export default function PairConfig() {
     <PageBreadcrumb disabled={editSaving} items={!symbol ? [{ label: '策略总览', to: '/' }, { label: '新增交易对' }] : [{ label: '策略总览', to: '/' }, { label: symbol, to: pair ? strategyRoute(pair) : pairRoute(symbol) }, { label: '策略参数' }]} />
     <PageTitle
       title={adding ? '新增交易对' : `${symbol} 策略参数`}
-      description={adding ? '新策略创建后保持暂停，检查参数后手动恢复' : '参数保存后立即生效，请先核对策略设置'}
+      description={adding ? '新策略创建后保持暂停，检查参数后手动恢复' : watchedStrategyType === 'martingale' ? '风控与止盈参数保存后立即生效，梯队与入场参数将在下一轮生效' : '参数保存后立即生效，请先核对策略设置'}
       extra={
         <Button
           icon={<ExperimentOutlined />}
@@ -487,14 +506,14 @@ export default function PairConfig() {
           : watchedStrategyType === 'trend'
             ? <PairTrendParamsSection adding={adding} holdingPosition={holdingTrendPosition} form={form} effectiveMarkRef={effectiveMarkRef} stepSize={stepSize} minQty={minQty} minNotional={minNotional} />
             : <PairGridParamsSection effectiveMarkRef={effectiveMarkRef} tickSize={tickSize} stepSize={stepSize} minQty={minQty} minNotional={minNotional} />}
-        <PairConfigPreviewPane strategyType={watchedStrategyType} adding={adding} ready={ready} symbol={symbol} selectedSymbol={selectedSymbol} mode={global.data ? (live ? 'LIVE' : 'PAPER') : pair?.mode} previewMark={previewEffectiveMark} latestAtr={trendStatus.data?.trend_state?.latest_atr} effectiveMarkRef={effectiveMarkRef} editedFields={editedFields} form={form} tickSize={tickSize} stepSize={stepSize} minQty={minQty} minNotional={minNotional} quote={quote} />
+        <PairConfigPreviewPane strategyType={watchedStrategyType} adding={adding} ready={ready} symbol={symbol} selectedSymbol={selectedSymbol} mode={global.data ? (live ? 'LIVE' : 'PAPER') : pair?.mode} previewMark={previewEffectiveMark} latestAtr={strategyStatus.data?.trend_state?.latest_atr} leverage={currentLeverage} effectiveMarkRef={effectiveMarkRef} editedFields={editedFields} form={form} tickSize={tickSize} stepSize={stepSize} minQty={minQty} minNotional={minNotional} quote={quote} />
       </div>
       {watchedStrategyType === 'martingale'
         ? <PairMartingaleRiskSection adding={adding} form={form} />
         : watchedStrategyType === 'trend'
           ? <PairTrendRiskSection form={form} />
           : <PairRiskAndRangeSection />}
-      <PairConfigSaveBar form={form} adding={adding} dirty={editDirty} saving={editSaving} isPending={preflightPending || mutation.isPending} cacheKey={cacheKey} page={page} baseline={baseline.current} hasPair={!!pair} deletionBusy={deletionBusy} onReset={mutation.reset} onRemove={() => void remove()}
+      <PairConfigSaveBar form={form} strategyType={watchedStrategyType} adding={adding} dirty={editDirty} saving={editSaving} isPending={preflightPending || mutation.isPending} cacheKey={cacheKey} page={page} baseline={baseline.current} hasPair={!!pair} deletionBusy={deletionBusy} onReset={mutation.reset} onRemove={() => void remove()}
         onRevert={() => { const base = baseline.current; submission.current = null; editedFields.current.clear(); if (adding) { customInterval.current = Boolean(routePrefill?.grid_interval); customDirection.current = Boolean(routePrefill); appliedSymbol.current = routePrefill?.symbol?.trim().toUpperCase() || undefined; form.setFieldsValue(routePrefill ? mergeBacktestPrefillToFormValues(routePrefill) : defaults); } else if (base && base.key === cacheKey) { form.setFieldsValue(mergeLoadedConfigToFormValues(base.config)); } }} />
     </Form>
   </div>;

@@ -112,8 +112,11 @@ function cmpFixed(a: Fixed, b: Fixed): number {
   return la < rb ? -1 : la > rb ? 1 : 0;
 }
 
-export function validateMartingaleConfigClient(config: MartingaleConfig): string[] {
-  const errors: string[] = [];
+export function validateMartingaleConfigFieldErrors(config: MartingaleConfig): Record<string, string> {
+  const fieldErrors: Record<string, string> = {};
+  const setErr = (key: string, msg: string) => {
+    if (!fieldErrors[key]) fieldErrors[key] = msg;
+  };
   const base = parseUnsignedDecimal(config.base_order_usdc);
   const safety = parseUnsignedDecimal(config.safety_order_usdc);
   const dev = parseUnsignedDecimal(config.price_deviation_pct);
@@ -121,25 +124,25 @@ export function validateMartingaleConfigClient(config: MartingaleConfig): string
   const volScale = parseUnsignedDecimal(config.volume_scale);
   const tp = parseUnsignedDecimal(config.take_profit_pct);
 
-  if (!base || base.n === 0n) errors.push('首单金额必须大于 0');
-  if (!safety || safety.n === 0n) errors.push('安全单金额必须大于 0');
+  if (!base || base.n === 0n) setErr('base_order_usdc', '首单金额必须大于 0');
+  if (!safety || safety.n === 0n) setErr('safety_order_usdc', '安全单金额必须大于 0');
   if (!Number.isInteger(config.max_safety_orders) || config.max_safety_orders < 1 || config.max_safety_orders > 15) {
-    errors.push('最大安全单数必须在 1–15 之间');
+    setErr('max_safety_orders', '最大安全单数必须在 1–15 之间');
   }
   if (!Number.isInteger(config.active_safety_window) || config.active_safety_window < 1 || config.active_safety_window > config.max_safety_orders) {
-    errors.push('前置安全单窗口必须在 1 与最大安全单数之间');
+    setErr('active_safety_window', '前置安全单窗口必须在 1 与最大安全单数之间');
   }
   if (!dev || dev.n === 0n || cmpFixed(dev, { n: 50n, s: 0 }) > 0) {
-    errors.push('初始下跌/反弹间距须在 (0, 50]% 之间');
+    setErr('price_deviation_pct', '初始下跌/反弹间距须在 (0, 50]% 之间');
   }
   if (!stepScale || cmpFixed(stepScale, { n: 1n, s: 0 }) < 0 || cmpFixed(stepScale, { n: 5n, s: 0 }) > 0) {
-    errors.push('间距倍数须在 [1.0, 5.0] 之间');
+    setErr('step_scale', '间距倍数须在 [1.0, 5.0] 之间');
   }
   if (!volScale || cmpFixed(volScale, { n: 1n, s: 0 }) < 0 || cmpFixed(volScale, { n: 5n, s: 0 }) > 0) {
-    errors.push('金额倍数须在 [1.0, 5.0] 之间');
+    setErr('volume_scale', '金额倍数须在 [1.0, 5.0] 之间');
   }
   if (!tp || tp.n === 0n || cmpFixed(tp, { n: 100n, s: 0 }) > 0) {
-    errors.push('止盈比例须在 (0, 100]% 之间');
+    setErr('take_profit_pct', '止盈比例须在 (0, 100]% 之间');
   }
 
   let cumulativeDev: Fixed = { n: 0n, s: 0 };
@@ -150,56 +153,63 @@ export function validateMartingaleConfigClient(config: MartingaleConfig): string
       cumulativeDev = addFixed(cumulativeDev, step);
     }
     if (config.direction === 'LONG' && cmpFixed(cumulativeDev, { n: 95n, s: 0 }) >= 0) {
-      errors.push(`做多累计安全单跌幅 (${trimFixed(cumulativeDev, 2)}%) 必须严格小于 95%`);
+      const msg = `做多累计安全单跌幅 (${trimFixed(cumulativeDev, 2)}%) 必须严格小于 95%`;
+      setErr('price_deviation_pct', msg);
+      setErr('step_scale', msg);
+      setErr('max_safety_orders', msg);
     }
   }
 
   if (config.trailing_tp_callback_pct != null && String(config.trailing_tp_callback_pct).trim() !== '') {
     const callback = parseUnsignedDecimal(config.trailing_tp_callback_pct);
     if (!callback || callback.n === 0n) {
-      errors.push('追踪止盈回调幅度必须大于 0');
+      setErr('trailing_tp_callback_pct', '追踪止盈回调幅度必须大于 0');
     } else if (tp && cmpFixed(callback, tp) >= 0) {
-      errors.push('追踪止盈回调幅度必须严格小于止盈比例');
+      setErr('trailing_tp_callback_pct', '追踪止盈回调幅度必须严格小于止盈比例');
     }
   }
 
   if (config.stop_loss_pct != null && String(config.stop_loss_pct).trim() !== '') {
     const sl = parseUnsignedDecimal(config.stop_loss_pct);
     if (!sl || sl.n === 0n) {
-      errors.push('硬止损比例必须大于 0');
+      setErr('stop_loss_pct', '硬止损比例必须大于 0');
     } else if (cmpFixed(sl, cumulativeDev) <= 0) {
-      errors.push(`硬止损比例 (${trimFixed(sl, 2)}%) 必须严格大于最大安全单累计偏离 (${trimFixed(cumulativeDev, 2)}%)`);
+      setErr('stop_loss_pct', `硬止损比例 (${trimFixed(sl, 2)}%) 必须严格大于最大安全单累计偏离 (${trimFixed(cumulativeDev, 2)}%)`);
     } else if (config.direction === 'LONG' && cmpFixed(sl, { n: 99n, s: 0 }) >= 0) {
-      errors.push('做多硬止损比例必须小于 99%');
+      setErr('stop_loss_pct', '做多硬止损比例必须小于 99%');
     }
   }
 
   if (config.entry_rsi) {
     if (!Number.isInteger(config.entry_rsi.period) || config.entry_rsi.period < 2 || config.entry_rsi.period > 100) {
-      errors.push('RSI 周期须在 2–100 之间');
+      setErr('entry_rsi_period', 'RSI 周期须在 2–100 之间');
     }
     const th = parseUnsignedDecimal(config.entry_rsi.threshold);
     if (!th || cmpFixed(th, { n: 1n, s: 0 }) < 0 || cmpFixed(th, { n: 99n, s: 0 }) > 0) {
-      errors.push('RSI 阈值须在 [1, 99] 之间');
+      setErr('entry_rsi_threshold', 'RSI 阈值须在 [1, 99] 之间');
     }
   }
 
   if (config.trend_ema_filter) {
     const allowedIntervals = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']);
     if (!allowedIntervals.has(config.trend_ema_filter.interval)) {
-      errors.push('不支持的趋势 EMA K 线周期');
+      setErr('trend_ema_interval', '不支持的趋势 EMA K 线周期');
     }
     if (!Number.isInteger(config.trend_ema_filter.period) || config.trend_ema_filter.period < 5 || config.trend_ema_filter.period > 500) {
-      errors.push('趋势 EMA 周期须在 5–500 之间');
+      setErr('trend_ema_period', '趋势 EMA 周期须在 5–500 之间');
     }
   }
 
   const cooldownBars = config.stop_loss_cooldown_bars ?? 0;
   if (!Number.isInteger(cooldownBars) || cooldownBars < 0 || cooldownBars > 200) {
-    errors.push('止损冷却 K 线根数必须在 0–200 之间');
+    setErr('stop_loss_cooldown_bars', '止损冷却 K 线根数必须在 0–200 之间');
   }
 
-  return errors;
+  return fieldErrors;
+}
+
+export function validateMartingaleConfigClient(config: MartingaleConfig): string[] {
+  return [...new Set(Object.values(validateMartingaleConfigFieldErrors(config)))];
 }
 
 export function buildMartingalePreview(input: MartingalePreviewInput): MartingalePreviewResult | null {

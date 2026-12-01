@@ -1,7 +1,7 @@
 import { Button, Dropdown, Tooltip } from 'antd';
 import { CloseCircleOutlined, EditOutlined, EyeOutlined, MoreOutlined, PauseOutlined, PlayCircleOutlined, ReloadOutlined, StopOutlined, SwapOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import { strategyKey, strategyRoute } from '../lib/api';
+import { activeDirection, strategyKey, strategyRoute } from '../lib/api';
 import { directionLabel } from '../lib/format';
 import type { Action, Pair } from '../lib/types';
 import { useControls } from './Controls';
@@ -11,8 +11,8 @@ const pendingLabel: Record<Action, string> = { pause: '暂停中…', resume: '�
 export function strategyActionGuard(pair: Pair, stale = false, busy = false) {
   const running = pair.status === 'RUNNING';
   const staleResumeBlocked = !busy && stale && !running;
-  const activeDirection = (pair.strategy_type === 'martingale' ? pair.martingale_config?.direction : undefined) ?? pair.grid_config.direction;
-  const nextDirection: Pair['grid_config']['direction'] = activeDirection === 'SHORT' ? 'LONG' : 'SHORT';
+  const dir = activeDirection(pair);
+  const nextDirection: Pair['grid_config']['direction'] = dir === 'SHORT' ? 'LONG' : 'SHORT';
   return {
     running,
     staleResumeBlocked,

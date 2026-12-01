@@ -298,56 +298,68 @@ export default function PairDetail() {
             <div><span>已实现盈亏 / {asset}</span><strong><Pnl value={todayPnl} compact /></strong>{today && s.hourly_trade_stats!.pending_pnl_count > 0 && <small className="pending-pnl-warn">盈亏待同步</small>}</div>
           </div><HourlyChart snapshot={s} receivedAt={query.dataUpdatedAt} /></Card></Col>
             <Col xs={24} xl={10}>
-              {strategyType === 'martingale' && mState ? (
-                <Card
-                  title={`马丁轮次进度 · #${mState.round_id}`}
-                  extra={<Tag color={mState.phase === 'trailing_take_profit' ? 'gold' : mState.phase === 'active_round' ? 'green' : 'blue'}>{martingalePhaseLabel[mState.phase] ?? mState.phase}</Tag>}
-                >
-                  {mState.pending_next_round_config && (
-                    <Alert type="info" showIcon style={{ marginBottom: 12 }} title="已保存新梯队配置，将在本轮平仓后、下一轮开启时生效" />
-                  )}
-                  <div className="martingale-progress-block">
-                    <div className="martingale-progress-head">
-                      <span>安全单成交进度</span>
-                      <strong>{mState.filled_safety_orders} / {mState.max_safety_orders}</strong>
+              {strategyType === 'martingale' ? (
+                mState ? (
+                  <Card
+                    title={`马丁轮次进度 · #${mState.round_id}`}
+                    extra={<Tag color={mState.phase === 'trailing_take_profit' ? 'gold' : mState.phase === 'active_round' ? 'green' : 'blue'}>{martingalePhaseLabel[mState.phase] ?? mState.phase}</Tag>}
+                  >
+                    {mState.pending_next_round_config && (
+                      <Alert type="info" showIcon style={{ marginBottom: 12 }} title="已保存新梯队配置，将在本轮平仓后、下一轮开启时生效" />
+                    )}
+                    <div className="martingale-progress-block">
+                      <div className="martingale-progress-head">
+                        <span>安全单成交进度</span>
+                        <strong>{mState.filled_safety_orders} / {mState.max_safety_orders}</strong>
+                      </div>
+                      <Progress percent={safetyPct} showInfo={false} status={mState.phase === 'trailing_take_profit' ? 'active' : 'normal'} />
                     </div>
-                    <Progress percent={safetyPct} showInfo={false} status={mState.phase === 'trailing_take_profit' ? 'active' : 'normal'} />
-                  </div>
-                  <Descriptions size="small" column={2} items={[
-                    { key: 'base_price', label: '首单成交价', children: mState.base_entry_price ? positivePrice(mState.base_entry_price) : '--' },
-                    { key: 'avg_price', label: '轮次均价', children: mState.avg_entry_price ? positivePrice(mState.avg_entry_price) : '--' },
-                    { key: 'tp_price', label: '止盈目标价', children: mState.take_profit_price ? positivePrice(mState.take_profit_price) : '--' },
-                    { key: 'sl_price', label: '硬止损价', children: mState.stop_loss_price ? `${positivePrice(mState.stop_loss_price)}${mState.stop_order_algo_id ? ` (Algo #${mState.stop_order_algo_id})` : ''}` : '未启用' },
-                    ...(mState.trailing_peak_price ? [{ key: 'trailing', label: '追踪峰值价', children: positivePrice(mState.trailing_peak_price) }] : []),
-                    ...(mConfig?.entry_rsi ? [{ key: 'rsi', label: `RSI(${mConfig.entry_rsi.interval}/${mConfig.entry_rsi.period})`, children: mState.last_rsi ? `${trimFractionZeros(mState.last_rsi)} (阈值 ${mConfig.direction === 'LONG' ? '≤' : '≥'} ${trimFractionZeros(mConfig.entry_rsi.threshold)})` : '等待K线' }] : []),
-                    ...(mConfig?.trend_ema_filter ? [{ key: 'trend_ema', label: `趋势 EMA(${mConfig.trend_ema_filter.interval}/${mConfig.trend_ema_filter.period})`, children: mState.last_trend_ema ? positivePrice(mState.last_trend_ema) : '等待K线' }] : []),
-                    ...((mConfig?.stop_loss_cooldown_bars ?? 0) > 0 || (mState.cooldown_remaining_bars ?? 0) > 0 ? [{ key: 'sl_cooldown', label: '止损冷却剩余', children: `${mState.cooldown_remaining_bars ?? 0} 根 K 线` }] : []),
-                  ]} />
-                </Card>
-              ) : strategyType === 'trend' && tState ? (
-                <Card
-                  title={`CTA 趋势状态 · ${trendTemplateLabel(tConfig?.template.template)}${tConfig ? ` (${tConfig.kline_interval})` : ''}`}
-                  extra={<Tag color={tState.position_state === 'long' ? 'green' : tState.position_state === 'short' ? 'orange' : 'blue'}>{trendPositionStateLabel[tState.position_state] ?? tState.position_state}</Tag>}
-                >
-                  {tState.awaiting_post_resume_bar && (
-                    <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="防追高冷却中：等待恢复后首根 K 线收线确认后再评估新开仓信号" />
-                  )}
-                  {tState.last_signal && (
-                    <Alert type="info" showIcon style={{ marginBottom: 12 }} title={`最近信号：${tState.last_signal}`} />
-                  )}
-                  <Descriptions size="small" column={2} items={[
-                    { key: 'entry_price', label: '入场均价', children: tState.entry_price ? positivePrice(tState.entry_price) : '--' },
-                    { key: 'stop_loss', label: '初始硬止损', children: tState.stop_loss_price ? `${positivePrice(tState.stop_loss_price)}${tState.stop_order_algo_id ? ` (Algo #${tState.stop_order_algo_id})` : ''}` : '未设置' },
-                    { key: 'trailing_sl', label: '移动止损价', children: tState.trailing_stop_price ? positivePrice(tState.trailing_stop_price) : '未激活' },
-                    { key: 'extreme', label: '浮盈极值价', children: tState.trailing_extreme_price ? positivePrice(tState.trailing_extreme_price) : '--' },
-                    { key: 'atr', label: '最新 ATR', children: tState.latest_atr ? trimFractionZeros(tState.latest_atr) : '--' },
-                    ...(tConfig?.adx_filter || tState.latest_adx ? [{ key: 'adx', label: tConfig?.adx_filter ? `ADX(${tConfig.adx_filter.period}) 强度` : '最新 ADX', children: tState.latest_adx ? `${trimFractionZeros(tState.latest_adx)}${tConfig?.adx_filter ? ` (阈值 ≥ ${trimFractionZeros(tConfig.adx_filter.min_adx)})` : ''}` : '等待K线' }] : []),
-                    { key: 'cooldown', label: '信号冷却剩余', children: `${tState.cooldown_remaining} 根 K 线` },
-                    ...(tState.latest_donchian_high || tState.latest_donchian_low ? [{ key: 'donchian', label: '唐奇安上下轨', children: `${tState.latest_donchian_high ? positivePrice(tState.latest_donchian_high) : '--'} / ${tState.latest_donchian_low ? positivePrice(tState.latest_donchian_low) : '--'}` }] : []),
-                    ...(tState.latest_fast_ema || tState.latest_slow_ema ? [{ key: 'ema', label: '快 / 慢 EMA', children: `${tState.latest_fast_ema ? positivePrice(tState.latest_fast_ema) : '--'} / ${tState.latest_slow_ema ? positivePrice(tState.latest_slow_ema) : '--'}` }] : []),
-                    ...(tState.latest_supertrend ? [{ key: 'st', label: 'Supertrend', children: `${positivePrice(tState.latest_supertrend)} (${tState.latest_supertrend_dir ?? '--'})` }] : []),
-                  ]} />
-                </Card>
+                    <Descriptions size="small" column={2} items={[
+                      { key: 'base_price', label: '首单成交价', children: mState.base_entry_price ? positivePrice(mState.base_entry_price) : '--' },
+                      { key: 'avg_price', label: '轮次均价', children: mState.avg_entry_price ? positivePrice(mState.avg_entry_price) : '--' },
+                      { key: 'tp_price', label: '止盈目标价', children: mState.take_profit_price ? positivePrice(mState.take_profit_price) : '--' },
+                      { key: 'sl_price', label: '硬止损价', children: mState.stop_loss_price ? `${positivePrice(mState.stop_loss_price)}${mState.stop_order_algo_id ? ` (Algo #${mState.stop_order_algo_id})` : ''}` : '未启用' },
+                      ...(mState.trailing_peak_price ? [{ key: 'trailing', label: '追踪峰值价', children: positivePrice(mState.trailing_peak_price) }] : []),
+                      ...(mConfig?.entry_rsi ? [{ key: 'rsi', label: `RSI(${mConfig.entry_rsi.interval}/${mConfig.entry_rsi.period})`, children: mState.last_rsi ? `${trimFractionZeros(mState.last_rsi)} (阈值 ${mConfig.direction === 'LONG' ? '≤' : '≥'} ${trimFractionZeros(mConfig.entry_rsi.threshold)})` : '等待K线' }] : []),
+                      ...(mConfig?.trend_ema_filter ? [{ key: 'trend_ema', label: `趋势 EMA(${mConfig.trend_ema_filter.interval}/${mConfig.trend_ema_filter.period})`, children: mState.last_trend_ema ? positivePrice(mState.last_trend_ema) : '等待K线' }] : []),
+                      ...((mConfig?.stop_loss_cooldown_bars ?? 0) > 0 || (mState.cooldown_remaining_bars ?? 0) > 0 ? [{ key: 'sl_cooldown', label: '止损冷却剩余', children: `${mState.cooldown_remaining_bars ?? 0} 根 K 线` }] : []),
+                    ]} />
+                  </Card>
+                ) : (
+                  <Card title="马丁轮次进度">
+                    <p className="muted">等待马丁策略状态初始化…</p>
+                  </Card>
+                )
+              ) : strategyType === 'trend' ? (
+                tState ? (
+                  <Card
+                    title={`CTA 趋势状态 · ${trendTemplateLabel(tConfig?.template.template)}${tConfig ? ` (${tConfig.kline_interval})` : ''}`}
+                    extra={<Tag color={tState.position_state === 'long' ? 'green' : tState.position_state === 'short' ? 'orange' : 'blue'}>{trendPositionStateLabel[tState.position_state] ?? tState.position_state}</Tag>}
+                  >
+                    {tState.awaiting_post_resume_bar && (
+                      <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="防追高冷却中：等待恢复后首根 K 线收线确认后再评估新开仓信号" />
+                    )}
+                    {tState.last_signal && (
+                      <Alert type="info" showIcon style={{ marginBottom: 12 }} title={`最近信号：${tState.last_signal}`} />
+                    )}
+                    <Descriptions size="small" column={2} items={[
+                      { key: 'entry_price', label: '入场均价', children: tState.entry_price ? positivePrice(tState.entry_price) : '--' },
+                      { key: 'stop_loss', label: '初始硬止损', children: tState.stop_loss_price ? `${positivePrice(tState.stop_loss_price)}${tState.stop_order_algo_id ? ` (Algo #${tState.stop_order_algo_id})` : ''}` : '未设置' },
+                      { key: 'trailing_sl', label: '移动止损价', children: tState.trailing_stop_price ? positivePrice(tState.trailing_stop_price) : '未激活' },
+                      { key: 'extreme', label: '浮盈极值价', children: tState.trailing_extreme_price ? positivePrice(tState.trailing_extreme_price) : '--' },
+                      { key: 'atr', label: '最新 ATR', children: tState.latest_atr ? trimFractionZeros(tState.latest_atr) : '--' },
+                      ...(tConfig?.adx_filter || tState.latest_adx ? [{ key: 'adx', label: tConfig?.adx_filter ? `ADX(${tConfig.adx_filter.period}) 强度` : '最新 ADX', children: tState.latest_adx ? `${trimFractionZeros(tState.latest_adx)}${tConfig?.adx_filter ? ` (阈值 ≥ ${trimFractionZeros(tConfig.adx_filter.min_adx)})` : ''}` : '等待K线' }] : []),
+                      { key: 'cooldown', label: '信号冷却剩余', children: `${tState.cooldown_remaining} 根 K 线` },
+                      ...(tState.latest_donchian_high || tState.latest_donchian_low ? [{ key: 'donchian', label: '唐奇安上下轨', children: `${tState.latest_donchian_high ? positivePrice(tState.latest_donchian_high) : '--'} / ${tState.latest_donchian_low ? positivePrice(tState.latest_donchian_low) : '--'}` }] : []),
+                      ...(tState.latest_fast_ema || tState.latest_slow_ema ? [{ key: 'ema', label: '快 / 慢 EMA', children: `${tState.latest_fast_ema ? positivePrice(tState.latest_fast_ema) : '--'} / ${tState.latest_slow_ema ? positivePrice(tState.latest_slow_ema) : '--'}` }] : []),
+                      ...(tState.latest_supertrend ? [{ key: 'st', label: 'Supertrend', children: `${positivePrice(tState.latest_supertrend)} (${tState.latest_supertrend_dir ?? '--'})` }] : []),
+                    ]} />
+                  </Card>
+                ) : (
+                  <Card title={`CTA 趋势状态${tConfig ? ` · ${trendTemplateLabel(tConfig.template.template)} (${tConfig.kline_interval})` : ''}`}>
+                    <p className="muted">等待 CTA 趋势策略状态初始化…</p>
+                  </Card>
+                )
               ) : (
                 <Card title="实时网格深度" extra={<span className="muted">价格 / {asset} · 数量</span>}><DepthChart snapshot={s} /></Card>
               )}
@@ -368,7 +380,7 @@ export default function PairDetail() {
               { key: 'amount', label: '每格金额', children: `${trimFractionZeros(s.grid_config.order_amount_usdc)} ${asset}` },
             ]),
             { key: 'commission', label: '累计手续费', children: nonQuoteCommissionTrades > 0 ? `${number(s.stats.total_commission, 4)} ${asset}（另 ${nonQuoteCommissionTrades} 笔其他币种）` : number(s.stats.total_commission, 4) },
-            { key: 'cycles', label: '历史配对循环', children: s.stats.completed_cycles },
+            { key: 'cycles', label: strategyType === 'martingale' ? '完成轮次' : strategyType === 'trend' ? '完成回合' : '历史配对循环', children: s.stats.completed_cycles },
             { key: 'trades', label: '累计成交', children: s.stats.total_trades },
             { key: 'pending', label: '待核实盈亏', children: s.stats.pending_pnl_trades > 0 ? <span className="pending-pnl-warn">{s.stats.pending_pnl_trades} 笔</span> : `${s.stats.pending_pnl_trades} 笔` },
             { key: 'volume', label: '累计成交额', children: `${number(s.stats.total_volume_usdc)} ${asset}` },

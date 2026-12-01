@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Outlet, useBlocker, useLocation } from 'react-router-dom';
 import { App, Button, Drawer } from 'antd';
-import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons';
-import { strategyKey, strategyRoute } from '../lib/api';
+import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, ExperimentOutlined, LineChartOutlined, LogoutOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined, SwapOutlined } from '@ant-design/icons';
+import { activeDirection, strategyKey, strategyRoute } from '../lib/api';
 import { useAsyncLock } from '../lib/asyncGuard';
 import { useConfirmDialog } from '../lib/confirmDialog';
 import { useLiveAccounts, usePairs } from '../lib/queries';
@@ -174,7 +174,7 @@ export default function Shell() {
   const handleLogout = useCallback(() => void logOut(), [logOut]);
   const sidebarProps = { pairs: currentPairs, pending: pairs.isPending, symbol, page, pathname: location.pathname, mode, authEnabled, saving, onNavigate: closeDrawer, onSearch: openPalette, onLogout: handleLogout };
   return <EditContext.Provider value={context}><AccountsContext.Provider value={accounts}><ControlProvider pairs={currentPairs}><div className="app-layout">
-    <ShellTitle accounts={accounts} alert={alert} active={!symbol || location.pathname.endsWith('/config')} />
+    <ShellTitle accounts={accounts} alert={alert} active={page !== 'backtest' && (!symbol || location.pathname.endsWith('/config'))} />
     <a className="skip-link" href="#main">跳到主内容</a>
     <aside className="sidebar"><SidebarBody idPrefix="rail" {...sidebarProps} /></aside>
     <header className="mobilebar">
@@ -222,14 +222,20 @@ const SidebarBody = memo(function SidebarBody({ idPrefix, pairs, pending, symbol
     <nav ref={pairsRef} className="sidebar-pairs" aria-labelledby={`${idPrefix}-pairs-label`}>
       {pending && !pairs && [0, 1, 2].map(item => <div className="sidebar-pair-skeleton" key={item} aria-hidden="true" />)}
       {pairs?.map(pair => {
-        const short = pair.grid_config.direction === 'SHORT';
+        const dir = activeDirection(pair);
+        const dirClass = dir === 'SHORT' ? 'short' : dir === 'BOTH' ? 'both' : 'long';
+        const dirIcon = dir === 'SHORT' ? <ArrowDownOutlined /> : dir === 'BOTH' ? <SwapOutlined /> : <ArrowUpOutlined />;
+        const typeBadge = pair.strategy_type === 'martingale' ? '马' : pair.strategy_type === 'trend' ? '趋' : null;
+        const typeText = pair.strategy_type === 'martingale' ? '马丁' : pair.strategy_type === 'trend' ? '趋势' : '网格';
         const key = strategyKey(pair);
-        const active = key === symbol || pair.symbol === symbol;
-        return <Link key={key} to={strategyRoute(pair, pathname.endsWith('/config'))} onClick={onNavigate} className={`sidebar-pair${active ? ' sidebar-pair-active' : ''}`} aria-current={active ? 'page' : undefined} title={`${pair.symbol} · ${statusLabel[pair.status]} · ${directionLabel(pair.grid_config.direction)}${pair.strategy_name ? ` · ${pair.strategy_name}` : ''}`}>
+        const exactKeyMatch = Boolean(symbol && pairs.some(item => strategyKey(item) === symbol));
+        const active = exactKeyMatch ? key === symbol : Boolean(symbol && pair.symbol === symbol);
+        return <Link key={key} to={strategyRoute(pair, pathname.endsWith('/config'))} onClick={onNavigate} className={`sidebar-pair${active ? ' sidebar-pair-active' : ''}`} aria-current={active ? 'page' : undefined} title={`${pair.symbol} · ${typeText} · ${statusLabel[pair.status]} · ${directionLabel(dir)}${pair.strategy_name ? ` · ${pair.strategy_name}` : ''}`}>
           <span className="sidebar-icon-slot" aria-hidden="true"><span className={`status-dot status-dot-${pair.status.toLowerCase()}`} /></span>
           <span className="sidebar-pair-symbol">{pair.symbol}</span>
-          <span className={`sidebar-pair-side ${short ? 'short' : 'long'}`} aria-hidden="true">{short ? <ArrowDownOutlined /> : <ArrowUpOutlined />}</span>
-          <span className="sr-only">{statusLabel[pair.status]}，{directionLabel(pair.grid_config.direction)}</span>
+          {typeBadge && <span className="sidebar-pair-type" aria-hidden="true">{typeBadge}</span>}
+          <span className={`sidebar-pair-side ${dirClass}`} aria-hidden="true">{dirIcon}</span>
+          <span className="sr-only">{typeText}，{statusLabel[pair.status]}，{directionLabel(dir)}</span>
         </Link>;
       })}
       {pairs && !pairs.length && <p className="sidebar-empty">暂无交易对</p>}

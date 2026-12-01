@@ -152,28 +152,29 @@ export const StrategyCard = memo(function StrategyCard({
   const tState = s.trend_state;
   const tCfg = s.trend_config;
   const effectiveStop = tState?.trailing_stop_price ?? tState?.stop_loss_price;
+  const ariaIdent = s.strategy_name ? `${s.symbol}（${s.strategy_name}）` : s.symbol;
   return <Card className="strategy-card">
     <div className="section-line strategy-card-heading">
       <div className="strategy-identity">
         <Link className="pair-name" to={strategyRoute(pair)}>{s.symbol}</Link>
         {s.strategy_name && <span className="muted strategy-card-name">{s.strategy_name}</span>}
       </div>
-      <Space className="strategy-card-actions"><Popover trigger="click" placement="bottom" title={`${s.symbol} 策略配置`} content={<StrategyConfigPopover pair={pair} config={s.grid_config} martingaleConfig={s.martingale_config} trendConfig={s.trend_config} quoteUnit={quoteUnit} />}><Button size="small" icon={<EyeOutlined />} aria-label={`查看 ${s.symbol} 策略配置`} /></Popover><StrategyToggle pair={pair} stale={stale} /><StrategyMenu pair={pair} stale={stale} /></Space>
+      <Space className="strategy-card-actions"><Popover trigger="click" placement="bottom" title={`${ariaIdent} 策略配置`} content={<StrategyConfigPopover pair={pair} config={s.grid_config} martingaleConfig={s.martingale_config} trendConfig={s.trend_config} quoteUnit={quoteUnit} />}><Button size="small" icon={<EyeOutlined />} aria-label={`查看 ${ariaIdent} 策略配置`} /></Popover><StrategyToggle pair={pair} stale={stale} /><StrategyMenu pair={pair} stale={stale} /></Space>
     </div>
     <div className="strategy-main">
       <div className="strategy-price"><span className="muted">标记价格{quoteSuffix}</span><strong>{positivePrice(s.ticker.mark_price, true)}</strong></div>
       <div className="strategy-tags"><StrategyTypeTag type={s.strategy_type} /><DirectionTag direction={activeDirection} /><StatusTag status={s.status} /></div>
     </div>
-    <div className="strategy-metrics" aria-label={`${s.symbol} 策略指标`}>
+    <div className="strategy-metrics" aria-label={`${ariaIdent} 策略指标`}>
       <div><span>持仓金额{quoteSuffix}</span><strong>{number(positionAmountText(s))}</strong></div>
       <div><span>持仓数量</span><strong>{quantity(s.position.size)}</strong></div>
       <div><span>开仓价格</span><strong>{entryPriceText(s.position, true)}</strong></div>
       <div><span>涨跌幅</span><strong className={change.className}>{change.text}</strong></div>
       <div><span>已实现盈亏{quoteSuffix}</span><strong><Pnl value={s.stats.total_realized_pnl} compact /></strong></div>
       <div><span>未实现盈亏{quoteSuffix}</span><strong><Pnl value={s.position.unrealized_pnl} compact /></strong></div>
-      {isMartingale && mState ? <>
-        <div><span>轮次与安全单</span><strong>#{mState.round_id} · {mState.filled_safety_orders}/{mState.max_safety_orders}</strong></div>
-        <div><span>阶段 / 止盈 / 止损</span><strong>{martingalePhaseLabel[mState.phase] ?? mState.phase}{mState.take_profit_price ? ` · 盈 ${positivePrice(mState.take_profit_price, true)}` : ''}{mState.stop_loss_price ? ` / 损 ${positivePrice(mState.stop_loss_price, true)}` : ''}</strong></div>
+      {isMartingale ? <>
+        <div><span>轮次与安全单</span><strong>{mState ? `#${mState.round_id} · ${mState.filled_safety_orders}/${mState.max_safety_orders}` : '等待初始化'}</strong></div>
+        <div><span>阶段 / 止盈 / 止损</span><strong>{mState ? `${martingalePhaseLabel[mState.phase] ?? mState.phase}${mState.take_profit_price ? ` · 盈 ${positivePrice(mState.take_profit_price, true)}` : ''}${mState.stop_loss_price ? ` / 损 ${positivePrice(mState.stop_loss_price, true)}` : ''}` : '待启动'}</strong></div>
       </> : isTrend ? <>
         <div><span>模板与状态</span><strong>{trendTemplateLabel(tCfg?.template.template)}{tCfg ? ` (${tCfg.kline_interval})` : ''} · {tState ? trendPositionStateLabel[tState.position_state] : '待启动'}</strong></div>
         <div><span>止损 / 保护</span><strong>{effectiveStop ? `损 ${positivePrice(effectiveStop, true)}` : '未持仓'}{tState?.awaiting_post_resume_bar ? ' · 待收线确认' : tState?.last_signal ? ` · ${tState.last_signal}` : ''}</strong></div>
