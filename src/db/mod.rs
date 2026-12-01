@@ -600,4 +600,46 @@ impl Database {
         info!("SQLite schema verified for database: {}", self.path);
         Ok(())
     }
+
+    /// Lightweight read-pool connectivity check for `/readyz` probes.
+    pub fn check_health(&self) -> Result<()> {
+        let conn = self.lock_read_connection("check_health");
+        let one: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        anyhow::ensure!(one == 1, "SQLite health query returned unexpected value");
+        Ok(())
+    }
+
+    /// Periodic SQLite maintenance: passive WAL checkpoint and planner statistics refresh.
+    pub fn run_maintenance(&self) -> Result<()> {
+        if self.path == ":memory:" {
+            return Ok(());
+        }
+        let conn = self.lock_connection("run_maintenance");
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")
+            .context("Failed to execute SQLite periodic maintenance")?;
+        Ok(())
+    }
+
+    /// Create a consistent online SQLite backup at `dest` using SQLite's backup API.
+    pub fn backup_to_file(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create backup destination directory {:?}", parent)
+            })?;
+        }
+        let conn = self.lock_connection("backup_to_file");
+        let mut target = Connection::open(dest)
+            .with_context(|| format!("Failed to open backup destination {:?}", dest))?;
+        let backup = rusqlite::backup::Backup::new(&conn, &mut target)
+            .context("Failed to initialize SQLite online backup")?;
+        backup
+            .run_to_completion(256, std::time::Duration::from_millis(5), None)
+            .context("SQLite online backup failed")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
 }

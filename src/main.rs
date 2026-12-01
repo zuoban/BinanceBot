@@ -72,6 +72,12 @@ enum Command {
         #[arg(long)]
         url: Option<String>,
     },
+    /// Create a consistent online SQLite backup file.
+    Backup {
+        /// Destination file path for the SQLite backup
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 fn load_saved_config(db: &Database) -> anyhow::Result<AppConfig> {
@@ -105,7 +111,7 @@ fn resolve_healthcheck_url(args: &CliArgs, url: Option<&str>) -> anyhow::Result<
         let v6 = std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
         addr.set_ip(if addr.is_ipv4() { v4 } else { v6 });
     }
-    Ok(format!("http://{addr}/api/auth/status"))
+    Ok(format!("http://{addr}/readyz"))
 }
 
 async fn run_healthcheck(url: &str) -> anyhow::Result<()> {
@@ -223,6 +229,21 @@ fn init_tracing() {
         )
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        error!(location = %location, payload = %payload, "Unhandled panic");
+        default_hook(info);
+    }));
 }
 
 fn log_startup_summary(db_path: &Path, strategies: &[AppConfig], auth_enabled: bool) {
@@ -311,7 +332,7 @@ fn spawn_web_server(listener: tokio::net::TcpListener, app: axum::Router) -> Web
 
 async fn supervise_and_shutdown<F>(
     mut runtime: TradingRuntime,
-    snapshot_task: tokio::task::JoinHandle<()>,
+    mut snapshot_task: tokio::task::JoinHandle<()>,
     web_stop: watch::Sender<bool>,
     mut web_task: tokio::task::JoinHandle<std::io::Result<()>>,
     mut signal: Pin<&mut F>,
@@ -327,6 +348,7 @@ where
             biased;
             reason = &mut signal => (reason.map(str::to_string), false),
             result = &mut web_task => (Err(anyhow::anyhow!("Web server stopped: {:?}", result)), false),
+            snap_res = &mut snapshot_task => (Err(anyhow::anyhow!("Snapshot worker stopped unexpectedly: {:?}", snap_res)), false),
             message = &mut running => (Err(anyhow::anyhow!(message)), true),
         };
         // This gate also covers a pair being prepared or rebuilt by the active command.
@@ -370,6 +392,12 @@ async fn main() -> anyhow::Result<()> {
             Command::Backtest(bt) => binance_grid_bot::strategy::backtest::run_cli(bt).await,
             Command::Healthcheck { url } => {
                 run_healthcheck(&resolve_healthcheck_url(&args, url.as_deref())?).await
+            }
+            Command::Backup { output } => {
+                let db = Database::open(&args.db)?;
+                db.backup_to_file(output)?;
+                info!("SQLite backup written to {:?}", output);
+                Ok(())
             }
             Command::MigrateLegacyPaper {
                 db,
@@ -495,7 +523,7 @@ mod tests {
             let is_hc = matches!(cli.command, Some(Command::Healthcheck { url: None }));
             assert!(is_hc);
             let got = resolve_healthcheck_url(&cli, None).unwrap();
-            assert_eq!(got, format!("http://{addr}/api/auth/status"));
+            assert_eq!(got, format!("http://{addr}/readyz"));
         };
         let mem = Path::new(":memory:");
         let mem_guard = ActiveListenGuard::record(mem, "0.0.0.0:9999".parse().unwrap()).unwrap();

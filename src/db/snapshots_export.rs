@@ -408,6 +408,9 @@ impl Database {
                 params![symbol],
             )?;
         }
+        // Rebuild rollups for `symbol` from only the retained `strategy_id` trades
+        // so sibling strategies sharing the same symbol never leak into the export.
+        super::hourly::rebuild_symbol_rollups_on(&snapshot, symbol)?;
         snapshot.execute_batch("VACUUM;")?;
         finish_temp_export(dir, path, snapshot)
     }

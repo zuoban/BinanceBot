@@ -246,8 +246,35 @@ fn database_export_routes(auth: Arc<AuthContext>) -> Router {
         .with_state(auth)
 }
 
+async fn healthz_handler() -> (StatusCode, Json<ApiResponse<serde_json::Value>>) {
+    (
+        StatusCode::OK,
+        json_ok(serde_json::json!({ "status": "ok" })),
+    )
+}
+
+async fn readyz_handler(
+    State(auth): State<Arc<AuthContext>>,
+) -> (StatusCode, Json<ApiResponse<serde_json::Value>>) {
+    match auth.db.run_blocking(|db| db.check_health()).await {
+        Ok(()) => (
+            StatusCode::OK,
+            json_ok(serde_json::json!({ "status": "ready", "db": "ok" })),
+        ),
+        Err(error) => {
+            tracing::error!(%error, "Readiness check failed: SQLite unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiResponse::err("数据库不可用")),
+            )
+        }
+    }
+}
+
 fn public_routes() -> Router<Arc<AuthContext>> {
     Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/api/auth/status", get(get_auth_status_handler))
         .route("/api/auth/login", post(post_auth_login_handler))
         .route("/api/auth/logout", post(post_auth_logout_handler))

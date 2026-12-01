@@ -484,6 +484,7 @@ fn finalize_legacy_retirements_and_rollups(conn: &mut Connection) -> Result<()> 
          DROP INDEX IF EXISTS idx_trades_client_order_id;
          DROP INDEX IF EXISTS idx_pair_intents_scope;
          CREATE INDEX IF NOT EXISTS idx_trades_unverified_scope ON trades (symbol, mode, timestamp DESC) WHERE pnl_verified = 0;
+         CREATE INDEX IF NOT EXISTS idx_trades_unverified_strategy_scope ON trades (strategy_id, mode, timestamp DESC) WHERE pnl_verified = 0;
          CREATE INDEX IF NOT EXISTS idx_trades_client_order_mode ON trades (client_order_id, mode, timestamp DESC);
          CREATE INDEX IF NOT EXISTS idx_pair_intents_scope_created ON pair_intents (symbol, mode, created_at);
          CREATE INDEX IF NOT EXISTS idx_remainder_plans_inactive_scope ON remainder_plans (symbol, mode) WHERE active = 0;
@@ -790,7 +791,19 @@ fn migrate_multi_strategy_schema_on(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+const CURRENT_SCHEMA_VERSION: i32 = 14;
+
 pub(super) fn run_schema_migrations(conn: &mut Connection) -> Result<()> {
+    let user_version: i32 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .unwrap_or(0);
+    if user_version > CURRENT_SCHEMA_VERSION {
+        tracing::warn!(
+            db_version = user_version,
+            app_version = CURRENT_SCHEMA_VERSION,
+            "SQLite schema version is newer than this binary; running compatibility checks"
+        );
+    }
     remove_legacy_admin_auth(conn)?;
     {
         // Rebuild old evidence keys atomically, retaining identities in the stored JSON.
@@ -799,7 +812,15 @@ pub(super) fn run_schema_migrations(conn: &mut Connection) -> Result<()> {
         migrate_initial_responses_and_disagreements_on(&tx)?;
         tx.commit()?;
     }
-    migrate_trades_columns_and_scope_index(conn)?;
+    {
+        let tx = super::immediate_tx(conn)?;
+        migrate_trades_columns_and_scope_index(&tx)?;
+        tx.commit()?;
+    }
     migrate_multi_strategy_schema_on(conn)?;
-    finalize_legacy_retirements_and_rollups(conn)
+    finalize_legacy_retirements_and_rollups(conn)?;
+    if user_version < CURRENT_SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
+    }
+    Ok(())
 }

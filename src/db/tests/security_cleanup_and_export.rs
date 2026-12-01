@@ -873,3 +873,71 @@ fn clear_trade_history_caps_cleared_ids_and_pair_openings_at_retention_limit() {
         .has_recorded_order(&format!("cid-{}", total - 1), TradingMode::Live)
         .unwrap());
 }
+
+#[test]
+fn clearing_one_strategy_rebuilds_rollups_for_sibling_strategy_on_same_symbol() {
+    let db = Database::open(":memory:").unwrap();
+    let mut long_trade = TradeRecord {
+        strategy_id: Some("st_sol_long".into()),
+        strategy_type: Some(crate::config::StrategyType::Grid),
+        position_side: Some("LONG".into()),
+        trade_id: "sibling-1".into(),
+        client_order_id: "gb_s_1".into(),
+        symbol: "SOLUSDC".into(),
+        mode: TradingMode::Paper,
+        side: OrderSide::Sell,
+        price: dec!(100),
+        quantity: dec!(1),
+        amount_usdc: dec!(100),
+        realized_pnl: dec!(10),
+        commission: dec!(0.2),
+        commission_asset: None,
+        pnl_verified: true,
+        is_maker: true,
+        timestamp: Utc::now(),
+        note: "long".into(),
+    };
+    let mut short_trade = long_trade.clone();
+    short_trade.strategy_id = Some("st_sol_short".into());
+    short_trade.position_side = Some("SHORT".into());
+    short_trade.trade_id = "sibling-2".into();
+    short_trade.client_order_id = "mb_s_2".into();
+    short_trade.realized_pnl = dec!(7);
+    short_trade.commission = dec!(0.1);
+    long_trade.note = "long".into();
+
+    db.insert_trade_with_stats(&long_trade, &crate::types::GridStats::default())
+        .unwrap();
+    db.insert_trade_with_stats(&short_trade, &crate::types::GridStats::default())
+        .unwrap();
+
+    let deleted = db
+        .clear_trade_history_for_strategy("st_sol_long", "SOLUSDC")
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let (rollup_pnl, rollup_fee): (String, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT realized_pnl, commission FROM trade_pnl_rollups WHERE symbol = 'SOLUSDC' AND mode = 'PAPER'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rollup_pnl, "7");
+    assert_eq!(rollup_fee, "0.1");
+
+    let hourly_rows: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM trade_hourly_rollups WHERE symbol = 'SOLUSDC' AND mode = 'PAPER'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hourly_rows, 1);
+}

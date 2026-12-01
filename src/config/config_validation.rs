@@ -583,13 +583,14 @@ impl TelegramConfig {
 
 impl NtfyConfig {
     pub fn validate_server_url(raw: &str) -> anyhow::Result<()> {
+        let parsed = url::Url::parse(raw).ok();
         let valid = !raw.is_empty()
             && raw.trim() == raw
             && raw.len() <= 256
             && !raw.contains('?')
             && !raw.contains('#')
             && !raw.chars().any(char::is_control)
-            && url::Url::parse(raw).is_ok_and(|parsed| {
+            && parsed.as_ref().is_some_and(|parsed| {
                 matches!(parsed.scheme(), "http" | "https")
                     && parsed.host_str().is_some_and(|host| !host.is_empty())
                     && parsed.username().is_empty()
@@ -602,6 +603,14 @@ impl NtfyConfig {
             valid,
             "ntfy 服务地址格式无效（请填写 http:// 或 https:// 根地址，不含路径或查询参数）"
         );
+        if let Some(host) = parsed.as_ref().and_then(|u| u.host_str()) {
+            let lower = host.to_ascii_lowercase();
+            let is_metadata = lower == "169.254.169.254"
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower == "fd00:ec2::254";
+            anyhow::ensure!(!is_metadata, "ntfy 服务地址不允许指向云元数据地址");
+        }
         Ok(())
     }
 
@@ -645,6 +654,18 @@ impl NtfyConfig {
         }
         if !self.token.is_empty() {
             Self::validate_token(&self.token)?;
+            let effective = self.effective_server_url();
+            if let Ok(parsed) = url::Url::parse(effective) {
+                if parsed.scheme() == "http" {
+                    let is_loopback = parsed.host_str().is_some_and(|h| {
+                        h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
+                    });
+                    anyhow::ensure!(
+                        is_loopback,
+                        "携带 ntfy 访问令牌时必须使用 https:// 地址（本地回环调试除外）"
+                    );
+                }
+            }
         }
         Ok(())
     }

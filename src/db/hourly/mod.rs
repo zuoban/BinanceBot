@@ -308,6 +308,73 @@ pub(super) fn insert_on(conn: &Connection, trade: &TradeRecord) -> Result<()> {
     save_pnl_on(conn, &trade.symbol, trade.mode.as_str(), &pnl_rollup)
 }
 
+/// Rebuild `trade_hourly_rollups` and `trade_pnl_rollups` for a single `symbol`
+/// from all surviving `trades` rows of that symbol. Used after per-strategy
+/// cleanup or single-strategy export so sibling strategies sharing the same
+/// symbol keep accurate rollups and never leak across scopes.
+pub(super) fn rebuild_symbol_rollups_on(conn: &Connection, symbol: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM trade_hourly_rollups WHERE symbol = ?1",
+        params![symbol],
+    )?;
+    conn.execute(
+        "DELETE FROM trade_pnl_rollups WHERE symbol = ?1",
+        params![symbol],
+    )?;
+    let mut hourly_map: HashMap<(String, i64), Rollup> = HashMap::new();
+    let mut pnl_map: HashMap<String, PnlRollup> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, side, realized_pnl, commission, commission_asset, pnl_verified, mode
+             FROM trades
+             WHERE symbol = ?1",
+        )?;
+        let mut rows = stmt.query(params![symbol])?;
+        while let Some(row) = rows.next()? {
+            let timestamp: DateTime<Utc> = row.get(0)?;
+            let side: String = row.get(1)?;
+            let realized_pnl = decimal_col(row, 2)?;
+            let commission = decimal_col(row, 3)?;
+            let commission_asset: Option<String> = row.get(4)?;
+            let verified = row.get::<_, i64>(5)? != 0;
+            let mode: String = row.get(6)?;
+            let bucket = hour(timestamp);
+            hourly_map.entry((mode.clone(), bucket)).or_default().add(
+                timestamp,
+                &side,
+                realized_pnl,
+                verified,
+            );
+
+            let p = pnl_map.entry(mode).or_default();
+            if verified {
+                p.pnl = p.pnl.saturating_add(realized_pnl);
+                let quote = crate::types::quote_asset(symbol);
+                let is_non_quote = commission_asset
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                    .is_some_and(|asset| !quote.is_some_and(|q| asset.eq_ignore_ascii_case(q)));
+                if is_non_quote {
+                    if !commission.is_zero() {
+                        p.non_quote_commission = p.non_quote_commission.saturating_add(1);
+                    }
+                } else {
+                    p.commission = p.commission.saturating_add(commission);
+                }
+            } else {
+                p.pending = p.pending.saturating_add(1);
+            }
+        }
+    }
+    for ((mode, bucket), rollup) in hourly_map {
+        save_on(conn, symbol, &mode, bucket, &rollup)?;
+    }
+    for (mode, pnl) in pnl_map {
+        save_pnl_on(conn, symbol, &mode, &pnl)?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify_batch_on<'a>(
     conn: &Connection,
     items: impl IntoIterator<Item = (&'a str, TradingMode, DateTime<Utc>, Decimal, Decimal, bool)>,

@@ -124,14 +124,7 @@ fn clear_trades_for_strategy_on(tx: &Connection, strategy_id: &str, symbol: &str
         "DELETE FROM trades WHERE strategy_id = ?1",
         params![strategy_id],
     )?;
-    tx.execute(
-        "DELETE FROM trade_hourly_rollups WHERE symbol = ?1",
-        params![symbol],
-    )?;
-    tx.execute(
-        "DELETE FROM trade_pnl_rollups WHERE symbol = ?1",
-        params![symbol],
-    )?;
+    super::hourly::rebuild_symbol_rollups_on(tx, symbol)?;
     tx.execute(
         "DELETE FROM scoped_grid_stats WHERE strategy_id = ?1",
         params![strategy_id],

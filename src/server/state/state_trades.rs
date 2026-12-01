@@ -446,6 +446,17 @@ impl AppState {
             sync_interval_secs,
         ) = {
             let cfg = self.config.read().await;
+            let active_dir = if let Some(ps) = trade.position_side.as_deref() {
+                if ps.eq_ignore_ascii_case("SHORT") {
+                    crate::types::GridDirection::Short
+                } else {
+                    crate::types::GridDirection::Long
+                }
+            } else if let Some(m) = cfg.martingale_config() {
+                m.direction
+            } else {
+                cfg.grid.direction
+            };
             (
                 cfg.resolved_strategy_id(),
                 cfg.strategy_type(),
@@ -453,7 +464,7 @@ impl AppState {
                 cfg.exchange.symbol.clone(),
                 cfg.exchange.trading_mode(),
                 super::NotificationChannels::from_app(&cfg),
-                cfg.grid.direction,
+                active_dir,
                 cfg.exchange.sync_interval_secs,
             )
         };
@@ -479,9 +490,15 @@ impl AppState {
         if trade.position_side.is_none() {
             trade.position_side = Some(current_leg);
         }
+        // Martingale and Trend emit dedicated round/trend event notifications on closes;
+        // suppress duplicate generic closing trade notifications for those strategies.
+        let is_closing = trade.side == direction.closing_side();
+        let suppress_closing_duplicate =
+            current_strategy_type != crate::config::StrategyType::Grid && is_closing;
         let notify_trade = channels.any_enabled()
             && !trade.is_reverse_trade()
-            && (trade.pnl_verified || trade.side != direction.closing_side());
+            && !suppress_closing_duplicate
+            && (trade.pnl_verified || !is_closing);
         let Ok((status, notification_stats)) = self
             .commit_trade_to_db_and_caches(
                 &trade,

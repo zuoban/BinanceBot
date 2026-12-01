@@ -11,12 +11,13 @@ fn future_and_malformed_session_timestamps_are_rejected() {
         ("malformed", "invalid timestamp".into()),
     ] {
         db.create_session(token).unwrap();
+        let stored = session_token_storage_key(token);
         db.conn
             .lock()
             .unwrap()
             .execute(
                 "UPDATE auth_sessions SET created_at = ?1 WHERE token = ?2;",
-                params![created_at, token],
+                params![created_at, stored],
             )
             .unwrap();
         assert!(!db.is_session_valid(token).unwrap(), "{token}");
@@ -31,12 +32,13 @@ fn session_cache_respects_expiry_and_clock_rollback() {
     let now = Utc::now();
     let expires_at = now + ChronoDuration::hours(1);
     let created_at = expires_at - SESSION_MAX_AGE;
+    let stored = session_token_storage_key("near-expiry");
     db.conn
         .lock()
         .unwrap()
         .execute(
-            "UPDATE auth_sessions SET created_at = ?1 WHERE token = 'near-expiry';",
-            params![super::super::format_sqlite_timestamp(created_at)],
+            "UPDATE auth_sessions SET created_at = ?1 WHERE token = ?2;",
+            params![super::super::format_sqlite_timestamp(created_at), stored],
         )
         .unwrap();
     assert!(db.is_session_valid("near-expiry").unwrap());
@@ -86,12 +88,16 @@ fn create_session_prunes_expired_rows_best_effort() {
     let db = Database::open(":memory:").unwrap();
     db.create_session("expired").unwrap();
     db.create_session("active").unwrap();
+    let expired_key = session_token_storage_key("expired");
     db.conn
         .lock()
         .unwrap()
         .execute(
-            "UPDATE auth_sessions SET created_at = ?1 WHERE token = 'expired';",
-            params![(Utc::now() - ChronoDuration::hours(25)).to_rfc3339()],
+            "UPDATE auth_sessions SET created_at = ?1 WHERE token = ?2;",
+            params![
+                (Utc::now() - ChronoDuration::hours(25)).to_rfc3339(),
+                expired_key
+            ],
         )
         .unwrap();
     db.create_session("fresh").unwrap();
@@ -105,12 +111,20 @@ fn create_session_prunes_expired_rows_best_effort() {
     assert!(db.is_session_valid("active").unwrap());
     assert!(db.is_session_valid("fresh").unwrap());
 
+    let active_key = session_token_storage_key("active");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE auth_sessions SET created_at = '2000-01-01T00:00:00Z' WHERE token = ?1;",
+            params![active_key],
+        )
+        .unwrap();
     db.conn
         .lock()
         .unwrap()
         .execute_batch(
-            "UPDATE auth_sessions SET created_at = '2000-01-01T00:00:00Z' WHERE token = 'active';
-             CREATE TRIGGER reject_session_delete BEFORE DELETE ON auth_sessions
+            "CREATE TRIGGER reject_session_delete BEFORE DELETE ON auth_sessions
              BEGIN SELECT RAISE(ABORT, 'cleanup blocked'); END;",
         )
         .unwrap();

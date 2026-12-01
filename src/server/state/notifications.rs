@@ -1,12 +1,76 @@
 use super::AppState;
+use crate::sync_ext::MutexUnpoisonedExt;
 use crate::telegram::{
     DualLegAnomalyAlert, HedgeModeAlert, MartingaleRoundNotification, ReverseNotification,
     TradeNotificationContext, TrendTradeNotification,
 };
 use crate::types::{GridDirection, HourlyTradeStats, TradeRecord};
 use chrono::Utc;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tracing::warn;
+
+const MAX_INFLIGHT_NOTIFICATIONS: usize = 8;
+const NOTIFICATION_MAX_ATTEMPTS: usize = 3;
+const ALERT_STORM_COOLDOWN: Duration = Duration::from_secs(60);
+
+static NOTIFICATION_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_INFLIGHT_NOTIFICATIONS);
+static ALERT_DEDUP_STATE: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn should_emit_incident_alert(key: &str) -> bool {
+    let now = Instant::now();
+    let mut map = ALERT_DEDUP_STATE.lock_unpoisoned();
+    if map.len() > 256 {
+        map.retain(|_, ts| now.duration_since(*ts) < ALERT_STORM_COOLDOWN);
+    }
+    if map
+        .get(key)
+        .is_some_and(|prev| now.duration_since(*prev) < ALERT_STORM_COOLDOWN)
+    {
+        return false;
+    }
+    map.insert(key.to_string(), now);
+    true
+}
+
+async fn deliver_with_retry<F, Fut>(
+    is_telegram: bool,
+    state: Arc<AppState>,
+    log_prefix: &'static str,
+    mut send_fn: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let Ok(_permit) = NOTIFICATION_SEMAPHORE.acquire().await else {
+        return;
+    };
+    let mut delay = Duration::from_millis(250);
+    for attempt in 1..=NOTIFICATION_MAX_ATTEMPTS {
+        match send_fn().await {
+            Ok(()) => return,
+            Err(err) if attempt < NOTIFICATION_MAX_ATTEMPTS => {
+                warn!(attempt, "{log_prefix} (retrying): {err}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 3).min(Duration::from_secs(3));
+            }
+            Err(err) => {
+                if is_telegram {
+                    crate::metrics::NOTIFICATION_FAILURES_TELEGRAM.inc();
+                } else {
+                    crate::metrics::NOTIFICATION_FAILURES_NTFY.inc();
+                }
+                warn!("{log_prefix}: {err}");
+                state.add_log("WARN", format!("{log_prefix}: {err}")).await;
+                return;
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct NotificationChannels {
@@ -94,17 +158,22 @@ impl AppState {
             let trade = Arc::clone(&trade);
             let context = Arc::clone(&context);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_trade_notification(&telegram, &trade, &context)
-                    .await
-                {
-                    warn!("Failed to send Telegram trade notification: {}", err);
-                    state
-                        .add_log("WARN", format!("Telegram 成交通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram 成交通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let trade = Arc::clone(&trade);
+                    let context = Arc::clone(&context);
+                    async move {
+                        notifier
+                            .send_trade_notification(&telegram, &trade, &context)
+                            .await
+                    }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
@@ -112,17 +181,22 @@ impl AppState {
             let trade = Arc::clone(&trade);
             let context = Arc::clone(&context);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_trade_notification(&ntfy, &trade, &context)
-                    .await
-                {
-                    warn!("Failed to send ntfy trade notification: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy 成交通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy 成交通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let trade = Arc::clone(&trade);
+                    let context = Arc::clone(&context);
+                    async move {
+                        notifier
+                            .send_trade_notification(&ntfy, &trade, &context)
+                            .await
+                    }
+                },
+            ));
         }
     }
 
@@ -131,6 +205,9 @@ impl AppState {
         trade: &TradeRecord,
     ) -> Option<(NotificationChannels, GridDirection, u64)> {
         let config = self.config.read().await;
+        if config.strategy_type() != crate::config::StrategyType::Grid {
+            return None;
+        }
         let channels = NotificationChannels::from_app(&config);
         (channels.any_enabled()
             && !trade.is_reverse_trade()
@@ -147,6 +224,10 @@ impl AppState {
     }
 
     pub(crate) async fn notify_hedge_mode_alert(self: &Arc<Self>, alert: HedgeModeAlert) {
+        let dedup_key = format!("hedge_mode:{}:{}", self.strategy_id(), alert.symbol);
+        if !should_emit_incident_alert(&dedup_key) {
+            return;
+        }
         let channels = {
             let config = self.config.read().await;
             NotificationChannels::from_app(&config)
@@ -160,32 +241,42 @@ impl AppState {
             let telegram = channels.telegram;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_hedge_mode_alert(&telegram, &payload).await {
-                    warn!("Failed to send Telegram hedge-mode alert: {}", err);
-                    state
-                        .add_log("WARN", format!("Telegram 双向持仓告警发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram 双向持仓告警发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_hedge_mode_alert(&telegram, &payload).await }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
             let ntfy = channels.ntfy;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_hedge_mode_alert(&ntfy, &payload).await {
-                    warn!("Failed to send ntfy hedge-mode alert: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy 双向持仓告警发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy 双向持仓告警发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_hedge_mode_alert(&ntfy, &payload).await }
+                },
+            ));
         }
     }
 
     pub(crate) async fn notify_dual_leg_anomaly(self: &Arc<Self>, alert: DualLegAnomalyAlert) {
+        let dedup_key = format!("dual_leg:{}:{}", self.strategy_id(), alert.symbol);
+        if !should_emit_incident_alert(&dedup_key) {
+            return;
+        }
         let channels = {
             let config = self.config.read().await;
             NotificationChannels::from_app(&config)
@@ -199,34 +290,38 @@ impl AppState {
             let telegram = channels.telegram;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_dual_leg_anomaly_alert(&telegram, &payload)
-                    .await
-                {
-                    warn!("Failed to send Telegram dual-leg alert: {}", err);
-                    state
-                        .add_log(
-                            "WARN",
-                            format!("Telegram 双向持仓异常告警发送失败: {}", err),
-                        )
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram 双向持仓异常告警发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        notifier
+                            .send_dual_leg_anomaly_alert(&telegram, &payload)
+                            .await
+                    }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
             let ntfy = channels.ntfy;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_dual_leg_anomaly_alert(&ntfy, &payload).await {
-                    warn!("Failed to send ntfy dual-leg alert: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy 双向持仓异常告警发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy 双向持仓异常告警发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_dual_leg_anomaly_alert(&ntfy, &payload).await }
+                },
+            ));
         }
     }
 
@@ -244,31 +339,38 @@ impl AppState {
             let telegram = channels.telegram;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_reverse_notification(&telegram, &payload)
-                    .await
-                {
-                    warn!("Failed to send Telegram reverse notification: {}", err);
-                    state
-                        .add_log("WARN", format!("Telegram 反手通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram 反手通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        notifier
+                            .send_reverse_notification(&telegram, &payload)
+                            .await
+                    }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
             let ntfy = channels.ntfy;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_reverse_notification(&ntfy, &payload).await {
-                    warn!("Failed to send ntfy reverse notification: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy 反手通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy 反手通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_reverse_notification(&ntfy, &payload).await }
+                },
+            ));
         }
     }
 
@@ -289,37 +391,42 @@ impl AppState {
             let telegram = channels.telegram;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_martingale_round_notification(&telegram, &payload)
-                    .await
-                {
-                    warn!(
-                        "Failed to send Telegram martingale round notification: {}",
-                        err
-                    );
-                    state
-                        .add_log("WARN", format!("Telegram 马丁轮次通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram 马丁轮次通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        notifier
+                            .send_martingale_round_notification(&telegram, &payload)
+                            .await
+                    }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
             let ntfy = channels.ntfy;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier
-                    .send_martingale_round_notification(&ntfy, &payload)
-                    .await
-                {
-                    warn!("Failed to send ntfy martingale round notification: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy 马丁轮次通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy 马丁轮次通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        notifier
+                            .send_martingale_round_notification(&ntfy, &payload)
+                            .await
+                    }
+                },
+            ));
         }
     }
 
@@ -337,28 +444,34 @@ impl AppState {
             let telegram = channels.telegram;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_trend_notification(&telegram, &payload).await {
-                    warn!("Failed to send Telegram trend notification: {}", err);
-                    state
-                        .add_log("WARN", format!("Telegram CTA 趋势通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                true,
+                state,
+                "Telegram CTA 趋势通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let telegram = telegram.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_trend_notification(&telegram, &payload).await }
+                },
+            ));
         }
         if channels.ntfy.enabled {
             let notifier = self.ntfy_notifier.clone();
             let ntfy = channels.ntfy;
             let payload = Arc::clone(&payload);
             let state = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(err) = notifier.send_trend_notification(&ntfy, &payload).await {
-                    warn!("Failed to send ntfy trend notification: {}", err);
-                    state
-                        .add_log("WARN", format!("ntfy CTA 趋势通知发送失败: {}", err))
-                        .await;
-                }
-            });
+            tokio::spawn(deliver_with_retry(
+                false,
+                state,
+                "ntfy CTA 趋势通知发送失败",
+                move || {
+                    let notifier = notifier.clone();
+                    let ntfy = ntfy.clone();
+                    let payload = Arc::clone(&payload);
+                    async move { notifier.send_trend_notification(&ntfy, &payload).await }
+                },
+            ));
         }
     }
 

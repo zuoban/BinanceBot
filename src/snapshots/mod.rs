@@ -373,6 +373,9 @@ pub async fn run_hourly_snapshots(handle: RuntimeHandle) {
         if completed_hour != Some(current_hour) && within_capture_window(current_hour, now) {
             if try_capture_hour(&handle, current_hour).await {
                 completed_hour = Some(current_hour);
+                if let Err(error) = handle.db.run_blocking(|db| db.run_maintenance()).await {
+                    tracing::warn!(%error, "Periodic SQLite maintenance failed");
+                }
             } else {
                 let after = Utc::now();
                 if within_capture_window(current_hour, after) {

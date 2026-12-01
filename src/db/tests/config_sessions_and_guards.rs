@@ -41,12 +41,28 @@ fn managed_order_metadata_survives_reload() {
 fn expired_session_is_rejected() {
     let db = Database::open(":memory:").unwrap();
     db.create_session("old-token").unwrap();
+    let stored = crate::db::authentication::session_token_storage_key("old-token");
+    // Verify plaintext token is not stored in SQLite.
+    let raw_count: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM auth_sessions WHERE token = 'old-token';",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_count, 0);
     db.conn
         .lock()
         .unwrap()
         .execute(
-            "UPDATE auth_sessions SET created_at = ?1 WHERE token = 'old-token';",
-            params![(Utc::now() - ChronoDuration::hours(25)).to_rfc3339()],
+            "UPDATE auth_sessions SET created_at = ?1 WHERE token = ?2;",
+            params![
+                (Utc::now() - ChronoDuration::hours(25)).to_rfc3339(),
+                stored
+            ],
         )
         .unwrap();
     assert!(!db.is_session_valid("old-token").unwrap());

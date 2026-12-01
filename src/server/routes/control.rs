@@ -120,14 +120,44 @@ pub(super) async fn post_control_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ControlRequest>,
 ) -> Json<ApiResponse<String>> {
+    let action_name = payload.action.clone();
+    let strategy_id = state.strategy_id().to_string();
     let action = match control_action(&payload, state.pause_epoch()) {
         Ok(action) => action,
-        Err(message) => return json_err(message),
+        Err(message) => {
+            tracing::warn!(
+                audit = true,
+                action = %action_name,
+                strategy_id = %strategy_id,
+                outcome = "rejected",
+                reason = %message,
+                "Audit: control action rejected"
+            );
+            return json_err(message);
+        }
     };
     let result = tokio::spawn(dispatch_control(state, action)).await;
     match result {
-        Ok(response) => response,
-        Err(error) => json_err(format!("控制任务失败: {}", error)),
+        Ok(response) => {
+            tracing::info!(
+                audit = true,
+                action = %action_name,
+                strategy_id = %strategy_id,
+                success = response.0.success,
+                "Audit: control action completed"
+            );
+            response
+        }
+        Err(error) => {
+            error!(
+                audit = true,
+                action = %action_name,
+                strategy_id = %strategy_id,
+                %error,
+                "Audit: control action task failed"
+            );
+            json_err(format!("控制任务失败: {}", error))
+        }
     }
 }
 

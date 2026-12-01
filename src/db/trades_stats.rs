@@ -569,7 +569,8 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<TradeRecord>, u64)> {
-        let conn = self.lock_connection("get_unverified_trades_with_clear_revision_for_strategy");
+        let conn =
+            self.lock_read_connection("get_unverified_trades_with_clear_revision_for_strategy");
         let mut stmt = conn.prepare_cached(select_trades_sql!(
             "WHERE strategy_id = ?1 AND mode = ?2 AND pnl_verified = 0 ORDER BY timestamp DESC LIMIT ?3 OFFSET ?4;"
         ))?;

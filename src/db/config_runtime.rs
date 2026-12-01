@@ -400,6 +400,10 @@ impl Database {
         #[cfg(test)]
         self.before_membership_commit("remove");
         save_config_on(&tx, &saved)?;
+        tx.execute(
+            "DELETE FROM strategy_runtime_state WHERE strategy_id = ?1;",
+            params![removed.id],
+        )?;
         tx.commit()?;
         #[cfg(test)]
         {

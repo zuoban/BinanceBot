@@ -139,7 +139,9 @@ impl AuthContext {
                 )
                 .await
                 else {
-                    return true;
+                    // Fail closed if session lookup stays saturated for 1s; active
+                    // valid sessions are served from SessionCache in O(1).
+                    return false;
                 };
                 let token = token.to_string();
                 self.db

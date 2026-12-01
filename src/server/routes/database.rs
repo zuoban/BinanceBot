@@ -239,9 +239,25 @@ async fn database_clear_with_guard(
     }
     let (deleted_trades, deleted_account_hourly_snapshots) =
         match AppState::clear_selected_database_for(states, trades, snapshots, guard).await {
-            Ok(counts) => counts,
+            Ok(counts) => {
+                tracing::info!(
+                    audit = true,
+                    action = "database_clear",
+                    clear_trades = trades,
+                    clear_snapshots = snapshots,
+                    deleted_trades = counts.0,
+                    deleted_account_hourly_snapshots = counts.1,
+                    "Audit: database clear completed"
+                );
+                counts
+            }
             Err(error) => {
-                error!("Database cleanup failed: {}", error);
+                error!(
+                    audit = true,
+                    action = "database_clear",
+                    %error,
+                    "Audit: database clear failed"
+                );
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };

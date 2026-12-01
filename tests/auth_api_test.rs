@@ -482,8 +482,8 @@ async fn expired_session_cleanup_failure_still_allows_reauthentication() {
     fixture
         .external
         .execute(
-            "UPDATE auth_sessions SET created_at = ?1 WHERE token = ?2",
-            ["2000-01-01T00:00:00Z", "expired-token"],
+            "UPDATE auth_sessions SET created_at = ?1",
+            ["2000-01-01T00:00:00Z"],
         )
         .unwrap();
     fixture.fail_session_writes("DELETE");
