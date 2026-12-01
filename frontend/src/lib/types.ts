@@ -328,7 +328,7 @@ export interface BacktestRequest {
   trend_sweep?: TrendSweepInput | null;
   interval: string;
   days: number;
-  maker_fee_rate: Decimal;
+  maker_fee_rate?: Decimal;
   taker_fee_rate?: Decimal;
   slippage_bps?: Decimal;
   funding_rate_8h: Decimal;
@@ -387,6 +387,7 @@ export interface BacktestResult {
   funding_rate_8h: Decimal;
   start_ms: number;
   end_ms: number;
+  last_close_ms?: number;
   tick_size: Decimal;
   step_size: Decimal;
   min_qty: Decimal;

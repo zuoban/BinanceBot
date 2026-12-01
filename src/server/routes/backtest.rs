@@ -5,9 +5,9 @@ use crate::strategy::backtest::{
     estimate_kline_count, fetch_klines_from_url_bounded, run_martingale_with_curve_cancelable,
     run_trend_with_curve_cancelable, run_with_curve_cancelable, sweep_martingale_cancelable,
     sweep_trend_cancelable, validate_kline_interval, BacktestCurvePoint, BacktestParams,
-    BacktestReport, Candle, MartingaleBacktestParams, MartingaleSweepInput, MartingaleSweepRow,
-    TrendBacktestParams, TrendSweepInput, TrendSweepRow, DEFAULT_MAX_CURVE_POINTS,
-    MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
+    BacktestReport, ClosedKlines, MartingaleBacktestParams, MartingaleSweepInput,
+    MartingaleSweepRow, TrendBacktestParams, TrendSweepInput, TrendSweepRow,
+    DEFAULT_MAX_CURVE_POINTS, MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
 };
 use crate::types::{kline_interval_duration_ms, GridDirection};
 use axum::extract::rejection::JsonRejection;
@@ -58,7 +58,7 @@ pub(super) struct BacktestRequest {
     #[serde(default)]
     strategy_type: StrategyType,
     #[serde(default)]
-    direction: GridDirection,
+    direction: TrendDirectionMode,
     #[serde(default)]
     grid_interval: Decimal,
     #[serde(default)]
@@ -115,6 +115,7 @@ pub(super) struct BacktestResponse {
     pub(super) funding_rate_8h: Decimal,
     pub(super) start_ms: i64,
     pub(super) end_ms: i64,
+    pub(super) last_close_ms: i64,
     pub(super) tick_size: Decimal,
     pub(super) step_size: Decimal,
     pub(super) min_qty: Decimal,
@@ -134,7 +135,7 @@ struct CachedKlines {
     interval: String,
     days: u32,
     fetched_at: Instant,
-    candles: Arc<Vec<Candle>>,
+    candles: Arc<ClosedKlines>,
 }
 
 type KlineCacheKey = (String, String, u32);
@@ -178,7 +179,7 @@ impl BacktestService {
         symbol: &str,
         interval: &str,
         days: u32,
-    ) -> Result<(Arc<Vec<Candle>>, bool), (StatusCode, String)> {
+    ) -> Result<(Arc<ClosedKlines>, bool), (StatusCode, String)> {
         let key: KlineCacheKey = (symbol.to_string(), interval.to_string(), days);
         loop {
             {
@@ -259,7 +260,7 @@ impl BacktestService {
                 ));
             }
         };
-        if candles.is_empty() {
+        if candles.candles.is_empty() {
             cleanup.done = true;
             finish_in_flight.await;
             return Err((
@@ -350,8 +351,15 @@ fn validate_request(req: BacktestRequest) -> Result<ValidatedBacktestInput, Stri
     }
     let (direction, strategy) = match req.strategy_type {
         StrategyType::Grid => {
+            let grid_direction = match req.direction {
+                TrendDirectionMode::Long => GridDirection::Long,
+                TrendDirectionMode::Short => GridDirection::Short,
+                TrendDirectionMode::Both => {
+                    return Err("网格策略方向仅支持 LONG 或 SHORT".to_string());
+                }
+            };
             let grid = GridConfig {
-                direction: req.direction,
+                direction: grid_direction,
                 grid_interval: req.grid_interval,
                 order_amount_usdc: req.order_amount_usdc,
                 buy_window: req.buy_window,
@@ -449,7 +457,10 @@ pub(super) async fn run_backtest_handler(
 ) -> (StatusCode, Json<ApiResponse<Option<BacktestResponse>>>) {
     let req = match payload {
         Ok(Json(req)) => req,
-        Err(_) => return status_err(StatusCode::BAD_REQUEST, "回测参数格式无效，请检查输入"),
+        Err(err) => {
+            warn!(error = %err, "回测请求 JSON 反序列化失败");
+            return status_err(StatusCode::BAD_REQUEST, "回测参数格式无效，请检查输入");
+        }
     };
     let input = match validate_request(req) {
         Ok(valid) => valid,
@@ -483,7 +494,9 @@ pub(super) async fn run_backtest_handler(
         let step_size = rules.step_size;
         let min_qty = rules.min_qty;
         let min_notional = rules.min_notional;
-        let candles_bg = Arc::clone(&candles);
+        let last_close_ms = candles
+            .last_close_ms
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "缺少已收盘 K 线".to_string()))?;
         let cancel_bg = Arc::clone(&cancel_flag);
         let maker_fee_rate = input.maker_fee_rate;
         let taker_fee_rate = input.taker_fee_rate;
@@ -495,6 +508,7 @@ pub(super) async fn run_backtest_handler(
         // until the CPU task actually exits (and `cancel_bg` stops it promptly on timeout/drop).
         let (output, sweep_rows, trend_sweep_rows) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let candles_bg = &candles.candles;
             match input.strategy {
                 ValidatedBacktestStrategy::Grid(grid) => {
                     let params = BacktestParams {
@@ -507,7 +521,7 @@ pub(super) async fn run_backtest_handler(
                     };
                     run_with_curve_cancelable(
                         &params,
-                        &candles_bg,
+                        candles_bg,
                         DEFAULT_MAX_CURVE_POINTS,
                         Some(&cancel_bg),
                     )
@@ -525,7 +539,7 @@ pub(super) async fn run_backtest_handler(
                     };
                     let out = run_martingale_with_curve_cancelable(
                         &params,
-                        &candles_bg,
+                        candles_bg,
                         DEFAULT_MAX_CURVE_POINTS,
                         Some(&cancel_bg),
                     )?;
@@ -533,7 +547,7 @@ pub(super) async fn run_backtest_handler(
                         Some(sw) => Some(sweep_martingale_cancelable(
                             &params,
                             &sw,
-                            &candles_bg,
+                            candles_bg,
                             Some(&cancel_bg),
                         )?),
                         None => None,
@@ -551,7 +565,7 @@ pub(super) async fn run_backtest_handler(
                     };
                     let out = run_trend_with_curve_cancelable(
                         &params,
-                        &candles_bg,
+                        candles_bg,
                         DEFAULT_MAX_CURVE_POINTS,
                         Some(&cancel_bg),
                     )?;
@@ -559,7 +573,7 @@ pub(super) async fn run_backtest_handler(
                         Some(sw) => Some(sweep_trend_cancelable(
                             &params,
                             &sw,
-                            &candles_bg,
+                            candles_bg,
                             Some(&cancel_bg),
                         )?),
                         None => None,
@@ -608,6 +622,7 @@ pub(super) async fn run_backtest_handler(
             funding_rate_8h,
             start_ms: output.start_ms,
             end_ms: output.end_ms,
+            last_close_ms,
             tick_size,
             step_size,
             min_qty,

@@ -10,7 +10,7 @@ const SUPPORTED_KLINE_INTERVALS: &[&str] = &[
 pub(super) const MAX_BACKTEST_DAYS: u32 = 3650;
 const MAX_KLINE_SPAN_MS: i64 = MAX_BACKTEST_DAYS as i64 * 24 * 60 * 60 * 1000;
 const MAX_BACKTEST_CANDLES: usize = 1_500_000;
-pub(crate) const MAX_WEB_BACKTEST_DAYS: u32 = 365;
+pub(crate) const MAX_WEB_BACKTEST_DAYS: u32 = 1825;
 pub(crate) const MAX_WEB_BACKTEST_CANDLES: usize = 45_000;
 
 pub(crate) fn validate_kline_interval(interval: &str) -> Result<()> {
@@ -103,7 +103,25 @@ pub(super) fn next_kline_page_start(
     }
 }
 
-struct KlineRow(Candle);
+struct KlineRow {
+    candle: Candle,
+    close_ms: i64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClosedKlines {
+    pub(crate) candles: Vec<Candle>,
+    pub(crate) last_close_ms: Option<i64>,
+}
+
+impl ClosedKlines {
+    fn append(&mut self, rows: Vec<KlineRow>, cutoff: i64) {
+        for row in rows.into_iter().filter(|row| row.close_ms <= cutoff) {
+            self.last_close_ms = Some(row.close_ms);
+            self.candles.push(row.candle);
+        }
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for KlineRow {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -139,14 +157,25 @@ impl<'de> serde::Deserialize<'de> for KlineRow {
                 let close: Decimal = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(4, &self))?;
+                seq.next_element::<serde::de::IgnoredAny>()?
+                    .ok_or_else(|| A::Error::invalid_length(5, &self))?;
+                let close_ms = seq
+                    .next_element::<i64>()?
+                    .ok_or_else(|| A::Error::invalid_length(6, &self))?;
+                if close_ms < time_ms {
+                    return Err(A::Error::custom("K 线收盘时间早于开盘时间"));
+                }
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(KlineRow(Candle {
-                    time_ms,
-                    open,
-                    high,
-                    low,
-                    close,
-                }))
+                Ok(KlineRow {
+                    candle: Candle {
+                        time_ms,
+                        open,
+                        high,
+                        low,
+                        close,
+                    },
+                    close_ms,
+                })
             }
         }
 
@@ -179,6 +208,7 @@ pub(crate) async fn fetch_klines_bounded(
         max_candles,
     )
     .await
+    .map(|data| data.candles)
 }
 
 #[cfg(test)]
@@ -198,6 +228,7 @@ pub(super) async fn fetch_klines_from_url(
         MAX_BACKTEST_CANDLES,
     )
     .await
+    .map(|data| data.candles)
 }
 
 pub(crate) async fn fetch_klines_from_url_bounded(
@@ -207,7 +238,7 @@ pub(crate) async fn fetch_klines_from_url_bounded(
     start_ms: i64,
     end_ms: i64,
     max_candles: usize,
-) -> Result<Vec<Candle>> {
+) -> Result<ClosedKlines> {
     crate::config::validate_symbol(symbol)?;
     validate_kline_interval(interval)?;
     ensure!(
@@ -217,7 +248,7 @@ pub(crate) async fn fetch_klines_from_url_bounded(
     let client = crate::exchange::client::shared_http_client();
     let end_str = end_ms.to_string();
     let mut start = start_ms;
-    let mut candles: Vec<Candle> = Vec::new();
+    let mut data = ClosedKlines::default();
     loop {
         let start_str = start.to_string();
         let mut resp = client
@@ -264,21 +295,25 @@ pub(crate) async fn fetch_klines_from_url_bounded(
             crate::exchange::client::read_bounded_json::<Vec<KlineRow>>(resp, 4 * 1024 * 1024)
                 .await
                 .context("无法解析 K 线响应")?;
-        let received = rows.len();
-        candles.extend(rows.into_iter().map(|row| row.0));
+        let next = next_kline_page_start(
+            start,
+            rows.len(),
+            rows.last().map(|row| &row.candle),
+            end_ms,
+        )?;
+        data.append(rows, end_ms);
         ensure!(
-            candles.len() <= max_candles,
+            data.candles.len() <= max_candles,
             "K 线数量超过上限 ({max_candles})"
         );
-        let Some(next_start) = next_kline_page_start(start, received, candles.last(), end_ms)?
-        else {
+        let Some(next_start) = next else {
             break;
         };
         ensure!(next_start > start, "K 线分页游标未推进");
         start = next_start;
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    Ok(candles)
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -290,12 +325,12 @@ mod kline_row_tests {
     fn kline_row_deserializes_binance_12_column_arrays_and_rejects_short_rows() {
         let json = r#"[
             [1700000000000,"100.10","105.50","99.25","103.75","1234.5",1700000059999,"126000.0",42,"600.0","61200.0","0"],
-            [1700000060000,"103.75","104.00","101.00","102.00"]
+            [1700000060000,"103.75","104.00","101.00","102.00","0",1700000119999]
         ]"#;
         let rows: Vec<KlineRow> = serde_json::from_str(json).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
-            rows[0].0,
+            rows[0].candle,
             Candle {
                 time_ms: 1_700_000_000_000,
                 open: dec!(100.10),
@@ -304,7 +339,11 @@ mod kline_row_tests {
                 close: dec!(103.75),
             }
         );
-        assert_eq!(rows[1].0.close, dec!(102.00));
+        assert_eq!(rows[1].candle.close, dec!(102.00));
+        let mut closed = ClosedKlines::default();
+        closed.append(rows, 1_700_000_059_999);
+        assert_eq!(closed.candles.len(), 1);
+        assert_eq!(closed.last_close_ms, Some(1_700_000_059_999));
         assert!(
             serde_json::from_str::<Vec<KlineRow>>(r#"[[1700000000000,"100","101","99"]]"#).is_err()
         );

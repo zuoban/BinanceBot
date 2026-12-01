@@ -2,7 +2,7 @@ import { formatDecimal, parseSignedDecimal } from './decimal';
 import { number } from './format';
 import type { GridConfig, MartingaleConfig, StrategyType, TrendConfig, TrendDirectionMode } from './types';
 
-export const MAX_WEB_BACKTEST_DAYS = 365;
+export const MAX_WEB_BACKTEST_DAYS = 1825;
 export const MAX_WEB_BACKTEST_CANDLES = 45_000;
 
 export const BACKTEST_INTERVAL_OPTIONS = [
@@ -19,7 +19,11 @@ export const BACKTEST_INTERVAL_OPTIONS = [
   { value: '1d', label: '1 天' },
 ] as const;
 
-export const BACKTEST_DAY_PRESETS = [1, 7, 14, 30, 90] as const;
+export const BACKTEST_DAY_PRESETS = [1, 7, 14, 30, 90, 180, 365, 730, 1095, 1825] as const;
+
+export function formatBacktestDayPresetLabel(days: number): string {
+  return days >= 365 && days % 365 === 0 ? `${days / 365}年` : `${days}天`;
+}
 
 const INTERVAL_MINUTES: Record<string, number> = {
   '1m': 1,

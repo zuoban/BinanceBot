@@ -203,5 +203,23 @@ describe('backtestPreset import/export helpers', () => {
       },
     }));
     expect(badGridPolicy.ok).toBe(false);
+
+    const validThreeYear = parseBacktestStrategyPreset(JSON.stringify({
+      schema_version: 1,
+      strategy_type: 'trend',
+      symbol: 'ETHUSDC',
+      backtest: { interval: '1h', days: 1095, capital: '1000' },
+      trend_config: defaultTrendConfig('BOTH'),
+    }));
+    expect(validThreeYear.ok).toBe(true);
+
+    const tooManyDays = parseBacktestStrategyPreset(JSON.stringify({
+      schema_version: 1,
+      strategy_type: 'trend',
+      symbol: 'ETHUSDC',
+      backtest: { interval: '1d', days: 1826, capital: '1000' },
+      trend_config: { ...defaultTrendConfig('BOTH'), kline_interval: '1d' },
+    }));
+    expect(tooManyDays.ok).toBe(false);
   });
 });

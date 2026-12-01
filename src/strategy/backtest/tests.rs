@@ -694,7 +694,7 @@ async fn non_advancing_kline_pagination_cursor_is_rejected() {
         "/fapi/v1/klines",
         axum::routing::get(|| async {
             let page: Vec<_> = (0..1500)
-                .map(|_| serde_json::json!([60_000_i64, "100", "101", "99", "100"]))
+                .map(|_| serde_json::json!([60_000_i64, "100", "101", "99", "100", "0", 119_999]))
                 .collect();
             axum::Json(page)
         }),
@@ -839,7 +839,9 @@ async fn estimate_kline_count_and_bounded_fetch_enforce_candle_limits() {
                         "100",
                         "101",
                         "99",
-                        "100"
+                        "100",
+                        "0",
+                        1_700_000_059_999_i64 + i * 60_000
                     ])
                 })
                 .collect();

@@ -2,7 +2,7 @@ import { memo } from 'react';
 import { Alert, Button, Card, Descriptions, Space, Table } from 'antd';
 import { DeleteOutlined, DownloadOutlined, PauseCircleOutlined } from '@ant-design/icons';
 import { formatFundingImpact } from '../lib/backtest';
-import { parseSignedDecimal } from '../lib/decimal';
+import { formatDecimal, parseSignedDecimal } from '../lib/decimal';
 import { downloadBlob, downloadCsv, toCsv } from '../lib/exportCsv';
 import { compactNumber, directionLabel, number, positivePrice, quantity, time } from '../lib/format';
 import { quoteAsset } from '../lib/portfolio';
@@ -39,6 +39,11 @@ function buildCurveCsv(result: BacktestResult): string {
       pt.position_notional,
     ]),
   );
+}
+
+function feePercent(rate: string) {
+  const parsed = parseSignedDecimal(rate);
+  return parsed ? `${formatDecimal(parsed.n * 100n, parsed.s)}%` : '—';
 }
 
 export const BacktestResults = memo(function BacktestResults({
@@ -86,7 +91,7 @@ export const BacktestResults = memo(function BacktestResults({
         <StrategyTypeTag type={result.strategy_type} />
         <DirectionTag direction={result.direction} />
         <span className="muted numeric">
-          {time(result.start_ms)} 至 {time(result.end_ms)} · {result.report.candles.toLocaleString('en-US')} 根 {result.interval} K 线
+          {time(result.start_ms)} 至 {time(result.last_close_ms ?? result.end_ms)} · {result.report.candles.toLocaleString('en-US')} 根 {result.interval} K 线{result.last_close_ms != null && '（截至最后收盘）'}
         </span>
         {result.cached_klines && <SignalChip tier="blue" compact>命中行情缓存</SignalChip>}
         {result.report.paused_at_ms !== null && (
@@ -145,6 +150,14 @@ export const BacktestResults = memo(function BacktestResults({
 
       <Card title="收益与期末拆解" className="backtest-breakdown-card">
         <Descriptions column={{ xs: 1, sm: 2, md: 3 }} size="small">
+          <Descriptions.Item label="回放成本参数">
+            {[
+              result.strategy_type !== 'trend' && `Maker ${feePercent(result.maker_fee_rate)}`,
+              result.strategy_type !== 'grid' && `Taker ${feePercent(result.taker_fee_rate)}`,
+              result.strategy_type !== 'grid' && `滑点 ${result.slippage_bps} bps`,
+              `8h 资金费率 ${feePercent(result.funding_rate_8h)}`,
+            ].filter(Boolean).join(' · ')}
+          </Descriptions.Item>
           <Descriptions.Item label="已实现盈亏">
             <Pnl value={result.report.realized_pnl} /> {resultQuote}
           </Descriptions.Item>

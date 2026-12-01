@@ -33,7 +33,7 @@ pub(crate) mod trend;
 
 pub use cli::{run_cli, BacktestArgs, DirectionArg};
 pub(crate) use data::{
-    estimate_kline_count, fetch_klines_from_url_bounded, validate_kline_interval,
+    estimate_kline_count, fetch_klines_from_url_bounded, validate_kline_interval, ClosedKlines,
     MAX_WEB_BACKTEST_CANDLES, MAX_WEB_BACKTEST_DAYS,
 };
 pub(crate) use martingale::{

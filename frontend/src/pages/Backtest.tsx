@@ -13,6 +13,7 @@ import {
   buildBacktestPrefillFromMartingale,
   buildBacktestPrefillFromTrend,
   estimateBacktestCandles,
+  formatBacktestDayPresetLabel,
   type BacktestRoutePrefill,
 } from '../lib/backtest';
 import { parseSignedDecimal, parseUnsignedDecimal, percentToDecimalRate } from '../lib/decimal';
@@ -601,10 +602,15 @@ export default function Backtest() {
     }
     customInterval.current = true;
     appliedSymbol.current = parsed.data.symbol;
+    const prefillValues = formValuesFromPrefill(parsed.data.prefill);
+    const backtestValues = parsed.data.backtest ?? {};
     form.setFieldsValue({
       ...DEFAULT_VALUES,
-      ...formValuesFromPrefill(parsed.data.prefill),
-      ...(parsed.data.backtest ?? {}),
+      ...prefillValues,
+      ...backtestValues,
+      ...(parsed.data.strategy_type === 'trend' && prefillValues.interval
+        ? { interval: prefillValues.interval }
+        : {}),
     });
     void form.validateFields().catch(() => {});
     setImportModalOpen(false);
@@ -651,12 +657,12 @@ export default function Backtest() {
   const handleSubmit = async (values: BacktestFormValues) => {
     const symbol = values.symbol?.trim().toUpperCase();
     if (!symbol) return;
-    const makerFeeRate = percentToDecimalRate(values.maker_fee_pct);
-    const takerFeeRate = percentToDecimalRate(values.taker_fee_pct);
+    const strategyType = values.strategy_type ?? 'grid';
+    const makerFeeRate = strategyType === 'trend' ? '0' : percentToDecimalRate(values.maker_fee_pct);
+    const takerFeeRate = strategyType === 'grid' ? '0' : percentToDecimalRate(values.taker_fee_pct);
     const fundingRate8h = percentToDecimalRate(values.funding_rate_pct);
     if (makerFeeRate === null || takerFeeRate === null || fundingRate8h === null) return;
 
-    const strategyType = values.strategy_type ?? 'grid';
     let martingaleSweep: MartingaleSweepInput | null = null;
     if (strategyType === 'martingale' && values.sweep_enabled) {
       const dev = parseDecimalCsvStrict(values.sweep_price_deviation_pct || '');
@@ -745,7 +751,6 @@ export default function Backtest() {
           ...(trendSweep ? { trend_sweep: trendSweep } : {}),
           interval: values.interval,
           days: Number(values.days),
-          maker_fee_rate: makerFeeRate,
           taker_fee_rate: takerFeeRate,
           slippage_bps: String(values.slippage_bps ?? '2').trim(),
           funding_rate_8h: fundingRate8h,
@@ -767,8 +772,6 @@ export default function Backtest() {
           interval: values.interval,
           days: Number(values.days),
           maker_fee_rate: makerFeeRate,
-          taker_fee_rate: takerFeeRate,
-          slippage_bps: String(values.slippage_bps ?? '2').trim(),
           funding_rate_8h: fundingRate8h,
           capital: String(values.capital).trim(),
         };
@@ -969,13 +972,14 @@ export default function Backtest() {
                           <button
                             key={preset}
                             type="button"
+                            title={preset >= 365 ? `${preset}天` : undefined}
                             className={`backtest-preset-btn${Number(watchedDays) === preset ? ' backtest-preset-active' : ''}`}
                             onClick={() => {
                               form.setFieldValue('days', preset);
                               void form.validateFields(['days']).catch(() => {});
                             }}
                           >
-                            {preset}天
+                            {formatBacktestDayPresetLabel(preset)}
                           </button>
                         ))}
                       </div>
@@ -1386,7 +1390,7 @@ export default function Backtest() {
                   <InputNumber stringMode min="0" className="full-width-input" />
                 </Form.Item>
               </Col>
-              <Col xs={12} sm={6}>
+              {watchedStrategyType !== 'trend' && <Col xs={12} sm={6}>
                 <Form.Item
                   name="maker_fee_pct"
                   label="Maker 费率（%）"
@@ -1406,8 +1410,8 @@ export default function Backtest() {
                 >
                   <InputNumber stringMode min="0" max="99.99" className="full-width-input" />
                 </Form.Item>
-              </Col>
-              <Col xs={12} sm={6}>
+              </Col>}
+              {watchedStrategyType !== 'grid' && <Col xs={12} sm={6}>
                 <Form.Item
                   name="taker_fee_pct"
                   label="Taker 费率（%）"
@@ -1427,8 +1431,8 @@ export default function Backtest() {
                 >
                   <InputNumber stringMode min="0" max="99.99" className="full-width-input" />
                 </Form.Item>
-              </Col>
-              <Col xs={12} sm={6}>
+              </Col>}
+              {watchedStrategyType !== 'grid' && <Col xs={12} sm={6}>
                 <Form.Item
                   name="slippage_bps"
                   label="滑点 (bps)"
@@ -1447,7 +1451,7 @@ export default function Backtest() {
                 >
                   <InputNumber stringMode min="0" max="500" className="full-width-input" />
                 </Form.Item>
-              </Col>
+              </Col>}
               <Col xs={12} sm={6}>
                 <Form.Item
                   name="funding_rate_pct"

@@ -165,7 +165,8 @@ async fn backtest_route_validates_inputs_before_calling_exchange() {
             "order_amount_usdc": "100",
             "buy_window": 3,
             "sell_window": 3,
-            "days": 366
+            "interval": "1d",
+            "days": 1826
         }),
         serde_json::json!({
             "symbol": "SOLUSDC",
@@ -247,9 +248,25 @@ async fn backtest_route_rejects_unaligned_grid_interval_with_exchange_rules() {
 async fn backtest_route_runs_simulation_caches_klines_warns_on_zero_fills_and_limits_concurrency() {
     let t0 = 1_700_000_000_000_i64;
     let (base_url, kline_hits, server) = start_mock_binance(vec![
-        serde_json::json!([t0, "100.00", "101.00", "98.50", "99.00"]),
-        serde_json::json!([t0 + 300_000, "99.00", "102.50", "98.50", "101.50"]),
-        serde_json::json!([t0 + 600_000, "101.50", "103.00", "100.50", "102.00"]),
+        serde_json::json!([t0, "100.00", "101.00", "98.50", "99.00", "0", t0 + 299_999]),
+        serde_json::json!([
+            t0 + 300_000,
+            "99.00",
+            "102.50",
+            "98.50",
+            "101.50",
+            "0",
+            t0 + 599_999
+        ]),
+        serde_json::json!([
+            t0 + 600_000,
+            "101.50",
+            "103.00",
+            "100.50",
+            "102.00",
+            "0",
+            t0 + 899_999
+        ]),
     ])
     .await;
     let preview = ExchangePreviewService::with_client(BinanceFuturesClient::with_base_url(
@@ -277,6 +294,7 @@ async fn backtest_route_runs_simulation_caches_klines_warns_on_zero_fills_and_li
     assert_eq!(body1["success"], true);
     assert_eq!(body1["data"]["symbol"], "SOLUSDC");
     assert_eq!(body1["data"]["cached_klines"], false);
+    assert_eq!(body1["data"]["last_close_ms"], t0 + 899_999);
     assert!(body1["data"]["report"]["fills"].as_u64().unwrap() > 0);
     assert_eq!(body1["data"]["curve"].as_array().unwrap().len(), 3);
     assert_eq!(body1["data"]["warnings"].as_array().unwrap().len(), 0);
@@ -315,9 +333,25 @@ async fn backtest_route_runs_simulation_caches_klines_warns_on_zero_fills_and_li
 async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
     let t0 = 1_700_000_000_000_i64;
     let (base_url, _hits, server) = start_mock_binance(vec![
-        serde_json::json!([t0, "100.00", "100.50", "99.50", "100.00"]),
-        serde_json::json!([t0 + 300_000, "100.00", "100.00", "97.50", "98.00"]),
-        serde_json::json!([t0 + 600_000, "98.00", "102.00", "98.00", "101.50"]),
+        serde_json::json!([t0, "100.00", "100.50", "99.50", "100.00", "0", t0 + 299_999]),
+        serde_json::json!([
+            t0 + 300_000,
+            "100.00",
+            "100.00",
+            "97.50",
+            "98.00",
+            "0",
+            t0 + 599_999
+        ]),
+        serde_json::json!([
+            t0 + 600_000,
+            "98.00",
+            "102.00",
+            "98.00",
+            "101.50",
+            "0",
+            t0 + 899_999
+        ]),
     ])
     .await;
     let preview = ExchangePreviewService::with_client(BinanceFuturesClient::with_base_url(
@@ -372,11 +406,11 @@ async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
     assert!(body["data"]["report"]["buy_hold_return_pct"].is_string());
     assert_eq!(body["data"]["sweep_rows"].as_array().unwrap().len(), 4);
 
-    // Trend backtest & sweep
+    // Trend backtest & sweep (including top-level direction="BOTH" sent by console)
     let trend_req = serde_json::json!({
         "symbol": "SOLUSDC",
         "strategy_type": "trend",
-        "direction": "LONG",
+        "direction": "BOTH",
         "trend_config": {
             "direction": "BOTH",
             "kline_interval": "5m",
@@ -417,11 +451,45 @@ async fn backtest_route_supports_martingale_with_sweep_and_benchmark_metrics() {
         4
     );
 
+    // Multi-year Trend backtest (e.g. 1095 days on 4h = 6,570 candles <= 45,000) succeeds.
+    let mut multi_year_req = trend_req.clone();
+    multi_year_req["interval"] = serde_json::json!("4h");
+    multi_year_req["days"] = serde_json::json!(1095);
+    multi_year_req["trend_config"]["kline_interval"] = serde_json::json!("4h");
+    multi_year_req
+        .as_object_mut()
+        .unwrap()
+        .remove("trend_sweep");
+    let (status_3y, body_3y) = post_json(&router, "/api/backtest", multi_year_req).await;
+    assert_eq!(status_3y, StatusCode::OK, "body={body_3y}");
+    assert_eq!(body_3y["data"]["days"], 1095);
+
     // Trend backtest must reject interval mismatch with trend_config.kline_interval.
     let mut bad_interval_req = trend_req;
     bad_interval_req["interval"] = serde_json::json!("15m");
     let (status_bad, body_bad) = post_json(&router, "/api/backtest", bad_interval_req).await;
     assert_eq!(status_bad, StatusCode::BAD_REQUEST, "body={body_bad}");
     assert_eq!(body_bad["success"], false);
+
+    // Grid backtest must still reject direction="BOTH".
+    let grid_both_req = serde_json::json!({
+        "symbol": "SOLUSDC",
+        "strategy_type": "grid",
+        "direction": "BOTH",
+        "grid_interval": "1",
+        "order_amount_usdc": "100",
+        "buy_window": 3,
+        "sell_window": 3,
+    });
+    let (status_grid_bad, body_grid_bad) = post_json(&router, "/api/backtest", grid_both_req).await;
+    assert_eq!(
+        status_grid_bad,
+        StatusCode::BAD_REQUEST,
+        "body={body_grid_bad}"
+    );
+    assert_eq!(
+        body_grid_bad["message"].as_str(),
+        Some("网格策略方向仅支持 LONG 或 SHORT")
+    );
     server.abort();
 }

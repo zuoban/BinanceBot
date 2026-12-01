@@ -167,6 +167,8 @@ describe('backtest helpers & UI', () => {
     renderBacktest(['/backtest?symbol=SOLUSDC']);
     const user = userEvent.setup();
     const runBtn = await screen.findByRole('button', { name: /运行回测/ });
+    expect(screen.queryByLabelText('Taker 费率（%）')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('滑点 (bps)')).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText('网格间距')).toHaveValue('0.1'));
     await user.click(runBtn);
 
@@ -188,11 +190,14 @@ describe('backtest helpers & UI', () => {
     );
 
     const summary = await screen.findByRole('region', { name: '回测核心指标' });
+    expect(mocks.post.mock.calls[0][1]).not.toHaveProperty('taker_fee_rate');
+    expect(mocks.post.mock.calls[0][1]).not.toHaveProperty('slippage_bps');
     expect(within(summary).getByText('36.90')).toBeInTheDocument();
     expect(within(summary).getByText('8.40')).toBeInTheDocument();
     expect(within(summary).getByText('62.5%')).toBeInTheDocument();
     expect(within(summary).getByText('1%')).toBeInTheDocument();
     expect(screen.getByText('命中行情缓存')).toBeInTheDocument();
+    expect(screen.getByText('Maker 0.02% · 8h 资金费率 0%')).toBeInTheDocument();
     expect(screen.getByText(/于 .* 暂停：持仓名义价值达到上限/)).toBeInTheDocument();
     expect(screen.getByText('本次回放没有任何成交')).toBeInTheDocument();
     expect(screen.getByText('-0.4500 USDC')).toBeInTheDocument();
@@ -332,6 +337,7 @@ describe('backtest helpers & UI', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByText('CTA 趋势'));
     await waitFor(() => expect(screen.getByText('CTA 趋势信号与定仓设定')).toBeInTheDocument());
+    expect(screen.queryByLabelText('Maker 费率（%）')).not.toBeInTheDocument();
     await user.click(screen.getByRole('switch', { name: /开启 CTA 参数扫描/ }));
     await user.click(screen.getByRole('button', { name: /运行回测/ }));
 
@@ -339,6 +345,8 @@ describe('backtest helpers & UI', () => {
       '/api/backtest',
       expect.objectContaining({
         strategy_type: 'trend',
+        taker_fee_rate: '0.0005',
+        slippage_bps: '2',
         trend_config: expect.objectContaining({
           template: expect.objectContaining({ template: 'donchian', entry_period: 20 }),
           adx_filter: { period: 14, min_adx: '20' },
@@ -351,6 +359,7 @@ describe('backtest helpers & UI', () => {
     ));
 
     expect(await screen.findByText('CTA 趋势参数扫描结果（共 1 组）')).toBeInTheDocument();
+    expect(mocks.post.mock.calls[0][1]).not.toHaveProperty('maker_fee_rate');
     await user.click(screen.getByRole('button', { name: /应用参数/ }));
     expect(screen.getByLabelText('突破入场周期')).toHaveValue('14');
     expect(screen.getByLabelText('初始止损 ATR')).toHaveValue('2');
@@ -503,5 +512,69 @@ describe('backtest helpers & UI', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/strategies/new'));
     expect(await screen.findByText(/已从策略回测带入参数/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText('网格间距')).toHaveValue('2.5'));
+  }, 15000);
+
+  it('preserves CTA Trend signal kline_interval when backtest.interval differs on preset import', async () => {
+    mocks.post.mockResolvedValueOnce(sampleResult({
+      strategy_type: 'trend',
+      direction: 'BOTH',
+      interval: '4h',
+      days: 90,
+    }));
+
+    renderBacktest(['/backtest?symbol=SOLUSDC']);
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole('button', { name: /导入策略/ }));
+    const dialog = await screen.findByRole('dialog');
+    const trendPreset = JSON.stringify({
+      schema_version: 1,
+      strategy_type: 'trend',
+      symbol: 'SOLUSDC',
+      backtest: { interval: '1h', days: 90, capital: '1000' },
+      trend_config: {
+        direction: 'BOTH',
+        kline_interval: '4h',
+        template: { template: 'donchian', entry_period: 20, exit_period: 10, filter_ema_period: 50 },
+        sizing: { mode: 'fixed_risk_atr', risk_usdc: '15', atr_period: 14, stop_atr_mult: '2.5', max_position_usdc: '1200' },
+        atr_period: 14,
+        stop_atr_mult: '2.5',
+        trailing_activation_pct: '2.0',
+        trailing_callback_pct: '1.8',
+        trailing_atr_mult: null,
+        sl_update_debounce_pct: '0.3',
+        max_position_usdc: '1200',
+        min_liquidation_distance_pct: '20',
+        adx_filter: { period: 14, min_adx: '22' },
+      },
+    });
+    const file = new File([trendPreset], 'sol-trend.json', { type: 'application/json' });
+    Object.assign(file, { text: () => Promise.resolve(trendPreset) });
+    await user.upload(within(dialog).getByLabelText('选择策略 JSON 文件'), file);
+    await waitFor(() => expect(within(dialog).getByLabelText('策略配置 JSON 内容')).toHaveValue(trendPreset));
+    await user.click(within(dialog).getByRole('button', { name: /确认导入/ }));
+
+    expect(mocks.app.message.success).toHaveBeenCalledWith(expect.stringContaining('已导入策略配置：SOLUSDC · 唐奇安突破'));
+    expect(screen.getByRole('button', { name: '180天' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '3年' }));
+    expect(screen.getByLabelText('回测天数')).toHaveValue('1095');
+    await user.click(screen.getByRole('button', { name: '90天' }));
+    await user.click(await screen.findByRole('button', { name: /运行回测/ }));
+
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith(
+      '/api/backtest',
+      expect.objectContaining({
+        symbol: 'SOLUSDC',
+        strategy_type: 'trend',
+        direction: 'BOTH',
+        interval: '4h',
+        days: 90,
+        trend_config: expect.objectContaining({
+          direction: 'BOTH',
+          kline_interval: '4h',
+        }),
+      }),
+      expect.anything(),
+    ));
   }, 15000);
 });
