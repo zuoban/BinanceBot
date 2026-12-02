@@ -380,6 +380,7 @@ pub enum OrderPurpose {
     TakeProfit,
     Remainder,
     Reverse,
+    ManualClose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

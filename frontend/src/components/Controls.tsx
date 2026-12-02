@@ -90,11 +90,19 @@ function controlConfirmCopy(pair: Pair, action: Action) {
           : '将撤销模拟止损单并按当前标记价格市价平清 CTA 持仓，随后暂停策略。',
       };
     }
+    if (pair.strategy_type === 'martingale') {
+      return {
+        title: `${pair.symbol} · 手动结清本轮`,
+        content: pair.mode === 'LIVE'
+          ? '将撤销本轮全部安全单与条件止损单，并以市价平清当前策略方向持仓，随后暂停策略。操作不可撤销。'
+          : '将撤销本轮全部模拟安全单并按当前价格市价结清本轮持仓，随后暂停策略。',
+      };
+    }
     return {
-      title: `${pair.symbol} · 手动结清本轮`,
+      title: `${pair.symbol} · 手动市价平仓`,
       content: pair.mode === 'LIVE'
-        ? '将撤销本轮全部安全单与条件止损单，并以市价平清当前策略方向持仓，随后暂停策略。操作不可撤销。'
-        : '将撤销本轮全部模拟安全单并按当前价格市价结清本轮持仓，随后暂停策略。',
+        ? '将撤销当前网格全部挂单，并以市价平清该策略方向持仓，随后暂停策略。操作不可撤销。'
+        : '将撤销当前模拟网格挂单并按市价平清模拟持仓，随后暂停策略。',
     };
   }
   const titleAction = action === 'resume' ? '恢复策略' : action === 'rebalance' ? '重建网格' : '撤单并暂停';
@@ -167,7 +175,7 @@ function resolveControlOutcome(action: Action, observedState: boolean, pair?: Pa
         : action === 'reverse'
           ? '反手交易已完成'
           : action === 'close_round'
-            ? (pair?.strategy_type === 'trend' ? '持仓已手动平清并暂停' : '本轮已手动结清并暂停')
+            ? (pair?.strategy_type === 'martingale' ? '本轮已手动结清并暂停' : '持仓已手动平清并暂停')
             : '已确认')
       : '已提交，状态尚未确认，请查看日志',
     confirmedState,

@@ -216,6 +216,11 @@ it('exposes reverse trade in menu items and command palette with stale and mode 
     label: '反手交易（转做多）',
     disabled: false,
   });
+  expect(items.find(item => item.key === 'close_round')).toMatchObject({
+    label: '手动市价平仓',
+    danger: true,
+    disabled: false,
+  });
 
   setup();
   const user = userEvent.setup();

@@ -376,3 +376,32 @@ it('handles empty-position reverse confirmation and preserves PAUSED status expe
     client.clear();
   }
 });
+
+it('网格策略支持手动市价平仓二次确认并提示持仓已平清暂停', async () => {
+  const pausedSnap = { ...snapshot('SOLUSDC', 'PAPER'), status: 'PAUSED' as const, position: { ...snapshot('SOLUSDC', 'PAPER').position, size: '0' } };
+  vi.mocked(api).mockResolvedValue(pausedSnap);
+  vi.mocked(post).mockResolvedValue(undefined);
+  modalConfirm.mockResolvedValueOnce(true);
+
+  const client = new QueryClient();
+  const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={client}><App><ControlProvider>{children}</ControlProvider></App></QueryClientProvider>;
+  const { result, unmount } = renderHook(() => useControls(), { wrapper });
+  try {
+    let outcome!: ControlResult;
+    await act(async () => { outcome = await result.current.run(pair('SOLUSDC'), 'close_round'); });
+    expect(outcome).toBe('confirmed');
+    expect(result.current.results.SOLUSDC).toBe('持仓已手动平清并暂停');
+    expect(modalConfirm).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'SOLUSDC · 手动市价平仓',
+      okButtonProps: { danger: true },
+    }));
+    expect(post).toHaveBeenCalledWith(
+      '/api/pairs/SOLUSDC/control',
+      { action: 'close_round', expected_mode: 'PAPER' },
+      { timeoutMs: 60_000 },
+    );
+  } finally {
+    unmount();
+    client.clear();
+  }
+});

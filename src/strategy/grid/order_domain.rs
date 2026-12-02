@@ -36,7 +36,10 @@ pub(super) fn unresolved_filled_quantity(order: &BinanceOrderResponse) -> bool {
 pub(super) fn is_window_order(order: &GridOrder) -> bool {
     is_grid_order(&order.client_order_id)
         && order.status == OrderStatus::New
-        && order.purpose != OrderPurpose::Reverse
+        && !matches!(
+            order.purpose,
+            OrderPurpose::Reverse | OrderPurpose::ManualClose
+        )
 }
 
 pub(super) use crate::strategy::core::paper_broker::update_paper_account;

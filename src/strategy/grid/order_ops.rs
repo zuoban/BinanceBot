@@ -378,10 +378,10 @@ impl GridTradingEngine {
             // are verified. Pagination must never hold the global risk barrier.
             (Decimal::ZERO, false, None)
         };
-        let trade_prefix = if order.purpose == OrderPurpose::Reverse {
-            "reverse"
-        } else {
-            "grid"
+        let trade_prefix = match order.purpose {
+            OrderPurpose::Reverse => "reverse",
+            OrderPurpose::ManualClose => "manual_close",
+            _ => "grid",
         };
         let trade = TradeRecord {
             trade_id: format!("{trade_prefix}:{}", order.client_order_id),
@@ -402,7 +402,10 @@ impl GridTradingEngine {
             commission: Decimal::ZERO,
             commission_asset: None,
             pnl_verified,
-            is_maker: order.purpose != OrderPurpose::Reverse,
+            is_maker: !matches!(
+                order.purpose,
+                OrderPurpose::Reverse | OrderPurpose::ManualClose
+            ),
             timestamp: order.updated_at,
             note: note.clone(),
         };

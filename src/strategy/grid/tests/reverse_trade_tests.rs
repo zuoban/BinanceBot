@@ -1400,3 +1400,143 @@ async fn concurrent_pause_during_reverse_prevents_auto_resume() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn paper_and_live_grid_close_round_flattens_position_cancels_orders_and_pauses() {
+    // Part A: Paper Grid with persisted paper_state and stale ticker still flattens cleanly to 0.
+    let mut paper_cfg = AppConfig::default();
+    paper_cfg.grid.direction = GridDirection::Long;
+    paper_cfg.grid.grid_interval = dec!(1);
+    paper_cfg.grid.order_amount_usdc = dec!(100);
+    let paper_db = Arc::new(Database::open(":memory:").unwrap());
+    paper_db.save_config(&paper_cfg).unwrap();
+    let (paper_tx, paper_rx) = mpsc::channel(4);
+    let (_paper_tick_tx, paper_tick_rx) = broadcast::channel(4);
+    let paper_state = AppState::new(paper_cfg.clone(), paper_db.clone(), paper_tx);
+    *paper_state.status.write().await = BotStatus::Running;
+    let paper_client = Arc::new(BinanceFuturesClient::with_base_url(
+        &paper_cfg.exchange,
+        "http://127.0.0.1:9".into(),
+    ));
+    let mut paper_engine =
+        GridTradingEngine::new(paper_state.clone(), paper_client, paper_rx, paper_tick_rx);
+    paper_engine.exchange_rules_loaded = true;
+    let mut entry_order = GridOrder {
+        client_order_id: "gb_b_paper_entry".into(),
+        order_id: Some(99),
+        symbol: "SOLUSDC".into(),
+        side: OrderSide::Buy,
+        price: dec!(96),
+        quantity: dec!(2.5),
+        amount_usdc: dec!(240),
+        status: OrderStatus::Filled,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        grid_level: -1,
+        paired_client_order_id: None,
+        is_take_profit: false,
+        purpose: OrderPurpose::Grid,
+        merge_sources: Vec::new(),
+    };
+    assert!(paper_engine.commit_order_fill(&mut entry_order).await);
+    // Simulate unhydrated in-memory position + stale ticker, matching post-clear recovery.
+    paper_state.position.write().await.size = Decimal::ZERO;
+    paper_state.active_orders.write().await.insert(
+        "gb_b_paper_open".into(),
+        GridOrder {
+            client_order_id: "gb_b_paper_open".into(),
+            order_id: Some(1),
+            symbol: "SOLUSDC".into(),
+            side: OrderSide::Buy,
+            price: dec!(95),
+            quantity: dec!(1),
+            amount_usdc: dec!(95),
+            status: OrderStatus::New,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            grid_level: -1,
+            paired_client_order_id: None,
+            is_take_profit: false,
+            purpose: OrderPurpose::Grid,
+            merge_sources: Vec::new(),
+        },
+    );
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    paper_engine
+        .handle_control_action(BotControlAction::CloseRound {
+            expected_mode: TradingMode::Paper,
+            reply: reply_tx,
+        })
+        .await;
+    reply_rx.await.unwrap().unwrap();
+    assert_eq!(*paper_state.status.read().await, BotStatus::Paused);
+    assert!(paper_state.active_orders.read().await.is_empty());
+    assert_eq!(paper_state.position.read().await.size, Decimal::ZERO);
+    let (db_pos, _) = paper_db
+        .load_paper_state_for_strategy(paper_state.strategy_id(), "SOLUSDC")
+        .unwrap()
+        .unwrap();
+    assert_eq!(db_pos.size, Decimal::ZERO);
+    let paper_trades = paper_db.get_recent_trades(10).unwrap();
+    assert_eq!(paper_trades.len(), 2);
+    assert!(paper_trades[0].trade_id.starts_with("manual_close:"));
+    assert!(!paper_trades[0].is_maker);
+
+    // Part B: Live Grid cancels orders, submits closing market leg without flipping direction, and pauses.
+    let mock = ReverseMockExchange {
+        position_amt: Arc::new(Mutex::new(dec!(1.5))),
+        entry_price: Arc::new(Mutex::new(dec!(100.0))),
+        ..ReverseMockExchange::default()
+    };
+    let (url, server) = reverse_exchange_server(mock.clone()).await;
+
+    let mut live_cfg = AppConfig::default();
+    live_cfg.exchange.api_key = "live-key".into();
+    live_cfg.exchange.api_secret = "live-secret".into();
+    live_cfg.grid.direction = GridDirection::Long;
+    live_cfg.grid.grid_interval = dec!(1);
+    live_cfg.grid.order_amount_usdc = dec!(100);
+    let live_db = Arc::new(Database::open(":memory:").unwrap());
+    live_db.save_config(&live_cfg).unwrap();
+    live_db.save_bot_status(BotStatus::Running).unwrap();
+    let (live_tx, live_rx) = mpsc::channel(4);
+    let (_live_tick_tx, live_tick_rx) = broadcast::channel(4);
+    let live_state = AppState::new(live_cfg.clone(), live_db.clone(), live_tx);
+    *live_state.status.write().await = BotStatus::Running;
+    {
+        let mut ticker = live_state.ticker.write().await;
+        ticker.last_price = dec!(102);
+        ticker.mark_price = dec!(102);
+        ticker.update_time = Utc::now();
+        ticker.mark_update_time = Utc::now();
+    }
+    let live_client = Arc::new(BinanceFuturesClient::with_base_url(&live_cfg.exchange, url));
+    let mut live_engine =
+        GridTradingEngine::new(live_state.clone(), live_client, live_rx, live_tick_rx);
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    live_engine
+        .handle_control_action(BotControlAction::CloseRound {
+            expected_mode: TradingMode::Live,
+            reply: reply_tx,
+        })
+        .await;
+    reply_rx.await.unwrap().unwrap();
+    assert_eq!(*live_state.status.read().await, BotStatus::Paused);
+    assert_eq!(
+        live_state.config.read().await.grid.direction,
+        GridDirection::Long
+    );
+    assert_eq!(live_state.position.read().await.size, Decimal::ZERO);
+    if let Some(task) = live_engine.pnl_reconcile_task.take() {
+        let _ = task.await;
+    }
+    let live_trades = live_db.get_recent_trades(10).unwrap();
+    assert_eq!(live_trades.len(), 1);
+    assert!(live_trades[0].trade_id.starts_with("manual_close:"));
+    assert!(live_trades[0].pnl_verified);
+    assert!(!live_trades[0].is_maker);
+
+    server.abort();
+}

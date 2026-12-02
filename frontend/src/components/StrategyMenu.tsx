@@ -38,6 +38,7 @@ export function strategySecondaryItems(pair: Pair, stale = false) {
   return [
     { key: 'rebalance', icon: <ReloadOutlined aria-hidden="true" />, label: `重建 ${pair.symbol} 网格`, disabled: guard.rebalanceDisabled },
     { key: 'reverse', icon: <SwapOutlined aria-hidden="true" />, label: `反手交易（转${directionLabel(guard.nextDirection)}）`, disabled: guard.reverseDisabled },
+    { key: 'close_round', icon: <CloseCircleOutlined aria-hidden="true" />, label: '手动市价平仓', danger: true, disabled: guard.closeRoundDisabled },
     { key: 'cancel_all', icon: <StopOutlined aria-hidden="true" />, label: `撤单并暂停 ${pair.symbol}`, danger: true, disabled: guard.cancelDisabled },
   ];
 }

@@ -338,9 +338,18 @@ impl GridTradingEngine {
         order: &GridOrder,
         mode: TradingMode,
     ) -> Option<(Decimal, bool, String)> {
-        if order.purpose == OrderPurpose::Reverse {
+        if matches!(
+            order.purpose,
+            OrderPurpose::Reverse | OrderPurpose::ManualClose
+        ) {
+            let prefix = if order.purpose == OrderPurpose::ManualClose {
+                "Manual market"
+            } else {
+                "Reverse market"
+            };
             let note = format!(
-                "Reverse market {} filled at {} (Qty: {})",
+                "{} {} filled at {} (Qty: {})",
+                prefix,
                 order.side.as_str(),
                 order.price,
                 order.quantity

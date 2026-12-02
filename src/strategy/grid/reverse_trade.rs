@@ -116,7 +116,7 @@ impl GridTradingEngine {
         }
         if config.exchange.is_paper() {
             let pos = self.state.position.read().await.clone();
-            let acc = self.state.account.read().await.clone();
+            let acc = self.state.current_account().await;
             let (_, _, close_pnl) = crate::types::apply_fill_to_position(
                 pos.size,
                 pos.entry_price,
@@ -217,6 +217,7 @@ impl GridTradingEngine {
         side: OrderSide,
         quantity: Decimal,
         fill_price: Decimal,
+        purpose: OrderPurpose,
     ) -> std::result::Result<ReverseLegSummary, String> {
         let now = Utc::now();
         let mut order = GridOrder {
@@ -233,7 +234,7 @@ impl GridTradingEngine {
             grid_level: 0,
             paired_client_order_id: None,
             is_take_profit: false,
-            purpose: OrderPurpose::Reverse,
+            purpose,
             merge_sources: Vec::new(),
         };
         if !self.commit_order_fill(&mut order).await {
@@ -339,6 +340,7 @@ impl GridTradingEngine {
         is_closing: bool,
         ref_price: Decimal,
         rules: &SymbolRules,
+        purpose: OrderPurpose,
     ) -> std::result::Result<(Decimal, Decimal, bool), String> {
         let cid = new_grid_client_order_id(side);
         let placeholder_price = ref_price.max(rules.tick_size);
@@ -359,7 +361,7 @@ impl GridTradingEngine {
             grid_level: 0,
             paired_client_order_id: None,
             is_take_profit: false,
-            purpose: OrderPurpose::Reverse,
+            purpose,
             merge_sources: Vec::new(),
         };
         if let Err(error) = self.save_managed_order(&order).await {
@@ -514,6 +516,7 @@ impl GridTradingEngine {
         is_closing: bool,
         ref_price: Decimal,
         rules: &SymbolRules,
+        purpose: OrderPurpose,
     ) -> std::result::Result<ReverseLegSummary, (ReverseLegSummary, String)> {
         let mut tracker = WeightedExecutionTracker::new();
         for &chunk in chunks {
@@ -526,6 +529,7 @@ impl GridTradingEngine {
                     is_closing,
                     ref_price,
                     rules,
+                    purpose,
                 )
                 .await
             {
@@ -694,6 +698,7 @@ impl GridTradingEngine {
                         expected_direction.closing_side(),
                         target_qty,
                         ref_price,
+                        OrderPurpose::Reverse,
                     )
                     .await
                 {
@@ -720,6 +725,7 @@ impl GridTradingEngine {
                         true,
                         ref_price,
                         &rules,
+                        OrderPurpose::Reverse,
                     )
                     .await
                 {
@@ -792,6 +798,7 @@ impl GridTradingEngine {
                         new_direction.opening_side(),
                         open_total,
                         open_price,
+                        OrderPurpose::Reverse,
                     )
                     .await
                 {
@@ -819,6 +826,7 @@ impl GridTradingEngine {
                         false,
                         open_ref,
                         &rules,
+                        OrderPurpose::Reverse,
                     )
                     .await
                 {
@@ -948,6 +956,224 @@ impl GridTradingEngine {
             });
         }
         self.paper_window_cache = None;
+        Ok(())
+    }
+
+    async fn resolve_paper_close_price(&self, symbol: &str, position: &PositionInfo) -> Decimal {
+        let ticker_ref = self.state.ticker.read().await.grid_reference_price();
+        if ticker_ref > Decimal::ZERO {
+            return ticker_ref;
+        }
+        if let Ok(fetched) = self.client.get_ticker_price(symbol).await {
+            if fetched > Decimal::ZERO {
+                return fetched;
+            }
+        }
+        if position.mark_price > Decimal::ZERO {
+            position.mark_price
+        } else if position.entry_price > Decimal::ZERO {
+            position.entry_price
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    async fn clear_closed_position_recovery_records(
+        &mut self,
+        mode: TradingMode,
+    ) -> std::result::Result<(), String> {
+        if let Ok(Some(mut plan)) = self.load_remainder_plan().await {
+            plan.phase = RemainderPhase::Abandoned;
+            let _ = self.persist_remainder_plan(&plan).await;
+        }
+        let strategy_id = self.state.strategy_id().to_string();
+        self.state
+            .db
+            .run_blocking(move |db| db.clear_pair_intents_for_strategy(&strategy_id, mode))
+            .await
+            .map_err(|error| format!("清理配对意图记录失败：{}", error))?;
+        self.paper_window_cache = None;
+        Ok(())
+    }
+
+    pub(super) async fn handle_close_round_action(
+        &mut self,
+        expected_mode: TradingMode,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    ) {
+        let result = self.execute_close_position_workflow(expected_mode).await;
+        let _ = reply.send(result);
+    }
+
+    async fn execute_close_position_workflow(
+        &mut self,
+        expected_mode: TradingMode,
+    ) -> std::result::Result<(), String> {
+        if self.state.is_shutting_down() {
+            return Err("程序正在退出，操作未执行".into());
+        }
+        let config = self.state.config.read().await.clone();
+        let current_mode = config.exchange.trading_mode();
+        if expected_mode == TradingMode::Unknown || current_mode != expected_mode {
+            return Err("策略运行模式已改变，无法执行手动平仓".into());
+        }
+        let symbol = config.exchange.symbol.clone();
+        let is_paper = config.exchange.is_paper();
+        let direction = config.grid.direction;
+
+        self.ensure_action_rules_ready(&config, "ClosePosition")
+            .await?;
+        if is_paper {
+            if self.state.paper_restore_failed.load(Ordering::SeqCst) {
+                return Err("模拟盘仓位和余额未能恢复，请核对数据并重启".into());
+            }
+            if self.state.position.read().await.size.is_zero() {
+                let check_id = self.state.strategy_id().to_string();
+                let check_symbol = symbol.clone();
+                if let Ok(Some((saved_pos, saved_acc))) = self
+                    .state
+                    .db
+                    .run_blocking(move |db| {
+                        db.load_paper_state_for_strategy(&check_id, &check_symbol)
+                    })
+                    .await
+                {
+                    if !saved_pos.size.is_zero() {
+                        *self.state.position.write().await = saved_pos;
+                        *self.state.account.write().await = saved_acc;
+                    }
+                }
+            }
+        } else {
+            if !matches!(
+                self.core.verify_hedge_mode(&self.client, true, true).await,
+                crate::strategy::core::HedgeModeCheckResult::Verified
+            ) {
+                return Err(crate::exchange::HEDGE_MODE_REQUIRED_ERROR.into());
+            }
+            self.invalidate_account_and_position_caches();
+            if !self.sync_live_orders().await || !Box::pin(self.sync_account_and_position()).await {
+                return Err("无法确认当前交易所挂单或持仓，手动平仓未执行".into());
+            }
+        }
+        if self.state.order_submission_lock.try_read().is_err() {
+            return Err("全局配置正在更新，请稍后重试".into());
+        }
+
+        info!(
+            "Manual market close requested for {} (mode={})",
+            symbol,
+            expected_mode.as_str()
+        );
+        self.state.add_log("INFO", "开始执行网格手动市价平仓").await;
+
+        if let Err(error) = self.state.pause_trading().await {
+            self.pause_trading().await;
+            return Err(format!("无法进入平仓保护暂停状态：{}", error));
+        }
+
+        if !self.cancel_all_orders_inner(true).await {
+            self.pause_trading().await;
+            let msg = "手动平仓中止：未能确认全部策略挂单已撤销，策略保持暂停";
+            self.state.add_log("ERROR", msg).await;
+            return Err(msg.into());
+        }
+
+        if !is_paper {
+            self.invalidate_account_and_position_caches();
+            if !Box::pin(self.sync_account_and_position()).await {
+                self.pause_trading().await;
+                let msg = "撤单后无法同步最新持仓，手动平仓中止，策略已暂停";
+                self.state.add_log("ERROR", msg).await;
+                return Err(msg.into());
+            }
+        }
+
+        let position = self.state.position.read().await.clone();
+        if position.size.is_zero() {
+            self.clear_closed_position_recovery_records(expected_mode)
+                .await?;
+            self.state
+                .add_log("INFO", "手动市价平仓完成：当前已为空仓，策略保持暂停")
+                .await;
+            return Ok(());
+        }
+
+        let rules = self.state.rules.read().await.clone();
+        let closed = if is_paper {
+            let close_side = if position.size > Decimal::ZERO {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            let target_qty = position.size.abs();
+            let close_price = self.resolve_paper_close_price(&symbol, &position).await;
+            self.execute_paper_market_order(
+                &symbol,
+                close_side,
+                target_qty,
+                close_price,
+                OrderPurpose::ManualClose,
+            )
+            .await?
+        } else {
+            if position
+                .size
+                .checked_mul(direction.sign())
+                .is_none_or(|signed| signed < Decimal::ZERO)
+            {
+                self.pause_trading().await;
+                let msg = "当前持仓方向与策略方向不一致，手动平仓中止，策略已暂停";
+                self.state.add_log("ERROR", msg).await;
+                return Err(msg.into());
+            }
+            let target_qty = direction.position_quantity(position.size);
+            let ref_price = self.resolve_reverse_reference_price(&config).await?;
+            let close_chunks = rules
+                .plan_market_chunks(target_qty, true, ref_price)
+                .map_err(|error| error.to_string())?;
+            let summary = match self
+                .execute_live_market_leg(
+                    &symbol,
+                    direction.closing_side(),
+                    direction.leg_str(),
+                    &close_chunks,
+                    true,
+                    ref_price,
+                    &rules,
+                    OrderPurpose::ManualClose,
+                )
+                .await
+            {
+                Ok(summary) => summary,
+                Err((_, reason)) => {
+                    self.pause_trading().await;
+                    let msg = format!("市价平仓未完成：{}", reason);
+                    self.state.add_log("ERROR", &msg).await;
+                    return Err(msg);
+                }
+            };
+            self.invalidate_account_and_position_caches();
+            if !Box::pin(self.sync_account_and_position()).await
+                || !self.state.position.read().await.size.is_zero()
+            {
+                self.pause_trading().await;
+                let msg = "平仓后账户仍有残余仓位或无法确认空仓，策略保持暂停";
+                self.state.add_log("ERROR", msg).await;
+                return Err(msg.into());
+            }
+            self.state.check_global_position_limit().await;
+            self.reconcile_unverified_trades().await;
+            summary
+        };
+
+        self.clear_closed_position_recovery_records(expected_mode)
+            .await?;
+        let summary_log = format!(
+            "手动市价平仓完成：已平仓 {}，策略保持暂停",
+            closed.executed_qty.normalize()
+        );
+        self.state.add_log("SUCCESS", &summary_log).await;
         Ok(())
     }
 }

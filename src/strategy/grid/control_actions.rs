@@ -69,8 +69,12 @@ impl GridTradingEngine {
                 let fut = self.handle_reverse_action(expected_mode, expected_direction, reply);
                 Box::pin(fut).await;
             }
-            BotControlAction::CloseRound { reply, .. } => {
-                let _ = reply.send(Err("网格策略不支持结清马丁轮次操作".into()));
+            BotControlAction::CloseRound {
+                expected_mode,
+                reply,
+            } => {
+                let fut = self.handle_close_round_action(expected_mode, reply);
+                Box::pin(fut).await;
             }
             BotControlAction::UpdateConfig { config, reply } => {
                 self.apply_and_reply_config(*config, "Configuration update rejected", reply)

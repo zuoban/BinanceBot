@@ -196,7 +196,7 @@ export const PaletteHost = memo(function PaletteHost({ open, setOpen, pairs, sta
         const nameHint = pair.strategy_name ? ` · ${pair.strategy_name}` : '';
         const guard = strategyActionGuard(pair, stale, Boolean(busy?.has(key)));
         const isGrid = pair.strategy_type !== 'martingale' && pair.strategy_type !== 'trend';
-        const closeLabel = pair.strategy_type === 'trend' ? `手动市价平仓 ${pair.symbol}` : `手动结清本轮 ${pair.symbol}`;
+        const closeLabel = pair.strategy_type === 'martingale' ? `手动结清本轮 ${pair.symbol}` : `手动市价平仓 ${pair.symbol}`;
         return [
           { key: `pair-${key}`, group: '交易对', label: pair.symbol, hint: `${typeLabel} · ${statusLabel[pair.status]} · ${directionLabel(dir)}${nameHint}`, keywords: `策略 查看 ${typeLabel} ${pair.strategy_name ?? ''}`, icon: <LineChartOutlined />, run: () => go(strategyRoute(pair)) },
           { key: `config-${key}`, group: '交易对', label: `${pair.symbol} 策略参数`, hint: `${typeLabel} · 编辑${nameHint}`, keywords: `config 配置 参数 ${typeLabel} ${pair.strategy_name ?? ''}`, icon: <EditOutlined />, run: () => go(strategyRoute(pair, true)) },
@@ -204,9 +204,8 @@ export const PaletteHost = memo(function PaletteHost({ open, setOpen, pairs, sta
           ...(isGrid ? [
             { key: `rebalance-${key}`, group: '操作', label: `重建 ${pair.symbol} 网格`, hint: `需确认${nameHint}`, keywords: `rebalance 重建 网格 ${pair.strategy_name ?? ''}`, icon: <ReloadOutlined />, disabled: guard.rebalanceDisabled, run: () => void run(pair, 'rebalance') },
             { key: `reverse-${key}`, group: '操作', label: `反手 ${pair.symbol}（转${directionLabel(guard.nextDirection)}）`, hint: `二次确认${nameHint}`, keywords: `reverse 反手 转向 ${directionLabel(guard.nextDirection)} ${pair.strategy_name ?? ''}`, icon: <SwapOutlined />, disabled: guard.reverseDisabled, run: () => void run(pair, 'reverse') },
-          ] : [
-            { key: `close-round-${key}`, group: '操作', label: closeLabel, hint: `二次确认${nameHint}`, keywords: `close round 平仓 结清 ${pair.strategy_name ?? ''}`, icon: <CloseCircleOutlined />, disabled: guard.closeRoundDisabled, run: () => void run(pair, 'close_round') },
-          ]),
+          ] : []),
+          { key: `close-round-${key}`, group: '操作', label: closeLabel, hint: `二次确认${nameHint}`, keywords: `close round 平仓 结清 ${pair.strategy_name ?? ''}`, icon: <CloseCircleOutlined />, disabled: guard.closeRoundDisabled, run: () => void run(pair, 'close_round') },
           { key: `cancel-${key}`, group: '操作', label: `撤单并暂停 ${pair.symbol}`, hint: `需确认${nameHint}`, keywords: `cancel 撤单 ${pair.strategy_name ?? ''}`, icon: <StopOutlined />, disabled: guard.cancelDisabled, run: () => void run(pair, 'cancel_all') },
         ];
       }),
