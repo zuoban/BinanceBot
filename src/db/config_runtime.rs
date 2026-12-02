@@ -1,5 +1,6 @@
 use super::Database;
 use crate::config::{AppConfig, StrategyInstanceConfig, StrategyType};
+use crate::sync_ext::MutexUnpoisonedExt;
 use crate::types::{BotStatus, TradingMode};
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -129,7 +130,12 @@ impl Database {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
-        save_config_on(&self.lock_connection("save_config"), config)
+        let conn = self.lock_connection("save_config");
+        save_config_on(&conn, config)?;
+        if let Some(ledger) = self.paper_ledger.lock_unpoisoned().as_mut() {
+            ledger.set_initial_balance(config.effective_paper_initial_balance());
+        }
+        Ok(())
     }
 
     /// Merge while holding the database mutex so simultaneous pair updates cannot lose changes.
@@ -225,6 +231,9 @@ impl Database {
         saved.validate()?;
         save_config_on(&tx, &saved)?;
         tx.commit()?;
+        if let Some(ledger) = self.paper_ledger.lock_unpoisoned().as_mut() {
+            ledger.set_initial_balance(saved.effective_paper_initial_balance());
+        }
         Ok(())
     }
 
@@ -498,6 +507,11 @@ impl Database {
             save_bot_status_on(&tx, status)?;
         }
         tx.commit()?;
+        if pair_scope.is_none() {
+            if let Some(ledger) = self.paper_ledger.lock_unpoisoned().as_mut() {
+                ledger.set_initial_balance(config.effective_paper_initial_balance());
+            }
+        }
         Ok((status, guarded))
     }
 

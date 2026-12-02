@@ -98,6 +98,13 @@ function ExchangeCredentialsCard({ form, data, version, formDisabled, armed }: {
       ]}><Input.Password autoComplete="new-password" placeholder="留空保留已保存的值" disabled={credDisabled} /></Form.Item></Col>
       <Col xs={24} md={12}><Form.Item name="recv_window" label="请求有效窗口（毫秒）" extra="交易所接受已签名请求的时间窗口" rules={[{ required: true }]}><InputNumber min={1} max={60000} precision={0} className="full-width-input" /></Form.Item></Col>
       <Col xs={24} md={12}><Form.Item name="sync_interval_secs" label="同步间隔（秒）" extra="策略定期同步订单、账户和持仓的间隔" rules={[{ required: true }]}><InputNumber min={1} max={300} precision={0} className="full-width-input" /></Form.Item></Col>
+      <Col xs={24} md={12}><Form.Item name="paper_initial_balance" label="模拟盘初始资金" extra="同一计价资产（如 USDC、USDT）共用一份模拟盘初始资金；清空保存将恢复默认 10000，修改后保留已有模拟持仓与累计盈亏" rules={[{
+        validator: (_, value: string | null | undefined) => {
+          if (!value) return Promise.resolve();
+          if (!isPositiveDecimal(value)) return Promise.reject(new Error('模拟盘初始资金必须大于 0'));
+          return exceeds(value, MAX_CONFIG_NOTIONAL_OR_PRICE) ? Promise.reject(new Error('模拟盘初始资金超出允许上限')) : Promise.resolve();
+        },
+      }]}><InputNumber stringMode min="0" placeholder="默认 10000" className="full-width-input" /></Form.Item></Col>
     </Row>
     <div className="settings-card-footer">
       <ProbeButton label="测试连接" path="/api/global/test-exchange" disabled={credDisabled || invalidFormat}
@@ -268,6 +275,7 @@ export function GlobalSettings() {
     setArmedCross({ api: false, telegram: false, ntfy: false });
     form.setFieldsValue({
       ...data,
+      paper_initial_balance: data.paper_initial_balance ?? '10000',
       pause_on_zero_available_margin: data.pause_on_zero_available_margin ?? false,
       ntfy_server_url: data.ntfy_server_url || 'https://ntfy.sh',
       api_key: '', api_secret: '', telegram_bot_token: '', ntfy_token: '',
@@ -279,6 +287,7 @@ export function GlobalSettings() {
       if (!baseline.current?.version) throw new Error('无法确认设置版本，请重新加载设置');
       return post<GlobalConfig>('/api/global/config', {
         baseline_version: baseline.current.version, recv_window: v.recv_window, sync_interval_secs: v.sync_interval_secs,
+        paper_initial_balance: v.paper_initial_balance || null,
         global_max_position_notional: v.global_max_position_notional || null, pause_on_zero_available_margin: v.pause_on_zero_available_margin ?? false, min_available_margin_pct: v.min_available_margin_pct || null,
         api_key: v.clear_api_credentials ? '' : v.api_key?.trim() || null, api_secret: v.clear_api_credentials ? '' : v.api_secret?.trim() || null,
         telegram_bot_token: v.clear_telegram_credentials ? '' : v.telegram_bot_token?.trim() || null, telegram_chat_id: v.clear_telegram_credentials ? '' : v.telegram_chat_id?.trim() || '',

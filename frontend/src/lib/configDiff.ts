@@ -232,6 +232,7 @@ export function describeNewTrendConfig(config: TrendConfig): { label: string; va
 export function diffGlobalConfig(
   baseline: GlobalConfig | null | undefined,
   values: {
+    paper_initial_balance?: string | null;
     global_max_position_notional?: string | null;
     pause_on_zero_available_margin?: boolean;
     min_available_margin_pct?: string | null;
@@ -243,6 +244,10 @@ export function diffGlobalConfig(
   },
 ): string[] {
   const changes: string[] = [];
+  const nextPaper = values.paper_initial_balance || '10000', basePaper = baseline?.paper_initial_balance || '10000';
+  if (nextPaper !== basePaper && !sameDecimal(nextPaper, basePaper)) {
+    changes.push(`模拟盘初始资金：${values.paper_initial_balance || '10000（恢复默认）'}`);
+  }
   const nextNotional = values.global_max_position_notional || null, baseNotional = baseline?.global_max_position_notional || null;
   if (nextNotional !== baseNotional && !sameDecimal(nextNotional, baseNotional)) {
     changes.push(`全局最大持仓金额：${values.global_max_position_notional || '关闭'}`);

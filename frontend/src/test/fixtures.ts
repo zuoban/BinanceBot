@@ -33,6 +33,7 @@ export function summarySnapshot(symbol = 'SOLUSDC', mode: 'PAPER' | 'LIVE' = 'PA
 export function globalConfig(overrides: Partial<GlobalConfig> = {}): GlobalConfig {
   return {
     version: 'version-1',
+    paper_initial_balance: '10000',
     recv_window: 5000,
     sync_interval_secs: 30,
     global_max_position_notional: null,

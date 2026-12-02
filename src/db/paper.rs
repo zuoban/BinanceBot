@@ -189,8 +189,8 @@ impl AssetLedger {
         self.saturated = saturated;
     }
 
-    fn account(&self, asset: &str) -> AccountInfo {
-        let total_wallet_balance = PAPER_INITIAL_BALANCE.saturating_add(self.wallet_delta);
+    fn account(&self, asset: &str, initial_balance: Decimal) -> AccountInfo {
+        let total_wallet_balance = initial_balance.saturating_add(self.wallet_delta);
         let margin_balance = total_wallet_balance.saturating_add(self.unrealized_pnl);
         AccountInfo {
             asset: asset.to_owned(),
@@ -208,16 +208,34 @@ impl AssetLedger {
 }
 
 /// Compact process-local contributions; trade history is never the balance source.
-#[derive(Default)]
 pub(super) struct PaperLedger {
+    initial_balance: Decimal,
     strategies: BTreeMap<String, Contribution>,
     assets: HashMap<String, AssetLedger>,
     unresolved_legacy: HashMap<String, BTreeMap<String, String>>,
 }
 
+impl Default for PaperLedger {
+    fn default() -> Self {
+        Self {
+            initial_balance: PAPER_INITIAL_BALANCE,
+            strategies: BTreeMap::new(),
+            assets: HashMap::new(),
+            unresolved_legacy: HashMap::new(),
+        }
+    }
+}
+
 impl PaperLedger {
+    pub(super) fn set_initial_balance(&mut self, initial_balance: Decimal) {
+        self.initial_balance = initial_balance;
+    }
+
     pub(super) fn load(conn: &Connection) -> Result<Self> {
         let mut ledger = Self::default();
+        if let Some(config) = super::config_runtime::load_config_on(conn)? {
+            ledger.initial_balance = config.effective_paper_initial_balance();
+        }
         let mut accounts = conn.prepare(
             "SELECT strategy_id, symbol, position_json, account_json FROM paper_accounts",
         )?;
@@ -372,7 +390,7 @@ impl PaperLedger {
                     .filter(|item| item.asset == account.asset),
             );
         }
-        Ok(totals.account(&account.asset))
+        Ok(totals.account(&account.asset, self.initial_balance))
     }
 }
 

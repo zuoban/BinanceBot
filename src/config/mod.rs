@@ -645,6 +645,8 @@ pub struct AppConfig {
     pub ntfy: NtfyConfig,
     #[serde(default)]
     pub global_max_position_notional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_initial_balance: Option<Decimal>,
     #[serde(default)]
     pub pause_on_zero_available_margin: bool,
     /// Pause all strategies when available balance falls to this percentage of margin balance.
@@ -708,6 +710,7 @@ mod internal {
         pub(crate) sync_interval_secs: u64,
         pub(crate) telegram: TelegramConfig,
         pub(crate) ntfy: NtfyConfig,
+        pub(crate) paper_initial_balance: Option<Decimal>,
         pub(crate) global_max_position_notional: Option<Decimal>,
         pub(crate) pause_on_zero_available_margin: bool,
         pub(crate) min_available_margin_pct: Option<Decimal>,
@@ -722,10 +725,18 @@ mod internal {
                 sync_interval_secs: config.exchange.sync_interval_secs,
                 telegram: config.telegram.clone(),
                 ntfy: config.ntfy.clone(),
+                paper_initial_balance: config.paper_initial_balance,
                 global_max_position_notional: config.global_max_position_notional,
                 pause_on_zero_available_margin: config.pause_on_zero_available_margin,
                 min_available_margin_pct: config.min_available_margin_pct,
             }
+        }
+
+        #[must_use]
+        #[inline]
+        pub(crate) fn effective_paper_initial_balance(&self) -> Decimal {
+            self.paper_initial_balance
+                .unwrap_or(crate::types::PAPER_INITIAL_BALANCE)
         }
 
         pub(crate) fn apply_to(&self, config: &mut AppConfig) {
@@ -735,6 +746,7 @@ mod internal {
             config.exchange.sync_interval_secs = self.sync_interval_secs;
             config.telegram = self.telegram.clone();
             config.ntfy = self.ntfy.clone();
+            config.paper_initial_balance = self.paper_initial_balance;
             config.global_max_position_notional = self.global_max_position_notional;
             config.pause_on_zero_available_margin = self.pause_on_zero_available_margin;
             config.min_available_margin_pct = self.min_available_margin_pct;
@@ -750,6 +762,7 @@ mod internal {
                 sync_interval_secs,
                 telegram,
                 ntfy,
+                paper_initial_balance,
                 global_max_position_notional,
                 pause_on_zero_available_margin,
                 min_available_margin_pct,
@@ -761,6 +774,7 @@ mod internal {
                 .field("sync_interval_secs", sync_interval_secs)
                 .field("telegram", telegram)
                 .field("ntfy", ntfy)
+                .field("paper_initial_balance", paper_initial_balance)
                 .field("global_max_position_notional", global_max_position_notional)
                 .field(
                     "pause_on_zero_available_margin",
@@ -1280,10 +1294,19 @@ impl ExchangeConfig {
     }
 }
 
+impl AppConfig {
+    #[must_use]
+    #[inline]
+    pub(crate) fn effective_paper_initial_balance(&self) -> Decimal {
+        self.paper_initial_balance
+            .unwrap_or(crate::types::PAPER_INITIAL_BALANCE)
+    }
+}
+
 mod config_validation;
 pub(crate) use config_validation::{
     check_leg_conflict_against, validate_global_position_limit, validate_min_available_margin_pct,
-    MAX_SYNC_INTERVAL_SECS,
+    validate_paper_initial_balance, MAX_SYNC_INTERVAL_SECS,
 };
 pub use config_validation::{validate_strategy_id, validate_symbol};
 

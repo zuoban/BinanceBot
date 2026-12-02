@@ -201,6 +201,11 @@ pub(super) async fn post_global_config_handler(
     if let Err(error) = payload.validate_credential_updates() {
         return status_err(StatusCode::BAD_REQUEST, error.to_string());
     }
+    if let Err(error) =
+        crate::config::validate_paper_initial_balance(payload.paper_initial_balance.flatten())
+    {
+        return (StatusCode::OK, json_err(error.to_string()));
+    }
     if let Err(error) = crate::config::validate_global_position_limit(
         payload.global_max_position_notional.flatten(),
     ) {
@@ -226,6 +231,7 @@ pub(super) async fn post_global_config_handler(
 fn web_global_config_view(global: &crate::config::GlobalConfig) -> WebGlobalConfigView {
     WebGlobalConfigView {
         version: crate::db::config_version(global),
+        paper_initial_balance: global.effective_paper_initial_balance(),
         global_max_position_notional: global.global_max_position_notional,
         pause_on_zero_available_margin: global.pause_on_zero_available_margin,
         min_available_margin_pct: global.min_available_margin_pct,

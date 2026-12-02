@@ -36,6 +36,7 @@ pub(crate) fn check_leg_conflict_against(
 
 impl AppConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        validate_paper_initial_balance(self.paper_initial_balance)?;
         validate_global_position_limit(self.global_max_position_notional)?;
         validate_min_available_margin_pct(self.min_available_margin_pct)?;
         if !self.strategies.is_empty() || !self.pairs.is_empty() {
@@ -669,6 +670,17 @@ impl NtfyConfig {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_paper_initial_balance(balance: Option<Decimal>) -> anyhow::Result<()> {
+    if let Some(balance) = balance {
+        anyhow::ensure!(balance > Decimal::ZERO, "模拟盘初始资金必须大于 0");
+        anyhow::ensure!(
+            balance <= MAX_CONFIG_NOTIONAL_OR_PRICE,
+            "模拟盘初始资金超出允许上限"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_global_position_limit(limit: Option<Decimal>) -> anyhow::Result<()> {

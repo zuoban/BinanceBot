@@ -162,6 +162,12 @@ pub(crate) struct UpdateGlobalConfigPayload {
         deserialize_with = "deserialize_optional_decimal_update",
         skip_serializing_if = "Option::is_none"
     )]
+    pub(crate) paper_initial_balance: Option<Option<Decimal>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_update",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) global_max_position_notional: Option<Option<Decimal>>,
     pub(crate) pause_on_zero_available_margin: Option<bool>,
     #[serde(
@@ -191,6 +197,7 @@ impl std::fmt::Debug for UpdateGlobalConfigPayload {
             ntfy_server_url,
             ntfy_topic,
             ntfy_token,
+            paper_initial_balance,
             global_max_position_notional,
             pause_on_zero_available_margin,
             min_available_margin_pct,
@@ -224,6 +231,7 @@ impl std::fmt::Debug for UpdateGlobalConfigPayload {
                 "ntfy_token",
                 &crate::config::redact_optional_secret(ntfy_token),
             )
+            .field("paper_initial_balance", paper_initial_balance)
             .field("global_max_position_notional", global_max_position_notional)
             .field(
                 "pause_on_zero_available_margin",
@@ -288,6 +296,9 @@ impl UpdateGlobalConfigPayload {
         }
         if let Some(value) = self.min_available_margin_pct {
             config.min_available_margin_pct = value;
+        }
+        if let Some(value) = self.paper_initial_balance {
+            config.paper_initial_balance = value;
         }
         if let Some(value) = self.global_max_position_notional {
             config.global_max_position_notional = value;
@@ -354,6 +365,7 @@ impl UpdateGlobalConfigPayload {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct WebGlobalConfigView {
     pub(crate) version: String,
+    pub(crate) paper_initial_balance: Decimal,
     pub(crate) pause_on_zero_available_margin: bool,
     pub(crate) min_available_margin_pct: Option<Decimal>,
     pub(crate) global_max_position_notional: Option<Decimal>,

@@ -717,3 +717,85 @@ fn failed_paper_migration_does_not_clear_cached_legacy_failure() {
     drop(editor);
     drop(db);
 }
+
+#[test]
+fn configurable_paper_initial_balance_updates_shared_wallet_live_and_across_restart() {
+    let dir = crate::test_support::TempTestDir::new("paper-configurable-balance");
+    let path = dir.join("paper-configurable-balance.sqlite");
+    let db = Database::open(&path).unwrap();
+
+    let mut cfg = crate::config::AppConfig::default();
+    assert!(
+        crate::config::validate_paper_initial_balance(Some(rust_decimal::Decimal::ZERO)).is_err()
+    );
+    assert!(crate::config::validate_paper_initial_balance(Some(dec!(-100))).is_err());
+    db.save_config(&cfg).unwrap();
+
+    // SOLUSDC gained +35 realized (10035 subledger) with 1 SOL @ 100, mark 105 (+5 unrealized, 100 margin at 1x)
+    let mut sol = paper_state("SOLUSDC", 1, 10035);
+    sol.0.entry_price = dec!(100);
+    sol.0.mark_price = dec!(105);
+    sol.0.unrealized_pnl = dec!(5);
+    sol.0.leverage = 1;
+    // BTCUSDC lost -10 realized (9990 subledger), flat
+    let btc = paper_state("BTCUSDC", 0, 9990);
+    let stats = GridStats {
+        total_trades: 1,
+        ..Default::default()
+    };
+    assert!(db
+        .insert_trade_with_paper_recovery(
+            &trade("sol-1", "SOLUSDC", TradingMode::Paper),
+            &stats,
+            None,
+            None,
+            Some(&sol),
+        )
+        .unwrap());
+    assert!(db
+        .insert_trade_with_paper_recovery(
+            &trade("btc-1", "BTCUSDC", TradingMode::Paper),
+            &stats,
+            None,
+            None,
+            Some(&btc),
+        )
+        .unwrap());
+
+    // Default initial balance = 10000 -> shared wallet = 10000 + 35 - 10 = 10025
+    let default_shared = db.shared_paper_account("SOLUSDC", &sol.0, &sol.1).unwrap();
+    assert_eq!(default_shared.total_wallet_balance, dec!(10025));
+    assert_eq!(default_shared.margin_balance, dec!(10030));
+    assert_eq!(default_shared.available_balance, dec!(9925));
+
+    // Update global paper_initial_balance to 1000 -> shared wallet immediately becomes 1025
+    cfg.paper_initial_balance = Some(dec!(1000));
+    let global = crate::config::GlobalConfig::from_app(&cfg);
+    db.save_global_config(&global).unwrap();
+
+    let updated_shared = db.shared_paper_account("SOLUSDC", &sol.0, &sol.1).unwrap();
+    assert_eq!(updated_shared.total_wallet_balance, dec!(1025));
+    assert_eq!(updated_shared.margin_balance, dec!(1030));
+    assert_eq!(updated_shared.available_balance, dec!(925));
+    drop(db);
+
+    // Reopening from disk preserves 1000 baseline + cumulative realized/unrealized PnL
+    let reopened = Database::open(&path).unwrap();
+    let restored_shared = reopened
+        .shared_paper_account("SOLUSDC", &sol.0, &sol.1)
+        .unwrap();
+    assert_eq!(restored_shared.total_wallet_balance, dec!(1025));
+    assert_eq!(restored_shared.margin_balance, dec!(1030));
+    assert_eq!(restored_shared.available_balance, dec!(925));
+
+    // Clearing paper_initial_balance (None) restores 10000 baseline without losing +25 realized PnL
+    cfg.paper_initial_balance = None;
+    reopened
+        .save_global_config(&crate::config::GlobalConfig::from_app(&cfg))
+        .unwrap();
+    let reset_shared = reopened
+        .shared_paper_account("SOLUSDC", &sol.0, &sol.1)
+        .unwrap();
+    assert_eq!(reset_shared.total_wallet_balance, dec!(10025));
+    drop(reopened);
+}

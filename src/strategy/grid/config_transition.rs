@@ -397,10 +397,20 @@ impl GridTradingEngine {
         new_config: crate::config::AppConfig,
         force_skip_old_cancel: bool,
     ) -> Result<()> {
+        let old_paper_balance = self
+            .state
+            .config
+            .read()
+            .await
+            .effective_paper_initial_balance();
+        let new_paper_balance = new_config.effective_paper_initial_balance();
         let Some(prepared) = Box::pin(self.prepare_config_transition(&new_config)).await? else {
             let sync_secs = new_config.exchange.sync_interval_secs.max(1);
             self.state.save_runtime_config(new_config).await?;
             self.sync_interval_secs = sync_secs;
+            if old_paper_balance != new_paper_balance {
+                self.paper_window_cache = None;
+            }
             self.state
                 .add_log("SUCCESS", "Notification configuration updated")
                 .await;

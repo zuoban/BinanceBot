@@ -478,3 +478,33 @@ it('旧 API 凭证撤单失败时弹出危险二次确认，取消保留输入�
   }));
   await waitFor(() => expect(mocks.success).toHaveBeenCalled());
 }, 40000);
+
+it('支持配置自定义模拟盘初始资金、拦截 0 值并在清空时恢复默认 10000', async () => {
+  setup();
+  const user = userEvent.setup();
+  const input = await screen.findByLabelText('模拟盘初始资金');
+  await waitFor(() => expect(input).toHaveValue('10000'));
+
+  await user.clear(input);
+  await user.type(input, '0');
+  await user.click(screen.getByRole('button', { name: '保存全局设置' }));
+  expect(await screen.findByText('模拟盘初始资金必须大于 0')).toBeInTheDocument();
+  expect(mocks.post).not.toHaveBeenCalled();
+
+  await user.clear(input);
+  await user.type(input, '1000');
+  mocks.post.mockResolvedValueOnce(globalConfig({ version: 'version-2', paper_initial_balance: '1000' }));
+  await user.click(screen.getByRole('button', { name: '保存全局设置' }));
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/global/config', expect.objectContaining({
+    paper_initial_balance: '1000',
+  })));
+  await waitFor(() => expect(input).toHaveValue('1000'));
+
+  await user.clear(input);
+  mocks.post.mockResolvedValueOnce(globalConfig({ version: 'version-3', paper_initial_balance: '10000' }));
+  await user.click(screen.getByRole('button', { name: '保存全局设置' }));
+  await waitFor(() => expect(mocks.post).toHaveBeenLastCalledWith('/api/global/config', expect.objectContaining({
+    paper_initial_balance: null,
+  })));
+  await waitFor(() => expect(input).toHaveValue('10000'));
+}, 40000);

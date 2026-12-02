@@ -141,7 +141,7 @@ export interface CreatedStrategyResponse {
 export interface Order {
   client_order_id: string; order_id: number | null; symbol: string; side: 'BUY' | 'SELL';
   price: Decimal; quantity: Decimal; amount_usdc: Decimal; status: string;
-  created_at: string; grid_level: number; is_take_profit: boolean; purpose: 'GRID' | 'TAKE_PROFIT' | 'REMAINDER' | 'REVERSE' | 'LEGACY' | 'UNVERIFIED' | (string & {});
+  created_at: string; grid_level: number; is_take_profit: boolean; purpose: 'GRID' | 'TAKE_PROFIT' | 'REMAINDER' | 'REVERSE' | 'MANUAL_CLOSE' | 'LEGACY' | 'UNVERIFIED' | (string & {});
   merge_sources: { client_order_id: string; price: Decimal; quantity: Decimal }[];
 }
 export interface Trade {
@@ -278,6 +278,7 @@ export interface OverviewHistoryData {
 }
 export interface GlobalConfig {
   version: string;
+  paper_initial_balance?: Decimal | null;
   recv_window: number; sync_interval_secs: number; global_max_position_notional: Decimal | null; pause_on_zero_available_margin: boolean; min_available_margin_pct: Decimal | null; has_api_key: boolean; has_api_secret: boolean;
   api_key_preview: string; telegram_enabled: boolean; has_telegram_bot_token: boolean; telegram_chat_id: string;
   ntfy_enabled: boolean; ntfy_server_url: string; ntfy_topic: string; has_ntfy_token: boolean;
