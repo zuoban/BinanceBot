@@ -3,7 +3,7 @@ import { Form, Input } from 'antd';
 import type { FormInstance } from 'antd';
 import { CloseCircleOutlined } from '@ant-design/icons';
 import { positiveDecimalText } from '../lib/format';
-import { buildTrendPreview, defaultTrendConfig } from '../lib/trendPreview';
+import { buildTrendPreview, defaultTrendConfig, hasDynamicStopUpdates } from '../lib/trendPreview';
 import type { TrendConfig } from '../lib/types';
 
 const DEFAULT_TREND = defaultTrendConfig();
@@ -163,7 +163,7 @@ export function TrendPreview<Values extends Partial<TrendConfig>>({
       </div>
 
       <p className="muted" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
-        移动止损策略：{preview.trailingSummary}；防抖阈值：{configSnapshot.sl_update_debounce_pct}%（所有信号仅在 K 线收盘时触发）。
+        移动止损策略：{preview.trailingSummary}；防抖阈值：{hasDynamicStopUpdates(configSnapshot) ? `${configSnapshot.sl_update_debounce_pct}%` : `${configSnapshot.sl_update_debounce_pct}%（未启用动态止损时暂不触发）`}（所有信号仅在 K 线收盘时触发）。
       </p>
     </section>
   );

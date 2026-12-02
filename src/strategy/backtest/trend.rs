@@ -5,8 +5,9 @@ use super::{
 use crate::config::{TrendConfig, TrendTemplateConfig};
 use crate::strategy::precision::SymbolRules;
 use crate::strategy::trend::signals::{
-    compute_entry_quantity, compute_initial_stop_price, compute_trailing_stop_price,
-    should_move_stop_loss, trailing_stop_breached, TrendSignalAction, TrendSignalEvaluator,
+    compute_entry_quantity, compute_initial_stop_price, compute_supertrend_band_stop_candidate,
+    compute_trailing_stop_price, should_move_stop_loss, trailing_stop_breached, TrendSignalAction,
+    TrendSignalEvaluator,
 };
 use crate::types::{
     apply_fill_to_position, GridDirection, KlineBar, OrderSide, TrendPositionState,
@@ -365,7 +366,51 @@ impl<'a> TrendSim<'a> {
             &mut self.cooldown_remaining,
         );
         match action {
-            TrendSignalAction::Hold => {}
+            TrendSignalAction::Hold => {
+                if self.position_state != TrendPositionState::Flat {
+                    if let Some(band_sl) = compute_supertrend_band_stop_candidate(
+                        self.position_state,
+                        candle.close,
+                        self.evaluator.snapshot.supertrend,
+                        self.evaluator.snapshot.supertrend_dir.as_deref(),
+                        &self.p.config,
+                        &self.p.rules,
+                    ) {
+                        let candidate = match (self.position_state, self.trailing_stop) {
+                            (TrendPositionState::Long, Some(tr)) => tr.max(band_sl),
+                            (TrendPositionState::Short, Some(tr)) => tr.min(band_sl),
+                            _ => band_sl,
+                        };
+                        let atr = self.entry_atr.or(self.evaluator.snapshot.atr);
+                        if should_move_stop_loss(
+                            self.position_state,
+                            self.current_sl,
+                            candidate,
+                            atr,
+                            self.p.config.sl_update_debounce_pct,
+                        ) {
+                            self.current_sl = Some(candidate);
+                            let in_profit = match self.position_state {
+                                TrendPositionState::Long => candidate >= self.entry,
+                                TrendPositionState::Short => candidate <= self.entry,
+                                TrendPositionState::Flat => false,
+                            };
+                            if in_profit {
+                                self.trailing_stop =
+                                    Some(match (self.position_state, self.trailing_stop) {
+                                        (TrendPositionState::Long, Some(prev_tr)) => {
+                                            prev_tr.max(candidate)
+                                        }
+                                        (TrendPositionState::Short, Some(prev_tr)) => {
+                                            prev_tr.min(candidate)
+                                        }
+                                        _ => candidate,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
             TrendSignalAction::Enter { direction, .. } => {
                 if self.position_state == TrendPositionState::Flat {
                     self.open_position(direction, candle.close);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTrendPreview, defaultTrendConfig, validateTrendConfig } from '../lib/trendPreview';
+import { buildTrendPreview, defaultTrendConfig, hasDynamicStopUpdates, validateTrendConfig } from '../lib/trendPreview';
 
 describe('trendPreview decimal sizing & ATR stop loss', () => {
   it('computes fixed_notional quantity, ATR stop distance and Long/Short/Both stop prices', () => {
@@ -103,5 +103,56 @@ describe('trendPreview decimal sizing & ATR stop loss', () => {
       template: { template: 'donchian' as const, entry_period: 10, exit_period: 20, filter_ema_period: null },
     };
     expect(validateTrendConfig(badExitGtEntry).some(e => e.includes('1 与入场周期之间'))).toBe(true);
+  });
+
+  it('uses Supertrend multiplier for supertrend_band and tighter_of_both stop previews', () => {
+    const bandOnlyCfg = {
+      ...defaultTrendConfig('LONG'),
+      template: {
+        template: 'supertrend' as const,
+        atr_period: 10,
+        multiplier: '3.0',
+        stop_mode: 'supertrend_band' as const,
+      },
+      sizing: { mode: 'fixed_notional' as const, order_usdc: '200' },
+      stop_atr_mult: null,
+      trailing_activation_pct: null,
+      trailing_callback_pct: null,
+      trailing_atr_mult: null,
+    };
+    const bandRes = buildTrendPreview({
+      referencePrice: '100',
+      sampleAtr: '2',
+      config: bandOnlyCfg,
+      tickSize: '0.01',
+      stepSize: '0.01',
+    });
+    expect(bandRes.stopDistance).toBe('6');
+    expect(bandRes.longStopPrice).toBe('94');
+    expect(bandRes.maxLossUsdc).toBe('12');
+    expect(bandRes.trailingSummary).toBe('Supertrend 收线动态轨道跟单');
+    expect(hasDynamicStopUpdates(bandOnlyCfg)).toBe(true);
+
+    const tighterCfg = {
+      ...bandOnlyCfg,
+      template: { ...bandOnlyCfg.template, stop_mode: 'tighter_of_both' as const },
+      stop_atr_mult: '2.0',
+    };
+    const tighterRes = buildTrendPreview({
+      referencePrice: '100',
+      sampleAtr: '2',
+      config: tighterCfg,
+      tickSize: '0.01',
+      stepSize: '0.01',
+    });
+    expect(tighterRes.stopDistance).toBe('4');
+    expect(tighterRes.longStopPrice).toBe('96');
+
+    const fixedOnlyCfg = {
+      ...bandOnlyCfg,
+      template: { ...bandOnlyCfg.template, stop_mode: 'fixed_atr_mult' as const },
+      stop_atr_mult: '2.0',
+    };
+    expect(hasDynamicStopUpdates(fixedOnlyCfg)).toBe(false);
   });
 });

@@ -4,7 +4,7 @@ import { describeNewGridConfig, describeNewMartingaleConfig, describeNewTrendCon
 import { positiveDecimalText, supertrendStopModeLabel } from '../lib/format';
 import { exceeds, gridIntervalError, isPercentDecimal, isPositiveDecimal, MAX_CONFIG_NOTIONAL_OR_PRICE, orderAmountError, priceRangeError } from '../lib/gridPreview';
 import { validateMartingaleConfigFieldErrors } from '../lib/martingalePreview';
-import { validateTrendConfigFieldErrors } from '../lib/trendPreview';
+import { hasDynamicStopUpdates, validateTrendConfigFieldErrors } from '../lib/trendPreview';
 import { entryMarkExpiry, isEntryMarkFresh } from '../lib/portfolio';
 import { useExpired } from '../lib/useNow';
 import { AccountsContext } from '../lib/session';
@@ -604,7 +604,7 @@ export function PairTrendParamsSection({
           </Form.Item>
         </Col>
         <Col xs={24} md={8}>
-          <Form.Item name={['template', 'stop_mode']} label="初始止损联动方式" rules={[{ required: true }]}>
+          <Form.Item name={['template', 'stop_mode']} label="止损联动方式" extra="按轨道或更紧保护时，每根 K 线收线会同步收紧硬止损" rules={[{ required: true }]}>
             <Select
               disabled={lockCore}
               options={[
@@ -691,6 +691,15 @@ export function PairTrendParamsSection({
 }
 
 export function PairTrendRiskSection({ form }: { form: FormInstance<FormValues> }) {
+  const tpl = Form.useWatch('template', form) ?? { template: 'donchian' as const, entry_period: 20, exit_period: 10, filter_ema_period: 100 };
+  const trailingCb = Form.useWatch('trailing_callback_pct', form) ?? null;
+  const trailingAtr = Form.useWatch('trailing_atr_mult', form) ?? null;
+  const supertrendBandOnly = tpl.template === 'supertrend' && tpl.stop_mode === 'supertrend_band';
+  const dynamicStopActive = hasDynamicStopUpdates({
+    template: tpl,
+    trailing_callback_pct: trailingCb,
+    trailing_atr_mult: trailingAtr,
+  });
   const trendFieldValidator = (fieldKey: string) => () => ({
     validator: () => {
       const err = validateTrendConfigFieldErrors(toTrendConfig(form.getFieldsValue(true)))[fieldKey];
@@ -707,7 +716,12 @@ export function PairTrendRiskSection({ form }: { form: FormInstance<FormValues> 
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="stop_atr_mult" label="初始止损 ATR 倍数（可选）" extra="实盘同步挂载 closePosition STOP_MARKET" rules={[trendFieldValidator('stop_atr_mult')]}>
+            <Form.Item
+              name="stop_atr_mult"
+              label="初始止损 ATR 倍数（可选）"
+              extra={supertrendBandOnly ? '当前已选按 Supertrend 轨道止损，此项仅在轨道异常时作兜底' : '实盘同步挂载 closePosition STOP_MARKET'}
+              rules={[trendFieldValidator('stop_atr_mult')]}
+            >
               <InputNumber stringMode min="0.5" max="15" className="full-width-input" />
             </Form.Item>
           </Col>
@@ -727,7 +741,12 @@ export function PairTrendRiskSection({ form }: { form: FormInstance<FormValues> 
             </Form.Item>
           </Col>
           <Col xs={24} md={12}>
-            <Form.Item name="sl_update_debounce_pct" label="STOP_MARKET 改单防抖阈值（%）" extra="新止损位改善幅度不足该阈值时不改挂单，节省频率" rules={[{ required: true }, trendFieldValidator('sl_update_debounce_pct')]}>
+            <Form.Item
+              name="sl_update_debounce_pct"
+              label="STOP_MARKET 改单防抖阈值（%）"
+              extra={dynamicStopActive ? '新止损位改善幅度不足该阈值时不改挂单，节省频率' : '当前未启用移动止损或动态轨道止损，暂不触发改单'}
+              rules={[{ required: true }, trendFieldValidator('sl_update_debounce_pct')]}
+            >
               <InputNumber stringMode min="0.01" max="10" className="full-width-input" />
             </Form.Item>
           </Col>

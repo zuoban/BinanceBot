@@ -553,6 +553,122 @@ pub(crate) fn compute_initial_stop_price(
     raw.filter(|p| *p > Decimal::ZERO)
 }
 
+pub(crate) fn compute_supertrend_band_stop_candidate(
+    side: TrendPositionState,
+    reference_price: Decimal,
+    supertrend_band: Option<Decimal>,
+    supertrend_dir: Option<&str>,
+    cfg: &TrendConfig,
+    rules: &SymbolRules,
+) -> Option<Decimal> {
+    if reference_price <= Decimal::ZERO {
+        return None;
+    }
+    let follows_band = matches!(
+        &cfg.template,
+        TrendTemplateConfig::Supertrend {
+            stop_mode: SupertrendStopMode::SupertrendBand | SupertrendStopMode::TighterOfBoth,
+            ..
+        }
+    );
+    if !follows_band {
+        return None;
+    }
+    let band = supertrend_band.filter(|b| *b > Decimal::ZERO)?;
+    let rounded = rules.round_price(band);
+    if rounded <= Decimal::ZERO {
+        return None;
+    }
+    match side {
+        TrendPositionState::Long => {
+            if !supertrend_dir.is_some_and(|d| d.eq_ignore_ascii_case("UP")) {
+                return None;
+            }
+            (rounded < reference_price).then_some(rounded)
+        }
+        TrendPositionState::Short => {
+            if !supertrend_dir.is_some_and(|d| d.eq_ignore_ascii_case("DOWN")) {
+                return None;
+            }
+            (rounded > reference_price).then_some(rounded)
+        }
+        TrendPositionState::Flat => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recompute_active_stop_loss_on_config_update(
+    side: TrendPositionState,
+    entry_price: Decimal,
+    mark_price: Decimal,
+    current_stop_loss: Option<Decimal>,
+    stop_atr_changed: bool,
+    atr: Option<Decimal>,
+    supertrend_band: Option<Decimal>,
+    supertrend_dir: Option<&str>,
+    cfg: &TrendConfig,
+    rules: &SymbolRules,
+) -> Option<Decimal> {
+    if !stop_atr_changed {
+        return current_stop_loss.or_else(|| {
+            compute_initial_stop_price(side, entry_price, atr, supertrend_band, cfg, rules)
+        });
+    }
+    let sign = match side {
+        TrendPositionState::Long => Decimal::ONE,
+        TrendPositionState::Short => -Decimal::ONE,
+        TrendPositionState::Flat => return None,
+    };
+    let fixed_atr_sl = match (atr, cfg.stop_atr_mult) {
+        (Some(a), Some(mult))
+            if entry_price > Decimal::ZERO && a > Decimal::ZERO && mult > Decimal::ZERO =>
+        {
+            let candidate = entry_price - sign * a.saturating_mul(mult);
+            (candidate > Decimal::ZERO)
+                .then(|| rules.round_price(candidate))
+                .filter(|p| *p > Decimal::ZERO)
+        }
+        _ => None,
+    };
+    match &cfg.template {
+        TrendTemplateConfig::Supertrend { stop_mode, .. } => {
+            let ref_px = if mark_price > Decimal::ZERO {
+                mark_price
+            } else {
+                entry_price
+            };
+            let live_band_sl = compute_supertrend_band_stop_candidate(
+                side,
+                ref_px,
+                supertrend_band,
+                supertrend_dir,
+                cfg,
+                rules,
+            );
+            let effective_band_sl = match (side, live_band_sl, current_stop_loss) {
+                (TrendPositionState::Long, Some(b), Some(cur)) => Some(b.max(cur)),
+                (TrendPositionState::Short, Some(b), Some(cur)) => Some(b.min(cur)),
+                (_, b, cur) => b.or(cur),
+            };
+            match stop_mode {
+                SupertrendStopMode::SupertrendBand => effective_band_sl.or(fixed_atr_sl),
+                SupertrendStopMode::FixedAtrMult => fixed_atr_sl.or(live_band_sl),
+                SupertrendStopMode::TighterOfBoth => {
+                    match (live_band_sl.or(current_stop_loss), fixed_atr_sl) {
+                        (Some(a), Some(b)) => Some(match side {
+                            TrendPositionState::Long => a.max(b),
+                            TrendPositionState::Short => a.min(b),
+                            TrendPositionState::Flat => a,
+                        }),
+                        (a, b) => a.or(b),
+                    }
+                }
+            }
+        }
+        _ => fixed_atr_sl,
+    }
+}
+
 pub(crate) fn compute_trailing_stop_price(
     side: TrendPositionState,
     entry_price: Decimal,

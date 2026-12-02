@@ -28,7 +28,7 @@ import {
   priceRangeError,
 } from '../lib/gridPreview';
 import { defaultMartingaleConfig, validateMartingaleConfigClient } from '../lib/martingalePreview';
-import { defaultTrendConfig, validateTrendConfig } from '../lib/trendPreview';
+import { defaultTrendConfig, hasDynamicStopUpdates, validateTrendConfig } from '../lib/trendPreview';
 import { copyText, downloadBlob } from '../lib/exportCsv';
 import {
   MAX_PRESET_FILE_BYTES,
@@ -434,8 +434,17 @@ export default function Backtest() {
 
   const watchedStrategyType = (Form.useWatch('strategy_type', form) as StrategyType | undefined) ?? DEFAULT_VALUES.strategy_type;
   const watchedDirection = (Form.useWatch('direction', form) as TrendDirectionMode | undefined) ?? DEFAULT_VALUES.direction;
-  const watchedTrendTemplate = Form.useWatch(['template', 'template'], form) ?? 'donchian';
+  const watchedTrendTemplateObj = Form.useWatch('template', form) ?? DEFAULT_VALUES.template;
+  const watchedTrendTemplate = watchedTrendTemplateObj.template;
   const watchedTrendSizing = Form.useWatch(['sizing', 'mode'], form) ?? 'fixed_notional';
+  const watchedTrailingCallbackPct = Form.useWatch('trailing_callback_pct', form) ?? null;
+  const watchedTrailingAtrMult = Form.useWatch('trailing_atr_mult', form) ?? null;
+  const watchedSupertrendBandOnly = watchedTrendTemplateObj.template === 'supertrend' && watchedTrendTemplateObj.stop_mode === 'supertrend_band';
+  const watchedDynamicStopActive = hasDynamicStopUpdates({
+    template: watchedTrendTemplateObj,
+    trailing_callback_pct: watchedTrailingCallbackPct,
+    trailing_atr_mult: watchedTrailingAtrMult,
+  });
   const watchedAdxEnabled = Boolean(Form.useWatch('adx_filter_enabled', form));
   const watchedRsiEnabled = Boolean(Form.useWatch('entry_rsi_enabled', form));
   const watchedTrendEmaEnabled = Boolean(Form.useWatch('trend_ema_enabled', form));
@@ -1133,7 +1142,11 @@ export default function Backtest() {
                   </Form.Item>
                 </Col>
                 <Col xs={12} sm={6}>
-                  <Form.Item name="stop_atr_mult" label="初始止损 ATR">
+                  <Form.Item
+                    name="stop_atr_mult"
+                    label="初始止损 ATR"
+                    extra={watchedSupertrendBandOnly ? '按轨道模式下仅作兜底' : undefined}
+                  >
                     <InputNumber stringMode min="0.5" max="15" className="full-width-input" />
                   </Form.Item>
                 </Col>
@@ -1156,6 +1169,7 @@ export default function Backtest() {
                   <Form.Item
                     name="sl_update_debounce_pct"
                     label="防抖阈值 (%)"
+                    extra={watchedDynamicStopActive ? undefined : '未启用动态止损时暂不生效'}
                     rules={[() => ({
                       validator: () => {
                         const errs = validateTrendConfig(toTrendConfig(form.getFieldsValue(true) as Partial<BacktestFormValues>));

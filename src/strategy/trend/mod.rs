@@ -417,6 +417,17 @@ impl TrendTradingEngine {
         if let Some(cutoff) = self.rt.ignore_signals_until_close_ms {
             if bar.close_time_ms <= cutoff {
                 self.rt.ignore_signals_until_close_ms = None;
+                if self.rt.position_state != TrendPositionState::Flat
+                    && matches!(action, TrendSignalAction::Hold)
+                {
+                    let (symbol, is_paper) = {
+                        let cfg = self.state.config.read().await;
+                        (cfg.exchange.symbol.clone(), cfg.exchange.is_paper())
+                    };
+                    let rules = self.state.rules.read().await.clone();
+                    self.maybe_ratchet_supertrend_stop(&symbol, &rules, is_paper, bar.close)
+                        .await;
+                }
                 self.state
                     .add_log(
                         "INFO",
@@ -566,6 +577,7 @@ impl TrendTradingEngine {
                     self.rt.entry_atr.or(self.rt.indicators.atr),
                     self.rt.active_config.sl_update_debounce_pct,
                 ) {
+                    let prev_algo_id = self.rt.active_stop_algo_id;
                     self.rt.stop_loss_price = Some(effective_candidate);
                     if is_paper {
                         self.refresh_paper_stop_order(symbol);
@@ -583,6 +595,11 @@ impl TrendTradingEngine {
                             }
                             Ok(None) => {}
                             Err(err) => {
+                                if prev_algo_id.is_some()
+                                    && self.rt.active_stop_algo_id == prev_algo_id
+                                {
+                                    self.rt.stop_loss_price = prev_stop;
+                                }
                                 error!(%symbol, %err, "CTA 更新移动止损单失败");
                                 self.state
                                     .add_log("ERROR", format!("CTA 更新移动止损单失败：{err}"))

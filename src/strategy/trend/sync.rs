@@ -404,10 +404,12 @@ impl TrendTradingEngine {
             || current.sizing != next_t_cfg.sizing
             || current.adx_filter.as_ref().map(|f| f.period)
                 != next_t_cfg.adx_filter.as_ref().map(|f| f.period);
-        let stop_changed = current.stop_atr_mult != next_t_cfg.stop_atr_mult
-            || current.trailing_activation_pct != next_t_cfg.trailing_activation_pct
+        let stop_atr_changed = current.stop_atr_mult != next_t_cfg.stop_atr_mult;
+        let trailing_changed = current.trailing_activation_pct
+            != next_t_cfg.trailing_activation_pct
             || current.trailing_callback_pct != next_t_cfg.trailing_callback_pct
             || current.trailing_atr_mult != next_t_cfg.trailing_atr_mult;
+        let stop_changed = stop_atr_changed || trailing_changed;
 
         let symbol = config.exchange.symbol.clone();
         let is_paper = config.exchange.is_paper();
@@ -487,12 +489,43 @@ impl TrendTradingEngine {
         }
         if stop_changed && self.rt.position_state != TrendPositionState::Flat {
             let rules = self.state.rules.read().await.clone();
+            let prev_sl = self.rt.stop_loss_price;
+            let prev_tr = self.rt.trailing_stop_price;
+            let prev_algo_id = self.rt.active_stop_algo_id;
+            let mark = self
+                .resolve_mark_price(&symbol)
+                .await
+                .or(self.rt.trailing_extreme_price)
+                .unwrap_or_else(|| self.rt.entry_price.unwrap_or(Decimal::ONE));
+            let atr = self.rt.entry_atr.or(self.rt.indicators.atr);
+            if trailing_changed {
+                if self.rt.active_config.trailing_callback_pct.is_none()
+                    && self.rt.active_config.trailing_atr_mult.is_none()
+                {
+                    self.rt.trailing_stop_price = None;
+                } else if let (Some(entry_px), Some(extreme)) =
+                    (self.rt.entry_price, self.rt.trailing_extreme_price)
+                {
+                    self.rt.trailing_stop_price = compute_trailing_stop_price(
+                        self.rt.position_state,
+                        entry_px,
+                        extreme,
+                        atr,
+                        &self.rt.active_config,
+                        &rules,
+                    );
+                }
+            }
             if let Some(entry_px) = self.rt.entry_price {
-                self.rt.stop_loss_price = compute_initial_stop_price(
+                self.rt.stop_loss_price = recompute_active_stop_loss_on_config_update(
                     self.rt.position_state,
                     entry_px,
-                    self.rt.entry_atr.or(self.rt.indicators.atr),
+                    mark,
+                    prev_sl,
+                    stop_atr_changed,
+                    atr,
                     self.rt.indicators.supertrend,
+                    self.rt.indicators.supertrend_dir.as_deref(),
                     &self.rt.active_config,
                     &rules,
                 );
@@ -500,10 +533,6 @@ impl TrendTradingEngine {
             if is_paper {
                 self.refresh_paper_stop_order(&symbol);
             } else {
-                let mark = self
-                    .resolve_mark_price(&symbol)
-                    .await
-                    .unwrap_or_else(|| self.rt.entry_price.unwrap_or(Decimal::ONE));
                 match self.sync_live_stop_loss(&symbol, &rules, mark).await {
                     Ok(Some(fallback)) => {
                         if !self
@@ -520,6 +549,10 @@ impl TrendTradingEngine {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        if prev_algo_id.is_some() && self.rt.active_stop_algo_id == prev_algo_id {
+                            self.rt.stop_loss_price = prev_sl;
+                            self.rt.trailing_stop_price = prev_tr;
+                        }
                         error!(%symbol, %err, "CTA 热修改止损挂单失败");
                         self.state
                             .add_log("ERROR", format!("CTA 热修改止损挂单失败：{err}"))

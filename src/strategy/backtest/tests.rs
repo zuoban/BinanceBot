@@ -1332,4 +1332,97 @@ fn trend_backtest_trailing_exit_is_not_counted_as_stop_loss_and_supports_cancel(
     let cancelled = AtomicBool::new(true);
     p.capital = dec!(1000);
     assert!(run_trend_with_curve_cancelable(&p, &candles, 50, Some(&cancelled)).is_err());
+
+    // SupertrendBand ratchets current_sl on closed bars and exits profitably on intraday wick
+    // without inflating stop_loss_hits.
+    use crate::config::{TrendConfig, TrendDirectionMode, TrendSizingMode, TrendTemplateConfig};
+    let st_band_params = TrendBacktestParams {
+        config: TrendConfig {
+            direction: TrendDirectionMode::Long,
+            kline_interval: "1h".into(),
+            template: TrendTemplateConfig::Supertrend {
+                atr_period: 2,
+                multiplier: dec!(1.5),
+                stop_mode: crate::config::SupertrendStopMode::SupertrendBand,
+            },
+            sizing: TrendSizingMode::FixedNotional {
+                order_usdc: dec!(200),
+            },
+            atr_period: 2,
+            stop_atr_mult: Some(dec!(3.0)),
+            trailing_activation_pct: None,
+            trailing_callback_pct: None,
+            trailing_atr_mult: None,
+            sl_update_debounce_pct: dec!(0.3),
+            max_position_usdc: Some(dec!(1000)),
+            min_liquidation_distance_pct: None,
+            adx_filter: None,
+        },
+        rules: SymbolRules::default(),
+        taker_fee_rate: dec!(0.0005),
+        slippage_bps: Decimal::ZERO,
+        funding_rate_8h: Decimal::ZERO,
+        capital: dec!(1000),
+    };
+    let st_candles = vec![
+        Candle {
+            time_ms: 60_000,
+            open: dec!(102),
+            high: dec!(104),
+            low: dec!(100),
+            close: dec!(100),
+        },
+        Candle {
+            time_ms: 120_000,
+            open: dec!(100),
+            high: dec!(100),
+            low: dec!(96),
+            close: dec!(97),
+        },
+        Candle {
+            time_ms: 180_000,
+            open: dec!(97),
+            high: dec!(109),
+            low: dec!(97),
+            close: dec!(108),
+        },
+        Candle {
+            time_ms: 240_000,
+            open: dec!(108),
+            high: dec!(118),
+            low: dec!(108),
+            close: dec!(117),
+        },
+        Candle {
+            time_ms: 300_000,
+            open: dec!(117),
+            high: dec!(127),
+            low: dec!(117),
+            close: dec!(126),
+        },
+        Candle {
+            time_ms: 360_000,
+            open: dec!(126),
+            high: dec!(134),
+            low: dec!(126),
+            close: dec!(133),
+        },
+        // Intraday wick drops to 112 (above initial SL ~91, below ratcheted Supertrend band >115),
+        // then closes back at 130 so close-only without band ratchet would NOT have exited here!
+        Candle {
+            time_ms: 420_000,
+            open: dec!(133),
+            high: dec!(133),
+            low: dec!(112),
+            close: dec!(130),
+        },
+    ];
+    let st_band_out = run_trend_with_curve(&st_band_params, &st_candles, 50).unwrap();
+    assert_eq!(st_band_out.report.rounds_or_trades, 1);
+    assert!(st_band_out.report.final_position.is_zero());
+    assert!(st_band_out.report.realized_pnl > Decimal::ZERO);
+    assert_eq!(
+        st_band_out.report.stop_loss_hits, 0,
+        "profitable ratcheted Supertrend band exit must not count as a stop_loss_hit"
+    );
 }

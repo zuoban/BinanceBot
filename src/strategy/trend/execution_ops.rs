@@ -25,7 +25,12 @@ impl TrendTradingEngine {
         let rules = self.state.rules.read().await.clone();
 
         match action {
-            TrendSignalAction::Hold => {}
+            TrendSignalAction::Hold => {
+                if self.rt.position_state != TrendPositionState::Flat {
+                    self.maybe_ratchet_supertrend_stop(&symbol, &rules, is_paper, signal_price)
+                        .await;
+                }
+            }
             TrendSignalAction::Enter { direction, reason } => {
                 if self.rt.position_state != TrendPositionState::Flat {
                     return;
@@ -78,6 +83,109 @@ impl TrendTradingEngine {
                 }
                 self.open_position(symbol, rules, is_paper, to, signal_price, reason)
                     .await;
+            }
+        }
+    }
+
+    pub(super) async fn maybe_ratchet_supertrend_stop(
+        &mut self,
+        symbol: &str,
+        rules: &SymbolRules,
+        is_paper: bool,
+        close_price: Decimal,
+    ) {
+        let Some(band_sl) = compute_supertrend_band_stop_candidate(
+            self.rt.position_state,
+            close_price,
+            self.rt.indicators.supertrend,
+            self.rt.indicators.supertrend_dir.as_deref(),
+            &self.rt.active_config,
+            rules,
+        ) else {
+            return;
+        };
+        let candidate = match (self.rt.position_state, self.rt.effective_stop_price()) {
+            (TrendPositionState::Long, Some(cur)) => cur.max(band_sl),
+            (TrendPositionState::Short, Some(cur)) => cur.min(band_sl),
+            (_, None) => band_sl,
+            (TrendPositionState::Flat, _) => return,
+        };
+        let atr = self.rt.entry_atr.or(self.rt.indicators.atr);
+        if !should_move_stop_loss(
+            self.rt.position_state,
+            self.rt.stop_loss_price,
+            candidate,
+            atr,
+            self.rt.active_config.sl_update_debounce_pct,
+        ) {
+            return;
+        }
+        let prev_sl = self.rt.stop_loss_price;
+        let prev_algo_id = self.rt.active_stop_algo_id;
+        self.rt.stop_loss_price = Some(candidate);
+        if is_paper {
+            self.refresh_paper_stop_order(symbol);
+            self.state
+                .add_log(
+                    "INFO",
+                    format!(
+                        "CTA Supertrend 轨道止损已同步收紧至 {}",
+                        candidate.normalize()
+                    ),
+                )
+                .await;
+            if let Some(mark_price) = self.resolve_mark_price(symbol).await {
+                if self
+                    .paper_stop_order
+                    .as_ref()
+                    .is_some_and(|stop| stop.is_triggered(mark_price))
+                {
+                    self.close_position(
+                        symbol.to_string(),
+                        rules.clone(),
+                        true,
+                        mark_price,
+                        TrendEventKind::StopLoss,
+                        "同步 Supertrend 轨道止损立即触发平仓",
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let mark_price = self.resolve_mark_price(symbol).await.unwrap_or(close_price);
+            match self.sync_live_stop_loss(symbol, rules, mark_price).await {
+                Ok(Some(fallback_resp)) => {
+                    self.handle_live_closing_response(
+                        symbol,
+                        fallback_resp,
+                        TrendEventKind::StopLoss,
+                        "同步 Supertrend 轨道止损立即触发市价平仓",
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    self.state
+                        .add_log(
+                            "INFO",
+                            format!(
+                                "CTA Supertrend 轨道止损已同步收紧至 {}",
+                                candidate.normalize()
+                            ),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    if prev_algo_id.is_some() && self.rt.active_stop_algo_id == prev_algo_id {
+                        self.rt.stop_loss_price = prev_sl;
+                    }
+                    error!(%symbol, %err, "CTA 同步 Supertrend 轨道止损单失败");
+                    self.state
+                        .add_log(
+                            "ERROR",
+                            format!("CTA 同步 Supertrend 轨道止损单失败：{err}"),
+                        )
+                        .await;
+                }
             }
         }
     }

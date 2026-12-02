@@ -178,6 +178,38 @@ export function validateTrendConfig(config: TrendConfig): string[] {
   return [...new Set(Object.values(validateTrendConfigFieldErrors(config)))];
 }
 
+export function hasDynamicStopUpdates(
+  config: Pick<TrendConfig, 'template' | 'trailing_callback_pct' | 'trailing_atr_mult'>,
+): boolean {
+  const hasTrailing = Boolean(
+    (config.trailing_callback_pct != null && String(config.trailing_callback_pct).trim() !== '')
+    || (config.trailing_atr_mult != null && String(config.trailing_atr_mult).trim() !== ''),
+  );
+  const followsSupertrendBand = config.template.template === 'supertrend'
+    && (config.template.stop_mode === 'supertrend_band' || config.template.stop_mode === 'tighter_of_both');
+  return hasTrailing || followsSupertrendBand;
+}
+
+function resolveEffectiveStopAtrMult(config: TrendConfig): Fixed | null {
+  const rawFixed = parseUnsignedDecimal(config.stop_atr_mult);
+  const fixedMult = rawFixed && rawFixed.n > 0n ? rawFixed : null;
+  if (config.template.template !== 'supertrend') {
+    return fixedMult;
+  }
+  const rawSt = parseUnsignedDecimal(config.template.multiplier);
+  const stMult = rawSt && rawSt.n > 0n ? rawSt : null;
+  if (config.template.stop_mode === 'supertrend_band') {
+    return stMult ?? fixedMult;
+  }
+  if (config.template.stop_mode === 'fixed_atr_mult') {
+    return fixedMult ?? stMult;
+  }
+  if (stMult && fixedMult) {
+    return cmpFixed(stMult, fixedMult) <= 0 ? stMult : fixedMult;
+  }
+  return stMult ?? fixedMult;
+}
+
 export function buildTrendPreview(input: TrendPreviewInput): TrendPreviewResult {
   const errors = validateTrendConfig(input.config);
   const trailingParts: string[] = [];
@@ -187,9 +219,16 @@ export function buildTrendPreview(input: TrendPreviewInput): TrendPreviewResult 
   if (input.config.trailing_atr_mult) {
     trailingParts.push(`吊灯 ${input.config.trailing_atr_mult} × ATR`);
   }
-  const trailingSummary = trailingParts.length > 0
+  const followsSupertrendBand = input.config.template.template === 'supertrend'
+    && (input.config.template.stop_mode === 'supertrend_band' || input.config.template.stop_mode === 'tighter_of_both');
+  const explicitTrailingText = trailingParts.length > 0
     ? `${trailingParts.join(' / ')}${input.config.trailing_activation_pct ? `（盈利 ≥ ${input.config.trailing_activation_pct}% 后激活）` : '（开仓即激活）'}`
-    : '未启用移动止损';
+    : null;
+  const trailingSummary = followsSupertrendBand && explicitTrailingText
+    ? `Supertrend 收线动态轨道 + ${explicitTrailingText}`
+    : followsSupertrendBand
+      ? 'Supertrend 收线动态轨道跟单'
+      : explicitTrailingText ?? '未启用移动止损';
 
   const ref = parseUnsignedDecimal(input.referencePrice);
   if (!ref || ref.n <= 0n) {
@@ -239,8 +278,8 @@ export function buildTrendPreview(input: TrendPreviewInput): TrendPreviewResult 
   const qtyFixed = roundToPrecision(rawQty, step, 'floor', 4);
   const actualNotional = rescaleFixed(mulFixed(qtyFixed, ref), 2);
 
-  const slMult = parseUnsignedDecimal(input.config.stop_atr_mult);
-  const stopDistRaw = slMult && slMult.n > 0n ? mulFixed(atrFixed, slMult) : null;
+  const slMult = resolveEffectiveStopAtrMult(input.config);
+  const stopDistRaw = slMult ? mulFixed(atrFixed, slMult) : null;
   const priceScale = tick ? tick.s : Math.max(ref.s, 4);
   const stopDistFixed = stopDistRaw ? rescaleFixed(stopDistRaw, priceScale) : null;
 

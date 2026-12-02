@@ -1368,3 +1368,219 @@ async fn trend_live_open_completes_submission_guard_and_global_risk_cancel_clear
 
     server.abort();
 }
+
+#[tokio::test]
+async fn supertrend_band_stop_ratchets_on_closed_bars_without_trailing_config() {
+    let st_cfg = TrendConfig {
+        direction: TrendDirectionMode::Long,
+        kline_interval: "1h".into(),
+        template: TrendTemplateConfig::Supertrend {
+            atr_period: 2,
+            multiplier: dec!(1.5),
+            stop_mode: SupertrendStopMode::SupertrendBand,
+        },
+        sizing: TrendSizingMode::FixedNotional {
+            order_usdc: dec!(200),
+        },
+        atr_period: 2,
+        stop_atr_mult: Some(dec!(3.0)),
+        trailing_activation_pct: None,
+        trailing_callback_pct: None,
+        trailing_atr_mult: None,
+        sl_update_debounce_pct: dec!(0.3),
+        max_position_usdc: Some(dec!(1000)),
+        min_liquidation_distance_pct: None,
+        adx_filter: None,
+    };
+
+    let mut fixed_cfg = st_cfg.clone();
+    fixed_cfg.template = TrendTemplateConfig::Supertrend {
+        atr_period: 2,
+        multiplier: dec!(1.5),
+        stop_mode: SupertrendStopMode::FixedAtrMult,
+    };
+
+    let band_app_cfg = test_trend_app_config("SOLUSDC", st_cfg, false);
+    let (mut band_engine, band_state, _tx1) = build_test_engine(
+        band_app_cfg.clone(),
+        Arc::new(Database::open(":memory:").unwrap()),
+        None,
+    );
+    let (mut fixed_engine, fixed_state, _tx2) = build_test_engine(
+        test_trend_app_config("SOLUSDC", fixed_cfg, false),
+        Arc::new(Database::open(":memory:").unwrap()),
+        None,
+    );
+    *band_state.status.write().await = BotStatus::Running;
+    *fixed_state.status.write().await = BotStatus::Running;
+    band_engine.runtime_loaded = true;
+    fixed_engine.runtime_loaded = true;
+
+    let bars = [
+        closed_bar(60_000, dec!(102), dec!(104), dec!(100), dec!(100)),
+        closed_bar(120_000, dec!(100), dec!(100), dec!(96), dec!(97)),
+        // Flips Supertrend UP and enters Long at 108
+        closed_bar(180_000, dec!(97), dec!(109), dec!(97), dec!(108)),
+        // Continues rallying -> Hold, Supertrend lower band rises well above entry (108)
+        closed_bar(240_000, dec!(108), dec!(118), dec!(108), dec!(117)),
+        closed_bar(300_000, dec!(117), dec!(127), dec!(117), dec!(126)),
+        closed_bar(360_000, dec!(126), dec!(134), dec!(126), dec!(133)),
+    ];
+
+    for b in &bars[..3] {
+        band_engine.handle_kline_bar(b.clone()).await;
+        fixed_engine.handle_kline_bar(b.clone()).await;
+    }
+    assert_eq!(band_engine.rt.position_state, TrendPositionState::Long);
+    let initial_band_sl = band_engine.rt.stop_loss_price.expect("initial band SL");
+    let initial_fixed_sl = fixed_engine.rt.stop_loss_price.expect("initial fixed SL");
+
+    for b in &bars[3..] {
+        band_engine.handle_kline_bar(b.clone()).await;
+        fixed_engine.handle_kline_bar(b.clone()).await;
+    }
+    let ratcheted_sl = band_engine.rt.stop_loss_price.expect("ratcheted SL");
+    assert!(
+        ratcheted_sl > dec!(108) && ratcheted_sl > initial_band_sl,
+        "SupertrendBand stop ({ratcheted_sl}) should ratchet above entry (108) and initial SL ({initial_band_sl})"
+    );
+    assert_eq!(
+        band_engine
+            .paper_stop_order
+            .as_ref()
+            .map(|s| s.trigger_price),
+        Some(ratcheted_sl)
+    );
+    assert_eq!(
+        fixed_engine.rt.stop_loss_price,
+        Some(initial_fixed_sl),
+        "FixedAtrMult must keep initial SL unchanged when trailing_* are disabled"
+    );
+
+    // Hot-updating trailing_callback_pct or clearing stop_atr_mult while holding in profit
+    // must NOT reset or wipe out the already-ratcheted SupertrendBand stop!
+    band_engine.rt.trailing_extreme_price = Some(dec!(133));
+    let mut hot_cfg = band_app_cfg.clone();
+    if let Some(StrategyConfig::Trend(ref mut t)) = hot_cfg.strategy {
+        t.stop_atr_mult = None;
+        t.trailing_callback_pct = Some(dec!(1.0));
+    }
+    band_engine
+        .apply_config_update(hot_cfg.clone())
+        .await
+        .unwrap();
+    assert_eq!(band_engine.rt.stop_loss_price, Some(ratcheted_sl));
+    assert!(band_engine.rt.trailing_stop_price.is_some());
+
+    // Disabling trailing_callback_pct clears trailing_stop_price while preserving ratcheted_sl
+    if let Some(StrategyConfig::Trend(ref mut t)) = hot_cfg.strategy {
+        t.trailing_callback_pct = None;
+    }
+    band_engine.apply_config_update(hot_cfg).await.unwrap();
+    assert_eq!(band_engine.rt.trailing_stop_price, None);
+    assert_eq!(band_engine.rt.stop_loss_price, Some(ratcheted_sl));
+    assert_eq!(
+        band_engine
+            .paper_stop_order
+            .as_ref()
+            .map(|s| s.trigger_price),
+        Some(ratcheted_sl)
+    );
+
+    // Intraday wick touching ratcheted_sl triggers immediate paper stop-loss exit in profit!
+    band_engine
+        .step_on_mark_price("SOLUSDC", ratcheted_sl - dec!(0.5), true)
+        .await;
+    assert_eq!(band_engine.rt.position_state, TrendPositionState::Flat);
+}
+
+#[tokio::test]
+async fn live_supertrend_ratchet_rolls_back_stop_price_when_cancel_fails_and_rejects_unknown_dir() {
+    use super::signals::compute_supertrend_band_stop_candidate;
+
+    let st_cfg = TrendConfig {
+        direction: TrendDirectionMode::Long,
+        template: TrendTemplateConfig::Supertrend {
+            atr_period: 10,
+            multiplier: dec!(3.0),
+            stop_mode: SupertrendStopMode::SupertrendBand,
+        },
+        sl_update_debounce_pct: dec!(0.3),
+        ..Default::default()
+    };
+    let rules = SymbolRules::default();
+    assert_eq!(
+        compute_supertrend_band_stop_candidate(
+            TrendPositionState::Long,
+            dec!(120),
+            Some(dec!(110)),
+            None,
+            &st_cfg,
+            &rules,
+        ),
+        None,
+        "unknown None supertrend_dir must be rejected"
+    );
+
+    let app = Router::new().route(
+        "/fapi/v1/algoOrder",
+        get(|| async {
+            Json(json!({
+                "algoId": 777,
+                "clientAlgoId": "tsl_existing",
+                "symbol": "SOLUSDC",
+                "side": "SELL",
+                "positionSide": "LONG",
+                "orderType": "STOP_MARKET",
+                "algoStatus": "NEW",
+                "triggerPrice": "95.0"
+            }))
+        })
+        .delete(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code": -2011, "msg": "Unknown order sent."})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let live_cfg = test_trend_app_config("SOLUSDC", st_cfg, true);
+    let (mut engine, state, _tx) = build_test_engine(
+        live_cfg,
+        Arc::new(Database::open(":memory:").unwrap()),
+        Some(base_url),
+    );
+    *state.status.write().await = BotStatus::Running;
+    engine.rt.record_open(
+        TrendPositionState::Long,
+        dec!(100),
+        dec!(1),
+        Some(dec!(2)),
+        Some(dec!(95)),
+        "open".into(),
+    );
+    engine.rt.active_stop_algo_id = Some(777);
+    engine.rt.active_stop_client_algo_id = Some("tsl_existing".into());
+    engine.rt.indicators.supertrend = Some(dec!(112));
+    engine.rt.indicators.supertrend_dir = Some("UP".into());
+
+    engine
+        .maybe_ratchet_supertrend_stop("SOLUSDC", &rules, false, dec!(120))
+        .await;
+
+    assert_eq!(
+        engine.rt.stop_loss_price,
+        Some(dec!(95)),
+        "stop_loss_price must roll back to 95 when old algo order cancel fails"
+    );
+    let logs = state.recent_logs.read().await;
+    assert!(
+        !logs.iter().any(|l| l.message.contains("已同步收紧至")),
+        "must not emit premature success log before exchange confirms"
+    );
+    assert_eq!(*state.status.read().await, BotStatus::Paused);
+    server.abort();
+}
